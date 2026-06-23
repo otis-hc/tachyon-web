@@ -48,9 +48,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 matchit = "0.7"
 cookie = { version = "0.18.1", features = ["percent-encode"] }
 mime_guess = "2.0.5"
+aho-corasick = "1.1.4"
+base64ct = { version = "1.8.3", features = ["alloc"] }
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "cookies"] }
+tempfile = "3.27.0"
 tokio-stream = "0.1.18"
 
 [lints.rust]

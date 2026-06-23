@@ -53,6 +53,8 @@
 
 pub mod http;
 pub mod routing;
+/// Provides advanced, high-performance security primitives like auto-CSP generation.
+pub mod security;
 pub mod server;
 pub mod tls;
 

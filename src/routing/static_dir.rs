@@ -15,12 +15,15 @@ pub struct ServeDir {
     memory_cache: Option<Arc<HashMap<String, StaticAsset>>>,
     /// Path overrides (e.g., "/" -> "index.html")
     overrides: Arc<HashMap<String, String>>,
+    /// Optional CSP manager to auto-inject static hashes
+    csp_manager: Option<crate::security::csp::CspManager>,
 }
 
 #[derive(Clone, Debug)]
 struct StaticAsset {
     content: Bytes,
     mime_type: &'static str,
+    csp_header: Option<String>,
 }
 
 impl ServeDir {
@@ -30,7 +33,14 @@ impl ServeDir {
             base_path: path.as_ref().to_path_buf(),
             memory_cache: None,
             overrides: Arc::new(HashMap::new()),
+            csp_manager: None,
         }
+    }
+
+    /// Enable auto-CSP static hashing for HTML files.
+    pub fn with_csp(mut self, csp_manager: crate::security::csp::CspManager) -> Self {
+        self.csp_manager = Some(csp_manager);
+        self
     }
 
     /// Preload the entire directory into memory. This recursively reads all files 
@@ -39,7 +49,7 @@ impl ServeDir {
     /// but without ballooning the binary size or requiring proc-macros.
     pub async fn preload(mut self) -> std::io::Result<Self> {
         let mut cache = HashMap::new();
-        Self::crawl_dir(&self.base_path, &self.base_path, &mut cache).await?;
+        Self::crawl_dir(&self.base_path, &self.base_path, &mut cache, self.csp_manager.as_ref()).await?;
         self.memory_cache = Some(Arc::new(cache));
         Ok(self)
     }
@@ -56,7 +66,7 @@ impl ServeDir {
         self
     }
 
-    async fn crawl_dir(base: &Path, current: &Path, cache: &mut HashMap<String, StaticAsset>) -> std::io::Result<()> {
+    async fn crawl_dir(base: &Path, current: &Path, cache: &mut HashMap<String, StaticAsset>, csp_mgr: Option<&crate::security::csp::CspManager>) -> std::io::Result<()> {
         if !current.exists() {
             return Ok(());
         }
@@ -64,13 +74,17 @@ impl ServeDir {
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
             if path.is_dir() {
-                Box::pin(Self::crawl_dir(base, &path, cache)).await?;
+                Box::pin(Self::crawl_dir(base, &path, cache, csp_mgr)).await?;
             } else {
                 let content = fs::read(&path).await?;
-                // Store relative paths WITHOUT a leading slash for zero-allocation lookups
                 let relative = path.strip_prefix(base).expect("prefix matches").to_string_lossy().trim_start_matches('/').to_string();
                 let mime_type = mime_guess::from_path(&path).first_raw().unwrap_or("application/octet-stream");
-                let _ = cache.insert(relative, StaticAsset { content: Bytes::from(content), mime_type });
+                
+                let csp_header = if mime_type == "text/html" {
+                    csp_mgr.map(|mgr| mgr.compute_static_csp_header(&content))
+                } else { None };
+
+                let _ = cache.insert(relative, StaticAsset { content: Bytes::from(content), mime_type, csp_header });
             }
         }
         Ok(())
@@ -96,9 +110,15 @@ impl ServeDir {
         // 1. Serve from memory cache if preloaded
         if let Some(cache) = &self.memory_cache {
             if let Some(asset) = cache.get(resolved_path) {
-                return Ok(Response::builder()
+                let mut builder = Response::builder()
                     .status(StatusCode::OK)
-                    .header(CONTENT_TYPE, asset.mime_type)
+                    .header(CONTENT_TYPE, asset.mime_type);
+                
+                if let Some(csp) = &asset.csp_header {
+                    builder = builder.header("Content-Security-Policy", csp);
+                }
+
+                return Ok(builder
                     .body(Body::full(asset.content.clone()))
                     .expect("valid response"));
             } else {
@@ -115,9 +135,18 @@ impl ServeDir {
         match fs::read(&full_path).await {
             Ok(content) => {
                 let mime_type = mime_guess::from_path(&full_path).first_raw().unwrap_or("application/octet-stream");
-                Ok(Response::builder()
+                let mut builder = Response::builder()
                     .status(StatusCode::OK)
-                    .header(CONTENT_TYPE, mime_type)
+                    .header(CONTENT_TYPE, mime_type);
+
+                if mime_type == "text/html" {
+                    if let Some(csp) = &self.csp_manager {
+                        let csp_val = csp.compute_static_csp_header(&content);
+                        builder = builder.header("Content-Security-Policy", csp_val);
+                    }
+                }
+
+                Ok(builder
                     .body(Body::full(Bytes::from(content)))
                     .expect("valid response"))
             }
