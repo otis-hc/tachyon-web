@@ -1,7 +1,6 @@
 //! Error types for the Tachyon-Web framework.
 
 use bytes::Bytes;
-use http_body_util::Full;
 use hyper::{Response, StatusCode};
 
 use crate::http::response::IntoResponse;
@@ -35,18 +34,18 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl IntoResponse for Error {
-    fn into_response(self) -> Response<Full<Bytes>> {
+    fn into_response(self) -> Response<crate::http::response::Body> {
         match self {
             Self::Rejection { status, message } => Response::builder()
                 .status(status)
                 .header("content-type", "text/plain; charset=utf-8")
-                .body(Full::new(Bytes::from(message)))
-                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
+                .body(crate::http::response::Body::full(Bytes::from(message)))
+                .unwrap_or_else(|_| Response::new(crate::http::response::Body::empty())),
             Self::Internal(msg) => Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
                 .header("content-type", "text/plain; charset=utf-8")
-                .body(Full::new(Bytes::from(msg)))
-                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
+                .body(crate::http::response::Body::full(Bytes::from(msg)))
+                .unwrap_or_else(|_| Response::new(crate::http::response::Body::empty())),
         }
     }
 }

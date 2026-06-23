@@ -58,7 +58,8 @@ pub mod tls;
 
 // Public re-exports
 pub use http::error::{Error, Result};
-pub use routing::extract::{FromRef, FromRequest, Json, Path, Query, State};
+pub use routing::extract::{Cookies, Extension, Form, FromRef, FromRequest, Json, Path, Query, State};
+pub use routing::static_dir::ServeDir;
 pub use http::response::IntoResponse;
 pub use routing::{MethodRouter, Router, delete, get, patch, post, put};
 pub use server::Server;

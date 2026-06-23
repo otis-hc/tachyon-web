@@ -9,7 +9,6 @@
 //! and payloads with zero-allocation abstractions.
 
 use bytes::Bytes;
-use http_body_util::Full;
 use hyper::{Method, Request, Response, StatusCode};
 use std::collections::HashMap;
 use std::future::Future;
@@ -17,12 +16,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 pub mod extract;
+/// Module for serving static directories with compile-time-like performance.
+pub mod static_dir;
 
 use crate::routing::extract::{FromRequest, PathParams};
-use crate::http::response::IntoResponse;
+use crate::http::response::{Body, IntoResponse};
 
 /// Future type returned by handler wrappers.
-pub type BoxedFuture = Pin<Box<dyn Future<Output = Response<Full<Bytes>>> + Send + 'static>>;
+pub type BoxedFuture = Pin<Box<dyn Future<Output = Response<Body>> + Send + 'static>>;
 
 /// A type-erased asynchronous handler.
 pub type BoxedHandler<S> = Arc<dyn Fn(Request<Bytes>, S) -> BoxedFuture + Send + Sync + 'static>;
@@ -387,6 +388,91 @@ where
         self
     }
 
+    /// Serve an entire static directory natively at the given prefix.
+    /// This completely abstracts away wildcard management, guaranteeing both the root 
+    /// prefix and all deeply nested files are caught by the highly-optimized `ServeDir`.
+    pub fn serve_dir(mut self, prefix: &str, serve_dir: static_dir::ServeDir) -> Self {
+        let prefix = prefix.trim_end_matches('/');
+        let exact_route = if prefix.is_empty() { "/" } else { prefix };
+        let wildcard_route = format!("{}/*path", prefix);
+
+        self = self.route(exact_route, serve_dir.clone().into_method_router());
+        self = self.route(&wildcard_route, serve_dir.into_method_router());
+        self
+    }
+
+    /// Natively serve a specific file on a specific route.
+    /// This reads the file completely into memory at startup, guaranteeing hyper-fast, 
+    /// zero-allocation, zero-IO responses that rival compile-time embedding macros!
+    #[allow(clippy::panic)]
+    pub fn serve_file(self, path: &str, file_path: &str) -> Self {
+        let content = std::fs::read(file_path)
+            .unwrap_or_else(|_| panic!("serve_file: Critical missing file at {}", file_path));
+        let content_bytes = Bytes::from(content);
+        let mime_type = mime_guess::from_path(file_path).first_raw().unwrap_or("application/octet-stream");
+
+        self.route(path, get(move |_req: Request<Bytes>| {
+            let body_content = content_bytes.clone();
+            async move {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(hyper::header::CONTENT_TYPE, mime_type)
+                    .body(Body::full(body_content))
+                    .expect("valid response")
+            }
+        }))
+    }
+
+    /// Natively serve a specific file on a specific route dynamically.
+    /// The file is read from disk on every request. This is ideal for large files 
+    /// or files that change frequently, where startup preloading is undesirable.
+    pub fn serve_file_dynamic(self, path: &str, file_path: &str) -> Self {
+        let file_path_str = file_path.to_string();
+        let mime_type = mime_guess::from_path(file_path).first_raw().unwrap_or("application/octet-stream");
+
+        self.route(path, get(move |_req: Request<Bytes>| {
+            let fp = file_path_str.clone();
+            async move {
+                match tokio::fs::read(&fp).await {
+                    Ok(content) => {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(hyper::header::CONTENT_TYPE, mime_type)
+                            .body(Body::full(Bytes::from(content)))
+                            .expect("valid response")
+                    }
+                    Err(_) => {
+                        Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::empty())
+                            .expect("valid response")
+                    }
+                }
+            }
+        }))
+    }
+
+    /// Nest another router under a given path prefix.
+    /// This seamlessly merges all routes from the sub-router into this router.
+    pub fn nest(mut self, prefix: &str, mut router: Router<S>) -> Self {
+        let prefix = prefix.trim_end_matches('/');
+        for (path, method_router) in router.routes.drain(..) {
+            let nested_path = if path == "/" || path.is_empty() {
+                prefix.to_string()
+            } else {
+                format!("{}{}", prefix, path)
+            };
+            // Default to "/" if the resulting path is empty
+            let final_path = if nested_path.is_empty() {
+                "/".to_string()
+            } else {
+                nested_path
+            };
+            self.routes.push((final_path, method_router));
+        }
+        self
+    }
+
     /// Set a custom fallback handler for requests that don't match any route.
     pub fn fallback<F, Fut, Res>(mut self, fallback: F) -> Self
     where
@@ -436,83 +522,112 @@ where
     S: Clone + Send + Sync + 'static,
 {
     /// Route an incoming request, returning the resulting HTTP response.
-    pub async fn handle_request(&self, req: Request<Bytes>) -> Response<Full<Bytes>> {
+    pub async fn handle_request(&self, req: Request<Bytes>) -> Response<Body> {
         let mut req = req;
-        let path = req.uri().path().to_string();
+        let path_str = req.uri().path().to_string(); // Need to own it because we mutate req later, but we use references
 
-        let path_without_slash = if path.ends_with('/') && path.len() > 1 {
-            Some(path[..path.len() - 1].to_string())
-        } else {
-            None
-        };
+        let mut extracted_params = None;
+        let mut extracted_router = None;
 
-        let path_with_slash = if !path.ends_with('/') {
-            Some(format!("{}/", path))
-        } else {
-            None
-        };
+        // Try exact match first
+        if let Ok(m) = self.matcher.at(&path_str) {
+            let mut params = HashMap::with_capacity(m.params.len());
+            for (k, v) in m.params.iter() {
+                let _ = params.insert(k.to_string(), v.to_string());
+            }
+            extracted_params = Some(params);
+            extracted_router = Some(m.value.clone());
+        }
 
-        let path_lower = path.to_lowercase();
-        let path_lower_without = if path_lower.ends_with('/') && path_lower.len() > 1 {
-            Some(path_lower[..path_lower.len() - 1].to_string())
-        } else {
-            None
-        };
-        
-        let path_lower_with = if !path_lower.ends_with('/') {
-            Some(format!("{}/", path_lower))
-        } else {
-            None
-        };
+        // Fallbacks
+        if extracted_router.is_none() {
+            let has_slash = path_str.ends_with('/');
+            let fallback_matched = if has_slash && path_str.len() > 1 {
+                if let Ok(m) = self.matcher.at(&path_str[..path_str.len() - 1]) {
+                    extracted_router = Some(m.value.clone());
+                    let mut params = HashMap::with_capacity(m.params.len());
+                    for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
+                    extracted_params = Some(params);
+                    true
+                } else { false }
+            } else if !has_slash {
+                let mut p = String::with_capacity(path_str.len() + 1);
+                p.push_str(&path_str);
+                p.push('/');
+                if let Ok(m) = self.matcher.at(&p) {
+                    extracted_router = Some(m.value.clone());
+                    let mut params = HashMap::with_capacity(m.params.len());
+                    for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
+                    extracted_params = Some(params);
+                    true
+                } else { false }
+            } else { false };
 
-        // Attempt exact match first. If it fails, fallback to trailing slash variations,
-        // then try lowercase variations to ensure maximum UX flexibility.
-        let match_res_opt = self.matcher.at(&path).ok()
-            .or_else(|| path_without_slash.as_ref().and_then(|p| self.matcher.at(p).ok()))
-            .or_else(|| path_with_slash.as_ref().and_then(|p| self.matcher.at(p).ok()))
-            .or_else(|| self.matcher.at(&path_lower).ok())
-            .or_else(|| path_lower_without.as_ref().and_then(|p| self.matcher.at(p).ok()))
-            .or_else(|| path_lower_with.as_ref().and_then(|p| self.matcher.at(p).ok()));
-
-        match match_res_opt {
-            Some(match_res) => {
-                // Extract path parameters and store them in the request extensions
-                let mut params = HashMap::new();
-                for (key, val) in match_res.params.iter() {
-                    let _ = params.insert(key.to_string(), val.to_string());
-                }
-                let _ = req.extensions_mut().insert(PathParams(params));
-
-                let method_router = match_res.value;
-                let handler = match *req.method() {
-                    Method::GET => &method_router.get,
-                    Method::POST => &method_router.post,
-                    Method::PUT => &method_router.put,
-                    Method::DELETE => &method_router.delete,
-                    Method::OPTIONS => &method_router.options,
-                    Method::HEAD => &method_router.head,
-                    Method::PATCH => &method_router.patch,
-                    _ => &None,
-                };
-
-                if let Some(h) = handler {
-                    h(req, (*self.state).clone()).await
+            if !fallback_matched {
+                let path_lower = path_str.to_lowercase();
+                if let Ok(m) = self.matcher.at(&path_lower) {
+                    extracted_router = Some(m.value.clone());
+                    let mut params = HashMap::with_capacity(m.params.len());
+                    for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
+                    extracted_params = Some(params);
                 } else {
-                    Response::builder()
-                        .status(StatusCode::METHOD_NOT_ALLOWED)
-                        .body(Full::new(Bytes::from_static(b"Method Not Allowed")))
-                        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+                    let has_slash_lower = path_lower.ends_with('/');
+                    if has_slash_lower && path_lower.len() > 1 {
+                        if let Ok(m) = self.matcher.at(&path_lower[..path_lower.len() - 1]) {
+                            extracted_router = Some(m.value.clone());
+                            let mut params = HashMap::with_capacity(m.params.len());
+                            for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
+                            extracted_params = Some(params);
+                        }
+                    } else if !has_slash_lower {
+                        let mut p = String::with_capacity(path_lower.len() + 1);
+                        p.push_str(&path_lower);
+                        p.push('/');
+                        if let Ok(m) = self.matcher.at(&p) {
+                            extracted_router = Some(m.value.clone());
+                            let mut params = HashMap::with_capacity(m.params.len());
+                            for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
+                            extracted_params = Some(params);
+                        }
+                    }
                 }
             }
-            None => {
-                if let Some(fb) = &self.fallback {
-                    fb(req).await
-                } else {
-                    Response::builder()
-                        .status(StatusCode::NOT_FOUND)
-                        .body(Full::new(Bytes::from_static(b"Not Found")))
-                        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+        }
+
+        if let Some(method_router) = extracted_router {
+            if let Some(params) = extracted_params {
+                if !params.is_empty() {
+                    let _ = req.extensions_mut().insert(PathParams(params));
                 }
+            }
+            
+            let handler = match *req.method() {
+                Method::GET => &method_router.get,
+                Method::POST => &method_router.post,
+                Method::PUT => &method_router.put,
+                Method::DELETE => &method_router.delete,
+                Method::OPTIONS => &method_router.options,
+                Method::HEAD => &method_router.head,
+                Method::PATCH => &method_router.patch,
+                _ => &None,
+            };
+
+            if let Some(h) = handler {
+                h(req, (*self.state).clone()).await
+            } else {
+                Response::builder()
+                    .status(StatusCode::METHOD_NOT_ALLOWED)
+                    .body(Body::full(Bytes::from_static(b"Method Not Allowed")))
+                    .unwrap_or_else(|_| Response::new(Body::empty()))
+            }
+        } else {
+            if let Some(fb) = &self.fallback {
+                fb(req).await
+            } else {
+                Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Body::full(Bytes::from_static(b"Not Found")))
+                    .unwrap_or_else(|_| Response::new(Body::empty()))
             }
         }
     }

@@ -1,0 +1,112 @@
+#![allow(missing_docs)]
+
+use reqwest::Client;
+use tachyon_web::http::response::{Body, Html, Json};
+use tachyon_web::routing::extract::{Cookies, Form};
+use tachyon_web::{get, post, Router, Server};
+use tokio::net::TcpListener;
+use serde::{Deserialize, Serialize};
+use cookie::Cookie;
+
+#[derive(Clone, Default)]
+struct AppState {
+    pub _counter: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SubmitData {
+    username: String,
+    age: u8,
+}
+
+// 1. Cookies Test
+async fn handle_cookies(mut cookies: Cookies) -> (Cookies, Html<String>) {
+    let visited = if let Some(cookie) = cookies.get("visited") {
+        cookie.value().to_string()
+    } else {
+        "no".to_string()
+    };
+    
+    cookies.add(Cookie::new("visited", "yes"));
+    
+    (cookies, Html(format!("Visited before: {}", visited)))
+}
+
+// 2. Form Extractor Test
+async fn handle_form(Form(data): Form<SubmitData>) -> Json<SubmitData> {
+    Json(data)
+}
+
+// 3. Streaming Body Test
+async fn handle_stream() -> hyper::Response<Body> {
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Frame<bytes::Bytes>, tachyon_web::http::error::Error>>(2);
+    
+    let _handle = tokio::spawn(async move {
+        sender.send(Ok(Frame::data(bytes::Bytes::from("Chunk 1\n")))).await.expect("expected result");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        sender.send(Ok(Frame::data(bytes::Bytes::from("Chunk 2\n")))).await.expect("expected result");
+    });
+    
+    let body = StreamBody::new(ReceiverStream::new(receiver));
+    
+    hyper::Response::builder()
+        .status(200)
+        .body(Body::stream(body))
+        .expect("expected result")
+}
+
+#[tokio::test]
+async fn test_advanced_features() {
+    // Create nested API router
+    let api_router = Router::new()
+        .route("/form", post(handle_form))
+        .route("/stream", get(handle_stream));
+
+    // Create main app router
+    let app = Router::new()
+        .route("/cookies", get(handle_cookies))
+        .nest("/api/v1", api_router)
+        .with_state(AppState::default());
+
+    let compiled = app.compile().expect("compile router");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("expected result");
+    let port = listener.local_addr().expect("expected result").port();
+
+    let server = Server::new(compiled);
+    let _handle = tokio::spawn(async move {
+        server.serve_http(listener).await.expect("expected result");
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // Use a client that stores cookies automatically
+    let client = Client::builder()
+        .cookie_store(true)
+        .build()
+        .expect("expected result");
+
+    let base_url = format!("http://127.0.0.1:{}", port);
+
+    // Test Cookies
+    let res = client.get(format!("{}/cookies", base_url)).send().await.expect("expected result");
+    assert_eq!(res.text().await.expect("expected result"), "Visited before: no");
+    
+    let res2 = client.get(format!("{}/cookies", base_url)).send().await.expect("expected result");
+    assert_eq!(res2.text().await.expect("expected result"), "Visited before: yes");
+
+    // Test Nested Form
+    let form_data = [("username", "hacer"), ("age", "30")];
+    let res_form = client.post(format!("{}/api/v1/form", base_url)).form(&form_data).send().await.expect("expected result");
+    let response_data: SubmitData = res_form.json().await.expect("expected result");
+    assert_eq!(response_data.username, "hacer");
+    assert_eq!(response_data.age, 30);
+
+    // Test Nested Stream
+    let res_stream = client.get(format!("{}/api/v1/stream", base_url)).send().await.expect("expected result");
+    assert_eq!(res_stream.text().await.expect("expected result"), "Chunk 1\nChunk 2\n");
+}

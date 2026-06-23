@@ -7,6 +7,7 @@ use hyper::{Method, StatusCode, Uri};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::convert::Infallible;
+use cookie::{Cookie, CookieJar};
 
 /// Trait for extracting data from a request synchronously.
 pub trait FromRequest<S>: Sized + Send {
@@ -170,5 +171,106 @@ impl<S> FromRequest<S> for String {
             status: StatusCode::BAD_REQUEST,
             message: format!("Request body is not valid UTF-8: {e}"),
         })
+    }
+}
+
+/// Extractor for form-urlencoded payloads.
+#[derive(Debug, Clone)]
+pub struct Form<T>(pub T);
+
+impl<S, T> FromRequest<S> for Form<T>
+where
+    T: DeserializeOwned + Send + Sync + 'static,
+{
+    type Rejection = Error;
+
+    fn from_request(req: &mut hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
+        let body = std::mem::take(req.body_mut());
+        serde_urlencoded::from_bytes::<T>(&body)
+            .map(Form)
+            .map_err(|e| Error::Rejection {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                message: format!("Failed to deserialize form payload: {e}"),
+            })
+    }
+}
+
+/// Extractor for request-local extensions.
+#[derive(Debug, Clone, Copy)]
+pub struct Extension<T>(pub T);
+
+impl<S, T> FromRequest<S> for Extension<T>
+where
+    T: Clone + Send + Sync + 'static,
+{
+    type Rejection = Error;
+
+    fn from_request(req: &mut hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
+        req.extensions()
+            .get::<T>()
+            .cloned()
+            .map(Extension)
+            .ok_or_else(|| Error::Rejection {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: format!("Missing extension: {}", std::any::type_name::<T>()),
+            })
+    }
+}
+
+/// Extractor for reading and managing Cookies.
+#[derive(Debug, Clone)]
+pub struct Cookies {
+    /// The internal cookie jar
+    pub jar: CookieJar,
+}
+
+impl Cookies {
+    /// Get a cookie by name.
+    pub fn get(&self, name: &str) -> Option<&Cookie<'static>> {
+        self.jar.get(name)
+    }
+
+    /// Add a new cookie to the jar.
+    pub fn add(&mut self, cookie: Cookie<'static>) {
+        self.jar.add(cookie);
+    }
+
+    /// Remove a cookie from the jar.
+    pub fn remove(&mut self, cookie: Cookie<'static>) {
+        self.jar.remove(cookie);
+    }
+}
+
+impl<S> FromRequest<S> for Cookies {
+    type Rejection = Infallible;
+
+    fn from_request(req: &mut hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
+        let mut jar = CookieJar::new();
+        if let Some(cookie_header) = req.headers().get(hyper::header::COOKIE) {
+            if let Ok(cookie_str) = cookie_header.to_str() {
+                for c in Cookie::split_parse_encoded(cookie_str.to_string()).flatten() {
+                    jar.add_original(c.into_owned());
+                }
+            }
+        }
+        Ok(Cookies { jar })
+    }
+}
+
+impl<S> FromRequest<S> for hyper::Request<Bytes> {
+    type Rejection = Infallible;
+
+    fn from_request(req: &mut hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
+        let mut new_req = hyper::Request::new(std::mem::take(req.body_mut()));
+        *new_req.method_mut() = req.method().clone();
+        *new_req.uri_mut() = req.uri().clone();
+        *new_req.version_mut() = req.version();
+        *new_req.headers_mut() = req.headers().clone();
+        
+        // Clone extensions if possible, or just copy PathParams
+        if let Some(params) = req.extensions().get::<PathParams>() {
+            let _ = new_req.extensions_mut().insert(params.clone());
+        }
+        Ok(new_req)
     }
 }

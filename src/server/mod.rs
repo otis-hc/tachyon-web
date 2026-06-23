@@ -9,7 +9,7 @@
 //! instance to natively support HTTP/3 over UDP.
 
 use bytes::{Buf, Bytes};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Limited};
 use hyper::header::HeaderMap;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -18,6 +18,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
+use crate::http::response::Body;
 use crate::routing::CompiledRouter;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -99,7 +100,7 @@ where
                         let resp = Response::builder()
                             .status(301)
                             .header("Location", uri)
-                            .body(Full::new(Bytes::new()))
+                            .body(Body::empty())
                             .expect("Valid redirect response");
                         std::future::ready(Ok::<_, std::convert::Infallible>(resp))
                     })).await;
@@ -351,7 +352,7 @@ async fn hyper_handler<S>(
     state: Arc<Server<S>>,
     req: Request<hyper::body::Incoming>,
     _peer: std::net::SocketAddr,
-) -> Result<Response<Full<Bytes>>, std::io::Error>
+) -> Result<Response<Body>, std::io::Error>
 where
     S: Clone + Send + Sync + 'static,
 {
@@ -360,7 +361,7 @@ where
     if let Err(status) = validate_request(&parts.method, &parts.headers) {
         return Ok(Response::builder()
             .status(status)
-            .body(Full::new(Bytes::new()))
+            .body(Body::empty())
             .expect("Valid status response"));
     }
 
@@ -378,13 +379,13 @@ where
                 };
                 return Ok(Response::builder()
                     .status(status)
-                    .body(Full::new(Bytes::new()))
+                    .body(Body::empty())
                     .expect("Valid error response"));
             }
             Err(_) => {
                 return Ok(Response::builder()
                     .status(StatusCode::REQUEST_TIMEOUT)
-                    .body(Full::new(Bytes::new()))
+                    .body(Body::empty())
                     .expect("Valid timeout response"));
             }
         }
