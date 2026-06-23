@@ -1,0 +1,66 @@
+[package]
+name = "tachyon-web"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+authors = ["Hacer"]
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+description = "Web framework"
+repository = "https://tee-git.com/hacer-bark/tachyon-web"
+homepage = "https://tee-git.com/hacer-bark/tachyon-web"
+documentation = "https://docs.rs/tachyon-web"
+keywords = ["web", "framework", "server", "routing"]
+categories = ["web-programming", "development-tools::debugging", "development-tools::profiling"]
+
+[dependencies]
+# Async & Concurrency
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+futures = "0.3"
+
+# HTTP & Web
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+http-body-util = "0.1"
+
+# QUIC & HTTP/3
+s2n-quic = { version = "1", default-features = false, features = ["provider-tls-rustls"] }
+h3 = "0.0.8"
+s2n-quic-h3 = "0.1"
+
+# TLS & Cryptography
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+tokio-rustls = "0.26"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+aws-lc-rs = { version = "1.17" }
+rustls-pemfile = "2"
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_urlencoded = "0.7"
+
+# Utilities & Performance
+bytes = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+matchit = "0.7"
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+
+[lints.rust]
+missing_docs = "deny"
+missing_debug_implementations = "deny"
+unused_import_braces = "deny"
+unused_lifetimes = "deny"
+unused_parens = "deny"
+unused_qualifications = "deny"
+unused_results = "deny"
+unused_extern_crates = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+panic = "warn"
+panic_in_result_fn = "warn"
