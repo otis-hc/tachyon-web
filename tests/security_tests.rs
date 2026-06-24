@@ -1,4 +1,5 @@
 #![allow(missing_docs)]
+#![allow(clippy::unwrap_used)]
 
 use tachyon_web::security::csp::CspManager;
 use tachyon_web::routing::Router;

@@ -2,7 +2,7 @@
 name = "tachyon-web"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.88"
 authors = ["Hacer"]
 readme = "README.md"
 license = "MIT OR Apache-2.0"
@@ -45,16 +45,34 @@ serde_urlencoded = "0.7"
 bytes = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-matchit = "0.7"
-cookie = { version = "0.18.1", features = ["percent-encode"] }
-mime_guess = "2.0.5"
-aho-corasick = "1.1.4"
-base64ct = { version = "1.8.3", features = ["alloc"] }
+matchit = "0.9"
+cookie = { version = "0.18", features = ["percent-encode"] }
+mime_guess = "2"
+aho-corasick = "1"
+base64ct = { version = "1", features = ["alloc"] }
 
 [dev-dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "cookies"] }
-tempfile = "3.27.0"
-tokio-stream = "0.1.18"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "cookies", "form"] }
+tempfile = "3.27"
+tokio-stream = "0.1"
+axum = "0.8"
+tower-http = { version = "0.7", features = ["fs", "set-header"] }
+
+[[bench]]
+name = "tachyon_server"
+harness = false
+
+[[bench]]
+name = "axum_server"
+harness = false
+
+[[bench]]
+name = "tachyon_static"
+harness = false
+
+[[bench]]
+name = "axum_static"
+harness = false
 
 [lints.rust]
 missing_docs = "deny"

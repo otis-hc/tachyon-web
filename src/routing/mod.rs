@@ -360,6 +360,19 @@ where
     }
 }
 
+fn normalize_route_pattern(path: &str) -> String {
+    let segments: Vec<String> = path.split('/').map(|segment| {
+        if segment.starts_with(':') && segment.len() > 1 {
+            format!("{{{}}}", &segment[1..])
+        } else if segment.starts_with('*') && segment.len() > 1 {
+            format!("{{{}}}", segment)
+        } else {
+            segment.to_string()
+        }
+    }).collect();
+    segments.join("/")
+}
+
 impl<S> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -384,7 +397,8 @@ where
 
     /// Add a route to the router.
     pub fn route(mut self, path: &str, method_router: MethodRouter<S>) -> Self {
-        self.routes.push((path.to_string(), method_router));
+        let normalized = normalize_route_pattern(path);
+        self.routes.push((normalized, method_router));
         self
     }
 
@@ -531,11 +545,13 @@ where
 
         // Try exact match first
         if let Ok(m) = self.matcher.at(&path_str) {
-            let mut params = HashMap::with_capacity(m.params.len());
-            for (k, v) in m.params.iter() {
-                let _ = params.insert(k.to_string(), v.to_string());
+            if !m.params.is_empty() {
+                let mut params = HashMap::with_capacity(m.params.len());
+                for (k, v) in m.params.iter() {
+                    let _ = params.insert(k.to_string(), v.to_string());
+                }
+                extracted_params = Some(params);
             }
-            extracted_params = Some(params);
             extracted_router = Some(m.value.clone());
         }
 
@@ -545,9 +561,11 @@ where
             let fallback_matched = if has_slash && path_str.len() > 1 {
                 if let Ok(m) = self.matcher.at(&path_str[..path_str.len() - 1]) {
                     extracted_router = Some(m.value.clone());
-                    let mut params = HashMap::with_capacity(m.params.len());
-                    for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
-                    extracted_params = Some(params);
+                    if !m.params.is_empty() {
+                        let mut params = HashMap::with_capacity(m.params.len());
+                        for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
+                        extracted_params = Some(params);
+                    }
                     true
                 } else { false }
             } else if !has_slash {
@@ -556,9 +574,11 @@ where
                 p.push('/');
                 if let Ok(m) = self.matcher.at(&p) {
                     extracted_router = Some(m.value.clone());
-                    let mut params = HashMap::with_capacity(m.params.len());
-                    for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
-                    extracted_params = Some(params);
+                    if !m.params.is_empty() {
+                        let mut params = HashMap::with_capacity(m.params.len());
+                        for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
+                        extracted_params = Some(params);
+                    }
                     true
                 } else { false }
             } else { false };
@@ -567,17 +587,21 @@ where
                 let path_lower = path_str.to_lowercase();
                 if let Ok(m) = self.matcher.at(&path_lower) {
                     extracted_router = Some(m.value.clone());
-                    let mut params = HashMap::with_capacity(m.params.len());
-                    for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
-                    extracted_params = Some(params);
+                    if !m.params.is_empty() {
+                        let mut params = HashMap::with_capacity(m.params.len());
+                        for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
+                        extracted_params = Some(params);
+                    }
                 } else {
                     let has_slash_lower = path_lower.ends_with('/');
                     if has_slash_lower && path_lower.len() > 1 {
                         if let Ok(m) = self.matcher.at(&path_lower[..path_lower.len() - 1]) {
                             extracted_router = Some(m.value.clone());
-                            let mut params = HashMap::with_capacity(m.params.len());
-                            for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
-                            extracted_params = Some(params);
+                            if !m.params.is_empty() {
+                                let mut params = HashMap::with_capacity(m.params.len());
+                                for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
+                                extracted_params = Some(params);
+                            }
                         }
                     } else if !has_slash_lower {
                         let mut p = String::with_capacity(path_lower.len() + 1);
@@ -585,9 +609,11 @@ where
                         p.push('/');
                         if let Ok(m) = self.matcher.at(&p) {
                             extracted_router = Some(m.value.clone());
-                            let mut params = HashMap::with_capacity(m.params.len());
-                            for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
-                            extracted_params = Some(params);
+                            if !m.params.is_empty() {
+                                let mut params = HashMap::with_capacity(m.params.len());
+                                for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
+                                extracted_params = Some(params);
+                            }
                         }
                     }
                 }

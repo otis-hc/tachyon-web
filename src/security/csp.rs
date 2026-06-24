@@ -122,29 +122,43 @@ impl CspManager {
         let mut out = String::with_capacity(512);
         out.push_str("default-src "); out.push_str(self.default_src); out.push(';');
         
-        if !script_src.is_empty() { out.push_str(" script-src "); out.push_str(&script_src.join(" ")); out.push(';'); }
-        if !style_src.is_empty() { out.push_str(" style-src "); out.push_str(&style_src.join(" ")); out.push(';'); }
-        if !self.img_src.is_empty() { out.push_str(" img-src "); out.push_str(&self.img_src.join(" ")); out.push(';'); }
-        if !self.font_src.is_empty() { out.push_str(" font-src "); out.push_str(&self.font_src.join(" ")); out.push(';'); }
-        if !self.connect_src.is_empty() { out.push_str(" connect-src "); out.push_str(&self.connect_src.join(" ")); out.push(';'); }
-        if !self.frame_ancestors.is_empty() { out.push_str(" frame-ancestors "); out.push_str(&self.frame_ancestors.join(" ")); out.push(';'); }
-        if !self.form_action.is_empty() { out.push_str(" form-action "); out.push_str(&self.form_action.join(" ")); out.push(';'); }
-        if !self.child_src.is_empty() { out.push_str(" child-src "); out.push_str(&self.child_src.join(" ")); out.push(';'); }
-        if !self.frame_src.is_empty() { out.push_str(" frame-src "); out.push_str(&self.frame_src.join(" ")); out.push(';'); }
-        if !self.manifest_src.is_empty() { out.push_str(" manifest-src "); out.push_str(&self.manifest_src.join(" ")); out.push(';'); }
-        if !self.media_src.is_empty() { out.push_str(" media-src "); out.push_str(&self.media_src.join(" ")); out.push(';'); }
-        if !self.object_src.is_empty() { out.push_str(" object-src "); out.push_str(&self.object_src.join(" ")); out.push(';'); }
-        if !self.worker_src.is_empty() { out.push_str(" worker-src "); out.push_str(&self.worker_src.join(" ")); out.push(';'); }
-        if !self.script_src_elem.is_empty() { out.push_str(" script-src-elem "); out.push_str(&self.script_src_elem.join(" ")); out.push(';'); }
-        if !self.script_src_attr.is_empty() { out.push_str(" script-src-attr "); out.push_str(&self.script_src_attr.join(" ")); out.push(';'); }
-        if !self.style_src_elem.is_empty() { out.push_str(" style-src-elem "); out.push_str(&self.style_src_elem.join(" ")); out.push(';'); }
-        if !self.style_src_attr.is_empty() { out.push_str(" style-src-attr "); out.push_str(&self.style_src_attr.join(" ")); out.push(';'); }
-        if !self.sandbox.is_empty() { out.push_str(" sandbox "); out.push_str(&self.sandbox.join(" ")); out.push(';'); }
+        let mut append = |name: &str, items: &[String]| {
+            if !items.is_empty() {
+                out.push(' ');
+                out.push_str(name);
+                out.push(' ');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 { out.push(' '); }
+                    out.push_str(item);
+                }
+                out.push(';');
+            }
+        };
+
+        append("script-src", script_src);
+        append("style-src", style_src);
+        append("img-src", &self.img_src);
+        append("font-src", &self.font_src);
+        append("connect-src", &self.connect_src);
+        append("frame-ancestors", &self.frame_ancestors);
+        append("form-action", &self.form_action);
+        append("child-src", &self.child_src);
+        append("frame-src", &self.frame_src);
+        append("manifest-src", &self.manifest_src);
+        append("media-src", &self.media_src);
+        append("object-src", &self.object_src);
+        append("worker-src", &self.worker_src);
+        append("script-src-elem", &self.script_src_elem);
+        append("script-src-attr", &self.script_src_attr);
+        append("style-src-elem", &self.style_src_elem);
+        append("style-src-attr", &self.style_src_attr);
+        append("sandbox", &self.sandbox);
+        append("trusted-types", &self.trusted_types);
+
         if let Some(r) = &self.report_uri { out.push_str(" report-uri "); out.push_str(r); out.push(';'); }
         if let Some(r) = &self.report_to { out.push_str(" report-to "); out.push_str(r); out.push(';'); }
         if self.block_all_mixed_content { out.push_str(" block-all-mixed-content;"); }
         if let Some(r) = &self.require_trusted_types_for { out.push_str(" require-trusted-types-for "); out.push_str(r); out.push(';'); }
-        if !self.trusted_types.is_empty() { out.push_str(" trusted-types "); out.push_str(&self.trusted_types.join(" ")); out.push(';'); }
 
         out.push_str(" base-uri "); out.push_str(self.base_uri); out.push(';');
         out.push_str(" upgrade-insecure-requests;");

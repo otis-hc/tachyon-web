@@ -69,7 +69,8 @@ where
                 message: "No path parameters found in request extensions".to_string(),
             })?;
 
-        let mut query_buf = String::new();
+        let cap = params.iter().map(|(k, v)| k.len() + v.len() + 2).sum::<usize>();
+        let mut query_buf = String::with_capacity(cap);
         for (i, (k, v)) in params.iter().enumerate() {
             if i > 0 {
                 query_buf.push('&');
