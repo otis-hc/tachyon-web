@@ -1,6 +1,6 @@
 use aho_corasick::AhoCorasick;
 use aws_lc_rs::digest;
-use base64ct::{Base64, Encoding};
+use base64_turbo::STANDARD;
 use bytes::{BufMut, Bytes, BytesMut};
 
 /// A high-performance Content Security Policy generator and injector.
@@ -197,7 +197,9 @@ impl CspManager {
                 // Only hash if there is actually content (ignore `<script src="..."></script>`)
                 if !content.iter().all(|b| b.is_ascii_whitespace()) {
                     let d = digest::digest(&digest::SHA512, content);
-                    let b64 = Base64::encode_string(d.as_ref());
+                    let mut b64_buf = [0u8; 88];
+                    let len = STANDARD.encode_into(d.as_ref(), &mut b64_buf).expect("valid base64 buf");
+                    let b64 = std::str::from_utf8(&b64_buf[..len]).expect("valid utf8");
                     let hash_str = format!("'sha512-{}'", b64);
                     if is_script {
                         script_hashes.push(hash_str);
@@ -233,7 +235,9 @@ impl CspManager {
     pub fn inject_dynamic_nonce(&self, html_bytes: &[u8]) -> (Bytes, String) {
         let mut nonce_bytes = [0u8; 16];
         aws_lc_rs::rand::fill(&mut nonce_bytes).expect("rng failed");
-        let nonce = Base64::encode_string(&nonce_bytes);
+        let mut nonce_buf = [0u8; 24];
+        let len = STANDARD.encode_into(&nonce_bytes, &mut nonce_buf).expect("valid base64 buf");
+        let nonce = std::str::from_utf8(&nonce_buf[..len]).expect("valid utf8");
 
         let ac = AhoCorasick::new(["<script", "<style"]).expect("valid ac");
         

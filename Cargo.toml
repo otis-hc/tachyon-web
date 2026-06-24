@@ -50,7 +50,7 @@ matchit = "0.9"
 cookie = { version = "0.18", features = ["percent-encode"] }
 mime_guess = "2"
 aho-corasick = "1"
-base64ct = { version = "1", features = ["alloc"] }
+base64-turbo = "0.2"
 
 [dev-dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "cookies", "form"] }
