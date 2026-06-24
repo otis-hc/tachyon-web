@@ -122,7 +122,8 @@ where
 
     fn from_request(req: &mut hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
         let body = std::mem::take(req.body_mut());
-        serde_json::from_slice::<T>(&body)
+        let mut body_vec = body.to_vec();
+        simd_json::from_slice::<T>(&mut body_vec)
             .map(Json)
             .map_err(|e| Error::Rejection {
                 status: StatusCode::UNPROCESSABLE_ENTITY,

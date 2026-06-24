@@ -10,7 +10,6 @@
 
 use bytes::{Buf, Bytes};
 use http_body_util::{BodyExt, Limited};
-use hyper::header::HeaderMap;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use std::sync::Arc;
@@ -245,17 +244,6 @@ where
 
                                 let (parts, _) = req.into_parts();
 
-                                if let Err(status) = validate_request(&parts.method, &parts.headers)
-                                {
-                                    let resp = Response::builder()
-                                        .status(status)
-                                        .body(())
-                                        .expect("Valid response");
-                                    let _ = stream.send_response(resp).await;
-                                    let _ = stream.finish().await;
-                                    return;
-                                }
-
                                 // Collect body
                                 let mut body_vec = Vec::new();
                                 let timeout_res = tokio::time::timeout(REQUEST_TIMEOUT, async {
@@ -333,21 +321,6 @@ where
     }
 }
 
-fn validate_request(method: &Method, headers: &HeaderMap) -> Result<(), StatusCode> {
-    if method == Method::GET || method == Method::HEAD {
-        if headers
-            .get(hyper::header::CONTENT_LENGTH)
-            .is_some_and(|cl| cl != "0")
-        {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-        }
-        if headers.contains_key(hyper::header::TRANSFER_ENCODING) {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-        }
-    }
-    Ok(())
-}
-
 async fn hyper_handler<S>(
     state: Arc<Server<S>>,
     req: Request<hyper::body::Incoming>,
@@ -357,13 +330,6 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let (parts, incoming_body) = req.into_parts();
-
-    if let Err(status) = validate_request(&parts.method, &parts.headers) {
-        return Ok(Response::builder()
-            .status(status)
-            .body(Body::empty())
-            .expect("Valid status response"));
-    }
 
     let body_bytes = if parts.method == Method::GET || parts.method == Method::HEAD {
         Bytes::new()

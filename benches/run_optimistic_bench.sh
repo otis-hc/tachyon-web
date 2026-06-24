@@ -23,10 +23,10 @@ TACHYON_PID=$!
 sleep 2
 
 echo "Running wrk plaintext benchmark on Tachyon-Web..."
-wrk -t12 -c400 -d30s http://127.0.0.1:8080/
+wrk -t12 -c400 -d15s http://127.0.0.1:8080/
 echo ""
 echo "Running wrk JSON benchmark on Tachyon-Web..."
-wrk -t12 -c400 -d30s http://127.0.0.1:8080/json
+wrk -t12 -c400 -d15s http://127.0.0.1:8080/json
 
 # Kill Tachyon
 kill -9 $TACHYON_PID || true
@@ -44,10 +44,10 @@ AXUM_PID=$!
 sleep 2
 
 echo "Running wrk plaintext benchmark on Axum..."
-wrk -t12 -c400 -d30s http://127.0.0.1:8081/
+wrk -t12 -c400 -d15s http://127.0.0.1:8081/
 echo ""
 echo "Running wrk JSON benchmark on Axum..."
-wrk -t12 -c400 -d30s http://127.0.0.1:8081/json
+wrk -t12 -c400 -d15s http://127.0.0.1:8081/json
 
 # Kill Axum
 kill -9 $AXUM_PID || true

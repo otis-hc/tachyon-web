@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper::header::{CONTENT_TYPE, HeaderMap};
+use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use hyper::{Response, StatusCode};
 use serde::Serialize;
 use std::pin::Pin;
@@ -112,50 +112,41 @@ impl IntoResponse for Response<Full<Bytes>> {
 
 impl IntoResponse for StatusCode {
     fn into_response(self) -> Response<Body> {
-        Response::builder()
-            .status(self)
-            .body(Body::empty())
-            .unwrap_or_else(|_| Response::new(Body::empty()))
+        let mut res = Response::new(Body::empty());
+        *res.status_mut() = self;
+        res
     }
 }
 
 impl IntoResponse for String {
     fn into_response(self) -> Response<Body> {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Body::full(Bytes::from(self)))
-            .unwrap_or_else(|_| Response::new(Body::empty()))
+        let mut res = Response::new(Body::full(Bytes::from(self)));
+        let _ = res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        res
     }
 }
 
 impl IntoResponse for &'static str {
     fn into_response(self) -> Response<Body> {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Body::full(Bytes::from_static(self.as_bytes())))
-            .unwrap_or_else(|_| Response::new(Body::empty()))
+        let mut res = Response::new(Body::full(Bytes::from_static(self.as_bytes())));
+        let _ = res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        res
     }
 }
 
 impl IntoResponse for Vec<u8> {
     fn into_response(self) -> Response<Body> {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .body(Body::full(Bytes::from(self)))
-            .unwrap_or_else(|_| Response::new(Body::empty()))
+        let mut res = Response::new(Body::full(Bytes::from(self)));
+        let _ = res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+        res
     }
 }
 
 impl IntoResponse for &'static [u8] {
     fn into_response(self) -> Response<Body> {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .body(Body::full(Bytes::from_static(self)))
-            .unwrap_or_else(|_| Response::new(Body::empty()))
+        let mut res = Response::new(Body::full(Bytes::from_static(self)));
+        let _ = res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+        res
     }
 }
 
@@ -168,11 +159,9 @@ where
     T: Into<Bytes>,
 {
     fn into_response(self) -> Response<Body> {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "text/html; charset=utf-8")
-            .body(Body::full(self.0.into()))
-            .unwrap_or_else(|_| Response::new(Body::empty()))
+        let mut res = Response::new(Body::full(self.0.into()));
+        let _ = res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+        res
     }
 }
 
@@ -185,19 +174,18 @@ where
     T: Serialize,
 {
     fn into_response(self) -> Response<Body> {
-        match serde_json::to_vec(&self.0) {
-            Ok(bytes) => Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "application/json; charset=utf-8")
-                .body(Body::full(Bytes::from(bytes)))
-                .unwrap_or_else(|_| Response::new(Body::empty())),
-            Err(err) => Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-                .body(Body::full(Bytes::from(format!(
-                    "Failed to serialize JSON: {err}"
-                ))))
-                .unwrap_or_else(|_| Response::new(Body::empty())),
+        match simd_json::to_vec(&self.0) {
+            Ok(bytes) => {
+                let mut res = Response::new(Body::full(Bytes::from(bytes)));
+                let _ = res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                res
+            }
+            Err(err) => {
+                let mut res = Response::new(Body::full(Bytes::from(format!("Failed to serialize JSON: {err}"))));
+                *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                let _ = res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+                res
+            }
         }
     }
 }
@@ -247,7 +235,7 @@ where
         let (cookies, res) = self;
         let mut response = res.into_response();
         for cookie in cookies.jar.delta() {
-            if let Ok(header_val) = hyper::header::HeaderValue::from_str(&cookie.encoded().to_string()) {
+            if let Ok(header_val) = HeaderValue::from_str(&cookie.encoded().to_string()) {
                 let _ = response.headers_mut().append(hyper::header::SET_COOKIE, header_val);
             }
         }
@@ -264,7 +252,7 @@ where
         let mut response = res.into_response();
         *response.status_mut() = status;
         for cookie in cookies.jar.delta() {
-            if let Ok(header_val) = hyper::header::HeaderValue::from_str(&cookie.encoded().to_string()) {
+            if let Ok(header_val) = HeaderValue::from_str(&cookie.encoded().to_string()) {
                 let _ = response.headers_mut().append(hyper::header::SET_COOKIE, header_val);
             }
         }

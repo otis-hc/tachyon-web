@@ -26,12 +26,12 @@ use crate::http::response::{Body, IntoResponse};
 pub type BoxedFuture = Pin<Box<dyn Future<Output = Response<Body>> + Send + 'static>>;
 
 /// A type-erased asynchronous handler.
-pub type BoxedHandler<S> = Arc<dyn Fn(Request<Bytes>, S) -> BoxedFuture + Send + Sync + 'static>;
+pub type BoxedHandler<S> = Arc<dyn Fn(Request<Bytes>, &S) -> BoxedFuture + Send + Sync + 'static>;
 
 /// Trait for types that can handle HTTP requests.
 pub trait Handler<T, S>: Clone + Send + Sync + 'static {
     /// Call the handler with the given request and state.
-    fn call(self, req: Request<Bytes>, state: S) -> BoxedFuture;
+    fn call(self, req: Request<Bytes>, state: &S) -> BoxedFuture;
 }
 
 // ----------------------------------------------------------------------
@@ -45,7 +45,7 @@ where
     Fut: Future<Output = Res> + Send + 'static,
     Res: IntoResponse + Send + 'static,
 {
-    fn call(self, _req: Request<Bytes>, _state: S) -> BoxedFuture {
+    fn call(self, _req: Request<Bytes>, _state: &S) -> BoxedFuture {
         Box::pin(async move { self().await.into_response() })
     }
 }
@@ -58,9 +58,9 @@ where
     Res: IntoResponse + Send + 'static,
     A1: FromRequest<S> + Send + 'static,
 {
-    fn call(self, req: Request<Bytes>, state: S) -> BoxedFuture {
+    fn call(self, req: Request<Bytes>, state: &S) -> BoxedFuture {
         let mut req = req;
-        let a1 = match A1::from_request(&mut req, &state) {
+        let a1 = match A1::from_request(&mut req, state) {
             Ok(val) => val,
             Err(rej) => return Box::pin(async move { rej.into_response() }),
         };
@@ -77,13 +77,13 @@ where
     A1: FromRequest<S> + Send + 'static,
     A2: FromRequest<S> + Send + 'static,
 {
-    fn call(self, req: Request<Bytes>, state: S) -> BoxedFuture {
+    fn call(self, req: Request<Bytes>, state: &S) -> BoxedFuture {
         let mut req = req;
-        let a1 = match A1::from_request(&mut req, &state) {
+        let a1 = match A1::from_request(&mut req, state) {
             Ok(val) => val,
             Err(rej) => return Box::pin(async move { rej.into_response() }),
         };
-        let a2 = match A2::from_request(&mut req, &state) {
+        let a2 = match A2::from_request(&mut req, state) {
             Ok(val) => val,
             Err(rej) => return Box::pin(async move { rej.into_response() }),
         };
@@ -101,17 +101,17 @@ where
     A2: FromRequest<S> + Send + 'static,
     A3: FromRequest<S> + Send + 'static,
 {
-    fn call(self, req: Request<Bytes>, state: S) -> BoxedFuture {
+    fn call(self, req: Request<Bytes>, state: &S) -> BoxedFuture {
         let mut req = req;
-        let a1 = match A1::from_request(&mut req, &state) {
+        let a1 = match A1::from_request(&mut req, state) {
             Ok(val) => val,
             Err(rej) => return Box::pin(async move { rej.into_response() }),
         };
-        let a2 = match A2::from_request(&mut req, &state) {
+        let a2 = match A2::from_request(&mut req, state) {
             Ok(val) => val,
             Err(rej) => return Box::pin(async move { rej.into_response() }),
         };
-        let a3 = match A3::from_request(&mut req, &state) {
+        let a3 = match A3::from_request(&mut req, state) {
             Ok(val) => val,
             Err(rej) => return Box::pin(async move { rej.into_response() }),
         };
@@ -130,21 +130,21 @@ where
     A3: FromRequest<S> + Send + 'static,
     A4: FromRequest<S> + Send + 'static,
 {
-    fn call(self, req: Request<Bytes>, state: S) -> BoxedFuture {
+    fn call(self, req: Request<Bytes>, state: &S) -> BoxedFuture {
         let mut req = req;
-        let a1 = match A1::from_request(&mut req, &state) {
+        let a1 = match A1::from_request(&mut req, state) {
             Ok(val) => val,
             Err(rej) => return Box::pin(async move { rej.into_response() }),
         };
-        let a2 = match A2::from_request(&mut req, &state) {
+        let a2 = match A2::from_request(&mut req, state) {
             Ok(val) => val,
             Err(rej) => return Box::pin(async move { rej.into_response() }),
         };
-        let a3 = match A3::from_request(&mut req, &state) {
+        let a3 = match A3::from_request(&mut req, state) {
             Ok(val) => val,
             Err(rej) => return Box::pin(async move { rej.into_response() }),
         };
-        let a4 = match A4::from_request(&mut req, &state) {
+        let a4 = match A4::from_request(&mut req, state) {
             Ok(val) => val,
             Err(rej) => return Box::pin(async move { rej.into_response() }),
         };
@@ -538,7 +538,7 @@ where
     /// Route an incoming request, returning the resulting HTTP response.
     pub async fn handle_request(&self, req: Request<Bytes>) -> Response<Body> {
         let mut req = req;
-        let path_str = req.uri().path().to_string(); // Need to own it because we mutate req later, but we use references
+        let path_str = req.uri().path();
 
         let mut extracted_params = None;
         let mut extracted_router = None;
@@ -639,7 +639,7 @@ where
             };
 
             if let Some(h) = handler {
-                h(req, (*self.state).clone()).await
+                h(req, &self.state).await
             } else {
                 Response::builder()
                     .status(StatusCode::METHOD_NOT_ALLOWED)
