@@ -5,7 +5,6 @@ use bytes::Bytes;
 use hyper::header::HeaderMap;
 use hyper::{Method, StatusCode, Uri};
 use serde::de::DeserializeOwned;
-use std::collections::HashMap;
 use std::convert::Infallible;
 use cookie::{Cookie, CookieJar};
 
@@ -47,11 +46,248 @@ where
 
 /// Extractor for path parameters.
 #[derive(Debug, Clone)]
+struct QueryIter<'de> {
+    input: &'de str,
+}
+
+struct CoercingCowDeserializer<'de> {
+    val: std::borrow::Cow<'de, str>,
+}
+
+impl<'de> serde::de::Deserializer<'de> for CoercingCowDeserializer<'de> {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.val {
+            std::borrow::Cow::Borrowed(s) => visitor.visit_borrowed_str(s),
+            std::borrow::Cow::Owned(s) => visitor.visit_string(s),
+        }
+    }
+
+    fn deserialize_str<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.val {
+            std::borrow::Cow::Borrowed(s) => visitor.visit_borrowed_str(s),
+            std::borrow::Cow::Owned(s) => visitor.visit_string(s),
+        }
+    }
+
+    fn deserialize_string<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_u8<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        let n = self.val.parse::<u8>().map_err(|e| serde::de::Error::custom(e.to_string()))?;
+        visitor.visit_u8(n)
+    }
+
+    fn deserialize_u16<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        let n = self.val.parse::<u16>().map_err(|e| serde::de::Error::custom(e.to_string()))?;
+        visitor.visit_u16(n)
+    }
+
+    fn deserialize_u32<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        let n = self.val.parse::<u32>().map_err(|e| serde::de::Error::custom(e.to_string()))?;
+        visitor.visit_u32(n)
+    }
+
+    fn deserialize_u64<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        let n = self.val.parse::<u64>().map_err(|e| serde::de::Error::custom(e.to_string()))?;
+        visitor.visit_u64(n)
+    }
+
+    fn deserialize_i8<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        let n = self.val.parse::<i8>().map_err(|e| serde::de::Error::custom(e.to_string()))?;
+        visitor.visit_i8(n)
+    }
+
+    fn deserialize_i16<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        let n = self.val.parse::<i16>().map_err(|e| serde::de::Error::custom(e.to_string()))?;
+        visitor.visit_i16(n)
+    }
+
+    fn deserialize_i32<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        let n = self.val.parse::<i32>().map_err(|e| serde::de::Error::custom(e.to_string()))?;
+        visitor.visit_i32(n)
+    }
+
+    fn deserialize_i64<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        let n = self.val.parse::<i64>().map_err(|e| serde::de::Error::custom(e.to_string()))?;
+        visitor.visit_i64(n)
+    }
+
+    fn deserialize_f32<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        let n = self.val.parse::<f32>().map_err(|e| serde::de::Error::custom(e.to_string()))?;
+        visitor.visit_f32(n)
+    }
+
+    fn deserialize_f64<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        let n = self.val.parse::<f64>().map_err(|e| serde::de::Error::custom(e.to_string()))?;
+        visitor.visit_f64(n)
+    }
+
+    fn deserialize_bool<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        let b = match self.val.as_ref() {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => self.val.parse::<bool>().map_err(|e| serde::de::Error::custom(e.to_string()))?,
+        };
+        visitor.visit_bool(b)
+    }
+
+    fn deserialize_option<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_enum<V>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        use serde::de::IntoDeserializer;
+        visitor.visit_enum(self.val.into_deserializer())
+    }
+
+    serde::forward_to_deserialize_any! {
+        char bytes byte_buf unit unit_struct newtype_struct
+        seq tuple tuple_struct map struct identifier ignored_any
+    }
+}
+
+impl<'de> serde::de::IntoDeserializer<'de, serde::de::value::Error> for CoercingCowDeserializer<'de> {
+    type Deserializer = Self;
+    fn into_deserializer(self) -> Self {
+        self
+    }
+}
+
+impl<'de> Iterator for QueryIter<'de> {
+    type Item = (std::borrow::Cow<'de, str>, CoercingCowDeserializer<'de>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.input.is_empty() {
+            return None;
+        }
+
+        let bytes = self.input.as_bytes();
+        let len = bytes.len();
+        let end = memchr::memchr(b'&', bytes).unwrap_or(len);
+        let pair_str = &self.input[..end];
+
+        if end < len {
+            self.input = &self.input[end + 1..];
+        } else {
+            self.input = "";
+        }
+
+        if pair_str.is_empty() {
+            return self.next();
+        }
+
+        let pair_bytes = pair_str.as_bytes();
+        let (key_raw, val_raw) = if let Some(eq_idx) = memchr::memchr(b'=', pair_bytes) {
+            (&pair_str[..eq_idx], &pair_str[eq_idx + 1..])
+        } else {
+            (pair_str, "")
+        };
+
+        let key = decode_query_param(key_raw);
+        let val = decode_query_param(val_raw);
+        Some((key, CoercingCowDeserializer { val }))
+    }
+}
+
+fn decode_query_param(s: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = s.as_bytes();
+    if memchr::memchr(b'%', bytes).is_none() && memchr::memchr(b'+', bytes).is_none() {
+        return std::borrow::Cow::Borrowed(s);
+    }
+
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                    if let Ok(val) = u8::from_str_radix(hex, 16) {
+                        decoded.push(val);
+                        i += 3;
+                        continue;
+                    }
+                }
+                decoded.push(b'%');
+                i += 1;
+            }
+            b'+' => {
+                decoded.push(b' ');
+                i += 1;
+            }
+            b => {
+                decoded.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded)
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or_else(|_| std::borrow::Cow::Borrowed(s))
+}
+
+/// Extractor for URI path parameters.
+#[derive(Debug, Clone)]
 pub struct Path<T>(pub T);
 
 /// Internal path parameters container stored in request extensions.
 #[derive(Debug, Clone)]
-pub struct PathParams(pub HashMap<String, String>);
+pub struct PathParams(pub Vec<(String, String)>);
 
 impl<S, T> FromRequest<S> for Path<T>
 where
@@ -69,20 +305,17 @@ where
                 message: "No path parameters found in request extensions".to_string(),
             })?;
 
-        let cap = params.iter().map(|(k, v)| k.len() + v.len() + 2).sum::<usize>();
-        let mut query_buf = String::with_capacity(cap);
-        for (i, (k, v)) in params.iter().enumerate() {
-            if i > 0 {
-                query_buf.push('&');
-            }
-            query_buf.push_str(k);
-            query_buf.push('=');
-            query_buf.push_str(v);
-        }
-
-        serde_urlencoded::from_str::<T>(&query_buf)
+        let map_de = serde::de::value::MapDeserializer::new(
+            params.iter().map(|(k, v)| {
+                (
+                    std::borrow::Cow::Borrowed(k.as_str()),
+                    CoercingCowDeserializer { val: std::borrow::Cow::Borrowed(v.as_str()) },
+                )
+            })
+        );
+        T::deserialize(map_de)
             .map(Path)
-            .map_err(|e| Error::Rejection {
+            .map_err(|e: serde::de::value::Error| Error::Rejection {
                 status: StatusCode::BAD_REQUEST,
                 message: format!("Failed to deserialize path parameters: {e}"),
             })
@@ -101,9 +334,11 @@ where
 
     fn from_request(req: &mut hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
         let query_str = req.uri().query().unwrap_or("");
-        serde_urlencoded::from_str::<T>(query_str)
+        let iter = QueryIter { input: query_str };
+        let map_de = serde::de::value::MapDeserializer::new(iter);
+        T::deserialize(map_de)
             .map(Query)
-            .map_err(|e| Error::Rejection {
+            .map_err(|e: serde::de::value::Error| Error::Rejection {
                 status: StatusCode::BAD_REQUEST,
                 message: format!("Failed to deserialize query parameters: {e}"),
             })
@@ -188,9 +423,12 @@ where
 
     fn from_request(req: &mut hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
         let body = std::mem::take(req.body_mut());
-        serde_urlencoded::from_bytes::<T>(&body)
+        let body_str = std::str::from_utf8(&body).unwrap_or("");
+        let iter = QueryIter { input: body_str };
+        let map_de = serde::de::value::MapDeserializer::new(iter);
+        T::deserialize(map_de)
             .map(Form)
-            .map_err(|e| Error::Rejection {
+            .map_err(|e: serde::de::value::Error| Error::Rejection {
                 status: StatusCode::UNPROCESSABLE_ENTITY,
                 message: format!("Failed to deserialize form payload: {e}"),
             })
@@ -250,7 +488,7 @@ impl<S> FromRequest<S> for Cookies {
         let mut jar = CookieJar::new();
         if let Some(cookie_header) = req.headers().get(hyper::header::COOKIE) {
             if let Ok(cookie_str) = cookie_header.to_str() {
-                for c in Cookie::split_parse_encoded(cookie_str.to_string()).flatten() {
+                for c in Cookie::split_parse_encoded(cookie_str).flatten() {
                     jar.add_original(c.into_owned());
                 }
             }

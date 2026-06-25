@@ -10,7 +10,6 @@
 
 use bytes::Bytes;
 use hyper::{Method, Request, Response, StatusCode};
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -423,16 +422,15 @@ where
         let content = std::fs::read(file_path)
             .unwrap_or_else(|_| panic!("serve_file: Critical missing file at {}", file_path));
         let content_bytes = Bytes::from(content);
-        let mime_type = mime_guess::from_path(file_path).first_raw().unwrap_or("application/octet-stream");
+        let mime_type = static_dir::guess_mime_type(std::path::Path::new(file_path));
 
         self.route(path, get(move |_req: Request<Bytes>| {
             let body_content = content_bytes.clone();
             async move {
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(hyper::header::CONTENT_TYPE, mime_type)
-                    .body(Body::full(body_content))
-                    .expect("valid response")
+                let mut resp = Response::new(Body::full(body_content));
+                let mime_val = hyper::header::HeaderValue::from_static(mime_type);
+                let _ = resp.headers_mut().insert(hyper::header::CONTENT_TYPE, mime_val);
+                resp
             }
         }))
     }
@@ -442,24 +440,22 @@ where
     /// or files that change frequently, where startup preloading is undesirable.
     pub fn serve_file_dynamic(self, path: &str, file_path: &str) -> Self {
         let file_path_str = file_path.to_string();
-        let mime_type = mime_guess::from_path(file_path).first_raw().unwrap_or("application/octet-stream");
+        let mime_type = static_dir::guess_mime_type(std::path::Path::new(file_path));
 
         self.route(path, get(move |_req: Request<Bytes>| {
             let fp = file_path_str.clone();
             async move {
                 match tokio::fs::read(&fp).await {
                     Ok(content) => {
-                        Response::builder()
-                            .status(StatusCode::OK)
-                            .header(hyper::header::CONTENT_TYPE, mime_type)
-                            .body(Body::full(Bytes::from(content)))
-                            .expect("valid response")
+                        let mut resp = Response::new(Body::full(Bytes::from(content)));
+                        let mime_val = hyper::header::HeaderValue::from_static(mime_type);
+                        let _ = resp.headers_mut().insert(hyper::header::CONTENT_TYPE, mime_val);
+                        resp
                     }
                     Err(_) => {
-                        Response::builder()
-                            .status(StatusCode::NOT_FOUND)
-                            .body(Body::empty())
-                            .expect("valid response")
+                        let mut resp = Response::new(Body::empty());
+                        *resp.status_mut() = StatusCode::NOT_FOUND;
+                        resp
                     }
                 }
             }
@@ -546,9 +542,9 @@ where
         // Try exact match first
         if let Ok(m) = self.matcher.at(&path_str) {
             if !m.params.is_empty() {
-                let mut params = HashMap::with_capacity(m.params.len());
+                let mut params = Vec::with_capacity(m.params.len());
                 for (k, v) in m.params.iter() {
-                    let _ = params.insert(k.to_string(), v.to_string());
+                    params.push((k.to_string(), v.to_string()));
                 }
                 extracted_params = Some(params);
             }
@@ -562,21 +558,21 @@ where
                 if let Ok(m) = self.matcher.at(&path_str[..path_str.len() - 1]) {
                     extracted_router = Some(m.value.clone());
                     if !m.params.is_empty() {
-                        let mut params = HashMap::with_capacity(m.params.len());
-                        for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
+                        let mut params = Vec::with_capacity(m.params.len());
+                        for (k, v) in m.params.iter() { params.push((k.to_string(), v.to_string())); }
                         extracted_params = Some(params);
                     }
                     true
                 } else { false }
             } else if !has_slash {
                 let mut p = String::with_capacity(path_str.len() + 1);
-                p.push_str(&path_str);
+                p.push_str(path_str);
                 p.push('/');
                 if let Ok(m) = self.matcher.at(&p) {
                     extracted_router = Some(m.value.clone());
                     if !m.params.is_empty() {
-                        let mut params = HashMap::with_capacity(m.params.len());
-                        for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
+                        let mut params = Vec::with_capacity(m.params.len());
+                        for (k, v) in m.params.iter() { params.push((k.to_string(), v.to_string())); }
                         extracted_params = Some(params);
                     }
                     true
@@ -588,8 +584,8 @@ where
                 if let Ok(m) = self.matcher.at(&path_lower) {
                     extracted_router = Some(m.value.clone());
                     if !m.params.is_empty() {
-                        let mut params = HashMap::with_capacity(m.params.len());
-                        for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
+                        let mut params = Vec::with_capacity(m.params.len());
+                        for (k, v) in m.params.iter() { params.push((k.to_string(), v.to_string())); }
                         extracted_params = Some(params);
                     }
                 } else {
@@ -598,8 +594,8 @@ where
                         if let Ok(m) = self.matcher.at(&path_lower[..path_lower.len() - 1]) {
                             extracted_router = Some(m.value.clone());
                             if !m.params.is_empty() {
-                                let mut params = HashMap::with_capacity(m.params.len());
-                                for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
+                                let mut params = Vec::with_capacity(m.params.len());
+                                for (k, v) in m.params.iter() { params.push((k.to_string(), v.to_string())); }
                                 extracted_params = Some(params);
                             }
                         }
@@ -610,8 +606,8 @@ where
                         if let Ok(m) = self.matcher.at(&p) {
                             extracted_router = Some(m.value.clone());
                             if !m.params.is_empty() {
-                                let mut params = HashMap::with_capacity(m.params.len());
-                                for (k, v) in m.params.iter() { let _ = params.insert(k.to_string(), v.to_string()); }
+                                let mut params = Vec::with_capacity(m.params.len());
+                                for (k, v) in m.params.iter() { params.push((k.to_string(), v.to_string())); }
                                 extracted_params = Some(params);
                             }
                         }

@@ -236,7 +236,7 @@ impl CspManager {
         let mut nonce_bytes = [0u8; 16];
         aws_lc_rs::rand::fill(&mut nonce_bytes).expect("rng failed");
         let mut nonce_buf = [0u8; 24];
-        let len = STANDARD.encode_into(&nonce_bytes, &mut nonce_buf).expect("valid base64 buf");
+        let len = STANDARD.encode_into(nonce_bytes, &mut nonce_buf).expect("valid base64 buf");
         let nonce = std::str::from_utf8(&nonce_buf[..len]).expect("valid utf8");
 
         let ac = AhoCorasick::new(["<script", "<style"]).expect("valid ac");

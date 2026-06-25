@@ -1,10 +1,86 @@
 use crate::http::response::{Body, IntoResponse};
 use bytes::Bytes;
-use hyper::{Response, StatusCode, header::CONTENT_TYPE};
+use hyper::{Response, StatusCode, header::{CONTENT_TYPE, CONTENT_SECURITY_POLICY}};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs;
+
+/// Helper function to perform high-speed, zero-DB compile-time optimized extension match.
+pub(crate) fn guess_mime_type(path: &Path) -> &'static str {
+    let ext = path.extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    
+    match ext.as_str() {
+        // Web Fundamentals
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "application/javascript",
+        "json" => "application/json",
+        "wasm" => "application/wasm",
+        "webmanifest" => "application/manifest+json",
+        "xml" => "text/xml",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+
+        // Images
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" | "svgz" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "tiff" | "tif" => "image/tiff",
+
+        // Fonts
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "eot" => "application/vnd.ms-fontobject",
+
+        // Audio
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+
+        // Video
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "mpeg" | "mpg" => "video/mpeg",
+
+        // Documents
+        "pdf" => "application/pdf",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "rtf" => "application/rtf",
+
+        // Archives & Compressed
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" => "application/gzip",
+        "bz2" => "application/x-bzip2",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+
+        // Default fallback
+        _ => "application/octet-stream",
+    }
+}
 
 /// A handler for serving static directories and files natively.
 /// Provides Axum-like ergonomics with Nginx-like performance.
@@ -22,8 +98,7 @@ pub struct ServeDir {
 #[derive(Clone, Debug)]
 struct StaticAsset {
     content: Bytes,
-    mime_type: &'static str,
-    csp_header: Option<String>,
+    headers: hyper::HeaderMap,
 }
 
 impl ServeDir {
@@ -78,13 +153,22 @@ impl ServeDir {
             } else {
                 let content = fs::read(&path).await?;
                 let relative = path.strip_prefix(base).expect("prefix matches").to_string_lossy().trim_start_matches('/').to_string();
-                let mime_type = mime_guess::from_path(&path).first_raw().unwrap_or("application/octet-stream");
+                let mime_type = guess_mime_type(&path);
                 
-                let csp_header = if mime_type == "text/html" {
-                    csp_mgr.map(|mgr| mgr.compute_static_csp_header(&content))
-                } else { None };
+                let mut headers = hyper::HeaderMap::new();
+                let mime_val = hyper::header::HeaderValue::from_static(mime_type);
+                let _ = headers.insert(CONTENT_TYPE, mime_val);
 
-                let _ = cache.insert(relative, StaticAsset { content: Bytes::from(content), mime_type, csp_header });
+                if mime_type.starts_with("text/html") {
+                    if let Some(mgr) = csp_mgr {
+                        let csp_val_str = mgr.compute_static_csp_header(&content);
+                        if let Ok(csp_val) = hyper::header::HeaderValue::from_str(&csp_val_str) {
+                            let _ = headers.insert(CONTENT_SECURITY_POLICY, csp_val);
+                        }
+                    }
+                }
+
+                let _ = cache.insert(relative, StaticAsset { content: Bytes::from(content), headers });
             }
         }
         Ok(())
@@ -110,17 +194,9 @@ impl ServeDir {
         // 1. Serve from memory cache if preloaded
         if let Some(cache) = &self.memory_cache {
             if let Some(asset) = cache.get(resolved_path) {
-                let mut builder = Response::builder()
-                    .status(StatusCode::OK)
-                    .header(CONTENT_TYPE, asset.mime_type);
-                
-                if let Some(csp) = &asset.csp_header {
-                    builder = builder.header("Content-Security-Policy", csp);
-                }
-
-                return Ok(builder
-                    .body(Body::full(asset.content.clone()))
-                    .expect("valid response"));
+                let mut resp = Response::new(Body::full(asset.content.clone()));
+                *resp.headers_mut() = asset.headers.clone();
+                return Ok(resp);
             } else {
                 return Err(StatusCode::NOT_FOUND);
             }
@@ -134,21 +210,22 @@ impl ServeDir {
 
         match fs::read(&full_path).await {
             Ok(content) => {
-                let mime_type = mime_guess::from_path(&full_path).first_raw().unwrap_or("application/octet-stream");
-                let mut builder = Response::builder()
-                    .status(StatusCode::OK)
-                    .header(CONTENT_TYPE, mime_type);
+                let mime_type = guess_mime_type(&full_path);
+                let mut resp = Response::new(Body::full(Bytes::from(content.clone())));
+                
+                let mime_val = hyper::header::HeaderValue::from_static(mime_type);
+                let _ = resp.headers_mut().insert(CONTENT_TYPE, mime_val);
 
-                if mime_type == "text/html" {
-                    if let Some(csp) = &self.csp_manager {
-                        let csp_val = csp.compute_static_csp_header(&content);
-                        builder = builder.header("Content-Security-Policy", csp_val);
+                if mime_type.starts_with("text/html") {
+                    if let Some(mgr) = &self.csp_manager {
+                        let csp_val_str = mgr.compute_static_csp_header(&content);
+                        if let Ok(csp_val) = hyper::header::HeaderValue::from_str(&csp_val_str) {
+                            let _ = resp.headers_mut().insert(CONTENT_SECURITY_POLICY, csp_val);
+                        }
                     }
                 }
 
-                Ok(builder
-                    .body(Body::full(Bytes::from(content)))
-                    .expect("valid response"))
+                Ok(resp)
             }
             Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
         }
@@ -163,8 +240,7 @@ impl ServeDir {
             let this = self.clone();
             async move {
                 let path = req.extensions().get::<crate::routing::extract::PathParams>()
-                    .and_then(|p| p.0.get("path"))
-                    .map(|s| s.as_str())
+                    .and_then(|p| p.0.iter().find(|(k, _)| k == "path").map(|(_, v)| v.as_str()))
                     .unwrap_or_else(|| req.uri().path());
                 
                 let clean_path = path.trim_start_matches('/');
