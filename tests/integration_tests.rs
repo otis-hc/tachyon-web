@@ -1,0 +1,540 @@
+//! Comprehensive integration tests covering correctness, security, and edge cases.
+//!
+//! These tests spin up real in-process HTTP servers and exercise the framework
+//! through a full network stack using `reqwest`.
+
+#![allow(missing_docs)]
+#![allow(clippy::unwrap_used)]
+
+use bytes::Bytes;
+use hyper::{Request, StatusCode};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tachyon_web::{
+    delete, get, patch, post, put,
+    http::response::{Html, Json},
+    routing::extract::{Form, Path, Query, State},
+    Router, Server,
+};
+use tokio::net::TcpListener;
+
+// ─── helpers ──────────────────────────────────────────────────────────────────
+
+async fn spawn_server(router: Router<()>) -> (u16, tokio::task::JoinHandle<()>) {
+    let compiled = router.with_state(()).compile().expect("compile");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("local_addr").port();
+    let server = Server::new(compiled);
+    let handle = tokio::spawn(async move {
+        server.serve_http(listener).await.expect("serve_http");
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    (port, handle)
+}
+
+fn client() -> Client { Client::new() }
+
+// ─── Basic routing ────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_get_root() {
+    async fn handler() -> &'static str { "hello" }
+    let (port, _h) = spawn_server(Router::new().route("/", get(handler))).await;
+    let res = client().get(format!("http://127.0.0.1:{}/", port)).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "hello");
+}
+
+#[tokio::test]
+async fn test_method_not_allowed_returns_405_with_allow() {
+    async fn handler() -> &'static str { "ok" }
+    let (port, _h) = spawn_server(Router::new().route("/only-get", get(handler))).await;
+    let res = client().post(format!("http://127.0.0.1:{}/only-get", port)).send().await.unwrap();
+    assert_eq!(res.status(), 405);
+    let allow = res.headers().get("allow").expect("Allow header");
+    assert!(allow.to_str().unwrap().contains("GET"));
+}
+
+#[tokio::test]
+async fn test_not_found_returns_404() {
+    async fn handler() -> &'static str { "ok" }
+    let (port, _h) = spawn_server(Router::new().route("/exists", get(handler))).await;
+    let res = client().get(format!("http://127.0.0.1:{}/nope", port)).send().await.unwrap();
+    assert_eq!(res.status(), 404);
+}
+
+#[tokio::test]
+async fn test_all_http_methods() {
+    async fn handler() -> &'static str { "ok" }
+    let router = Router::new().route(
+        "/multi",
+        get(handler).post(handler).put(handler).delete(handler).patch(handler),
+    );
+    let (port, _h) = spawn_server(router).await;
+    let base = format!("http://127.0.0.1:{}/multi", port);
+    let c = client();
+    for (method, req) in [
+        ("GET", c.get(&base).build().unwrap()),
+        ("POST", c.post(&base).build().unwrap()),
+        ("PUT", c.put(&base).build().unwrap()),
+        ("DELETE", c.delete(&base).build().unwrap()),
+        ("PATCH", c.patch(&base).build().unwrap()),
+    ] {
+        let res = c.execute(req).await.unwrap();
+        assert_eq!(res.status(), 200, "{method} should be 200");
+    }
+}
+
+// ─── Path parameters ──────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, Serialize)]
+struct UserParams { id: u32, name: String }
+
+#[tokio::test]
+async fn test_path_params_deserialized() {
+    async fn handler(Path(p): Path<UserParams>) -> Json<UserParams> { Json(p) }
+    let (port, _h) = spawn_server(Router::new().route("/user/:id/:name", get(handler))).await;
+    let res = client().get(format!("http://127.0.0.1:{}/user/42/alice", port)).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let user: UserParams = res.json().await.unwrap();
+    assert_eq!(user.id, 42);
+    assert_eq!(user.name, "alice");
+}
+
+#[tokio::test]
+async fn test_path_param_type_mismatch_returns_400() {
+    async fn handler(Path(p): Path<UserParams>) -> Json<UserParams> { Json(p) }
+    let (port, _h) = spawn_server(Router::new().route("/user/:id/:name", get(handler))).await;
+    // "abc" can't parse as u32
+    let res = client().get(format!("http://127.0.0.1:{}/user/abc/bob", port)).send().await.unwrap();
+    assert_eq!(res.status(), 400);
+}
+
+// ─── Query parameters ─────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct SearchQuery { q: String, page: Option<u32> }
+
+#[tokio::test]
+async fn test_query_extraction() {
+    async fn handler(Query(q): Query<SearchQuery>) -> String {
+        format!("q={} page={}", q.q, q.page.unwrap_or(1))
+    }
+    let (port, _h) = spawn_server(Router::new().route("/search", get(handler))).await;
+    let res = client()
+        .get(format!("http://127.0.0.1:{}/search?q=rust&page=3", port))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "q=rust page=3");
+}
+
+#[tokio::test]
+async fn test_query_url_encoded() {
+    async fn handler(Query(q): Query<SearchQuery>) -> String { q.q }
+    let (port, _h) = spawn_server(Router::new().route("/search", get(handler))).await;
+    let res = client()
+        .get(format!("http://127.0.0.1:{}/search?q=hello+world", port))
+        .send().await.unwrap();
+    assert_eq!(res.text().await.unwrap(), "hello world");
+}
+
+#[tokio::test]
+async fn test_query_percent_encoded() {
+    async fn handler(Query(q): Query<SearchQuery>) -> String { q.q }
+    let (port, _h) = spawn_server(Router::new().route("/search", get(handler))).await;
+    let res = client()
+        .get(format!("http://127.0.0.1:{}/search?q=foo%20bar", port))
+        .send().await.unwrap();
+    assert_eq!(res.text().await.unwrap(), "foo bar");
+}
+
+// ─── JSON extractor ───────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Payload { value: String }
+
+#[tokio::test]
+async fn test_json_extractor_ok() {
+    async fn handler(tachyon_web::Json(p): tachyon_web::Json<Payload>) -> Json<Payload> {
+        Json(p)
+    }
+    let (port, _h) = spawn_server(Router::new().route("/echo", post(handler))).await;
+    let res = client()
+        .post(format!("http://127.0.0.1:{}/echo", port))
+        .json(&Payload { value: "test".into() })
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let p: Payload = res.json().await.unwrap();
+    assert_eq!(p.value, "test");
+}
+
+#[tokio::test]
+async fn test_json_extractor_wrong_content_type_415() {
+    async fn handler(tachyon_web::Json(p): tachyon_web::Json<Payload>) -> Json<Payload> {
+        Json(p)
+    }
+    let (port, _h) = spawn_server(Router::new().route("/echo", post(handler))).await;
+    let res = client()
+        .post(format!("http://127.0.0.1:{}/echo", port))
+        .header("content-type", "text/plain")
+        .body("{\"value\":\"test\"}")
+        .send().await.unwrap();
+    assert_eq!(res.status(), 415, "wrong content-type must return 415");
+}
+
+#[tokio::test]
+async fn test_json_extractor_malformed_422() {
+    async fn handler(tachyon_web::Json(p): tachyon_web::Json<Payload>) -> Json<Payload> {
+        Json(p)
+    }
+    let (port, _h) = spawn_server(Router::new().route("/echo", post(handler))).await;
+    let res = client()
+        .post(format!("http://127.0.0.1:{}/echo", port))
+        .header("content-type", "application/json")
+        .body("not json at all !!!")
+        .send().await.unwrap();
+    assert_eq!(res.status(), 422, "malformed json must return 422");
+}
+
+// ─── Form extractor ───────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, Serialize)]
+struct FormData { username: String, age: u8 }
+
+#[tokio::test]
+async fn test_form_extractor_ok() {
+    async fn handler(Form(f): Form<FormData>) -> Json<FormData> { Json(f) }
+    let (port, _h) = spawn_server(Router::new().route("/form", post(handler))).await;
+    let res = client()
+        .post(format!("http://127.0.0.1:{}/form", port))
+        .form(&[("username", "alice"), ("age", "30")])
+        .send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let f: FormData = res.json().await.unwrap();
+    assert_eq!(f.username, "alice");
+    assert_eq!(f.age, 30);
+}
+
+#[tokio::test]
+async fn test_form_extractor_wrong_content_type_415() {
+    async fn handler(Form(f): Form<FormData>) -> Json<FormData> { Json(f) }
+    let (port, _h) = spawn_server(Router::new().route("/form", post(handler))).await;
+    let res = client()
+        .post(format!("http://127.0.0.1:{}/form", port))
+        .header("content-type", "application/json")
+        .body("username=alice&age=30")
+        .send().await.unwrap();
+    assert_eq!(res.status(), 415);
+}
+
+// ─── State extractor ──────────────────────────────────────────────────────────
+
+#[derive(Clone, Default)]
+struct AppState { greeting: String }
+
+#[tokio::test]
+async fn test_state_extractor() {
+    async fn handler(State(s): State<AppState>) -> String { s.greeting }
+    let compiled = Router::new()
+        .route("/greet", get(handler))
+        .with_state(AppState { greeting: "howdy".into() })
+        .compile().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _h = tokio::spawn(async move { Server::new(compiled).serve_http(listener).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let res = client().get(format!("http://127.0.0.1:{}/greet", port)).send().await.unwrap();
+    assert_eq!(res.text().await.unwrap(), "howdy");
+}
+
+// ─── Response types ───────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_html_response_content_type() {
+    async fn handler() -> Html<&'static str> { Html("<h1>hi</h1>") }
+    let (port, _h) = spawn_server(Router::new().route("/", get(handler))).await;
+    let res = client().get(format!("http://127.0.0.1:{}/", port)).send().await.unwrap();
+    let ct = res.headers().get("content-type").unwrap().to_str().unwrap();
+    assert!(ct.contains("text/html"), "ct: {ct}");
+}
+
+#[tokio::test]
+async fn test_status_code_response() {
+    async fn handler() -> StatusCode { StatusCode::CREATED }
+    let (port, _h) = spawn_server(Router::new().route("/create", post(handler))).await;
+    let res = client().post(format!("http://127.0.0.1:{}/create", port)).send().await.unwrap();
+    assert_eq!(res.status(), 201);
+}
+
+#[tokio::test]
+async fn test_tuple_status_response() {
+    async fn handler() -> (StatusCode, &'static str) { (StatusCode::ACCEPTED, "accepted") }
+    let (port, _h) = spawn_server(Router::new().route("/acc", post(handler))).await;
+    let res = client().post(format!("http://127.0.0.1:{}/acc", port)).send().await.unwrap();
+    assert_eq!(res.status(), 202);
+    assert_eq!(res.text().await.unwrap(), "accepted");
+}
+
+// ─── Body size limits ─────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_oversized_body_returns_413() {
+    async fn handler(tachyon_web::Json(_p): tachyon_web::Json<Payload>) -> &'static str { "ok" }
+    let compiled = Router::new()
+        .route("/upload", post(handler))
+        .with_state(())
+        .compile().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _h = tokio::spawn(async move {
+        Server::new(compiled)
+            .max_body_size(100) // tiny limit
+            .serve_http(listener).await.unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Send 200 bytes of JSON (exceeds 100-byte limit)
+    let big_value = "x".repeat(200);
+    let res = client()
+        .post(format!("http://127.0.0.1:{}/upload", port))
+        .header("content-type", "application/json")
+        .body(format!("{{\"value\":\"{big_value}\"}}"))
+        .send().await.unwrap();
+    assert_eq!(res.status(), 413, "oversized body must return 413");
+}
+
+// ─── Trailing slash normalisation ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_trailing_slash_strip_e2e() {
+    async fn handler() -> &'static str { "ok" }
+    let (port, _h) = spawn_server(Router::new().route("/no-slash", get(handler))).await;
+    let res = client().get(format!("http://127.0.0.1:{}/no-slash/", port)).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+}
+
+#[tokio::test]
+async fn test_trailing_slash_add_e2e() {
+    async fn handler() -> &'static str { "ok" }
+    let (port, _h) = spawn_server(Router::new().route("/with-slash/", get(handler))).await;
+    let res = client().get(format!("http://127.0.0.1:{}/with-slash", port)).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+}
+
+// ─── Nested router ───────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_nested_router_e2e() {
+    async fn v1_status() -> &'static str { "v1 ok" }
+    async fn v2_status() -> &'static str { "v2 ok" }
+    let v1 = Router::<()>::new().route("/status", get(v1_status));
+    let v2 = Router::<()>::new().route("/status", get(v2_status));
+    let app = Router::<()>::new()
+        .nest("/api/v1", v1)
+        .nest("/api/v2", v2);
+    let (port, _h) = spawn_server(app).await;
+    let c = client();
+    let r1 = c.get(format!("http://127.0.0.1:{}/api/v1/status", port)).send().await.unwrap();
+    let r2 = c.get(format!("http://127.0.0.1:{}/api/v2/status", port)).send().await.unwrap();
+    assert_eq!(r1.text().await.unwrap(), "v1 ok");
+    assert_eq!(r2.text().await.unwrap(), "v2 ok");
+}
+
+// ─── Custom fallback ─────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_custom_fallback_e2e() {
+    async fn handler() -> &'static str { "ok" }
+    let app = Router::<()>::new()
+        .route("/exists", get(handler))
+        .fallback(|_req: Request<Bytes>| async { (StatusCode::NOT_FOUND, "custom 404") });
+    let (port, _h) = spawn_server(app).await;
+    let res = client().get(format!("http://127.0.0.1:{}/missing", port)).send().await.unwrap();
+    assert_eq!(res.status(), 404);
+    assert_eq!(res.text().await.unwrap(), "custom 404");
+}
+
+// ─── serve_file ───────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_serve_file_static() {
+    let dir = tempfile::tempdir().unwrap();
+    let fpath = dir.path().join("hello.txt");
+    std::fs::write(&fpath, b"hello from file").unwrap();
+    let app = Router::<()>::new()
+        .serve_file("/hello", fpath.to_str().unwrap()).expect("serve_file");
+    let (port, _h) = spawn_server(app).await;
+    let res = client().get(format!("http://127.0.0.1:{}/hello", port)).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "hello from file");
+}
+
+#[tokio::test]
+async fn test_serve_file_missing_returns_err() {
+    let result = Router::<()>::new()
+        .serve_file("/missing", "/nonexistent/path/file.txt");
+    assert!(result.is_err(), "serve_file on missing file must return Err");
+}
+
+// ─── Path traversal (security) ───────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_static_dir_path_traversal_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("safe.txt"), b"safe").unwrap();
+    let serve = tachyon_web::ServeDir::new(dir.path()).preload().await.unwrap();
+    let app = Router::<()>::new().serve_dir("/files", serve);
+    let (port, _h) = spawn_server(app).await;
+    // Attempt directory traversal via path param
+    let res = client()
+        .get(format!("http://127.0.0.1:{}/files/../../etc/passwd", port))
+        .send().await.unwrap();
+    assert!(
+        res.status() == 403 || res.status() == 404,
+        "traversal must be blocked: {}",
+        res.status()
+    );
+}
+
+// ─── Concurrent requests ──────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_concurrent_requests() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter2 = counter.clone();
+
+    // We can't easily pass the Arc into a static handler so use State instead.
+    #[derive(Clone)]
+    struct Ctr(Arc<AtomicUsize>);
+
+    impl Default for Ctr {
+        fn default() -> Self { Ctr(Arc::new(AtomicUsize::new(0))) }
+    }
+
+    async fn handler(State(c): State<Ctr>) -> String {
+        let n = c.0.fetch_add(1, Ordering::SeqCst);
+        n.to_string()
+    }
+
+    let compiled = Router::new()
+        .route("/count", get(handler))
+        .with_state(Ctr(counter2))
+        .compile().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _h = tokio::spawn(async move { Server::new(compiled).serve_http(listener).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let c = Arc::new(client());
+    let mut handles = Vec::new();
+    for _ in 0..50 {
+        let c2 = c.clone();
+        let url = format!("http://127.0.0.1:{}/count", port);
+        handles.push(tokio::spawn(async move {
+            c2.get(url).send().await.unwrap().status()
+        }));
+    }
+    let results: Vec<_> = futures::future::join_all(handles).await;
+    let success = results.iter().filter(|r| r.as_ref().unwrap() == &StatusCode::OK).count();
+    assert_eq!(success, 50, "all 50 concurrent requests must succeed");
+    assert_eq!(counter.load(Ordering::SeqCst), 50);
+}
+
+// ─── Unit-level extractor tests (no network) ─────────────────────────────────
+
+mod extractor_unit {
+    use super::*;
+    use tachyon_web::routing::extract::{Cookies, FromRequest, PathParams};
+
+    fn make_req_with_body(method: &str, uri: &str, ct: &str, body: &[u8]) -> Request<Bytes> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", ct)
+            .body(Bytes::copy_from_slice(body))
+            .unwrap()
+    }
+
+    #[test]
+    fn json_rejects_wrong_content_type() {
+        let mut req = make_req_with_body("POST", "/", "text/plain", b"{\"value\":\"x\"}");
+        let result = tachyon_web::Json::<Payload>::from_request(&mut req, &());
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        let resp = tachyon_web::IntoResponse::into_response(err);
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[test]
+    fn form_rejects_json_content_type() {
+        let mut req = make_req_with_body("POST", "/", "application/json", b"username=alice&age=30");
+        let result = Form::<FormData>::from_request(&mut req, &());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn cookies_extractor_parses_header() {
+        let mut req = Request::builder()
+            .uri("/")
+            .header("cookie", "session=abc123; theme=dark")
+            .body(Bytes::new())
+            .unwrap();
+        let cookies = Cookies::from_request(&mut req, &()).unwrap();
+        assert_eq!(cookies.get("session").unwrap().value(), "abc123");
+        assert_eq!(cookies.get("theme").unwrap().value(), "dark");
+    }
+
+    #[test]
+    fn extension_extractor_ok() {
+        let mut req = Request::builder().uri("/").body(Bytes::new()).unwrap();
+        let _ = req.extensions_mut().insert(42u32);
+        let ext = tachyon_web::Extension::<u32>::from_request(&mut req, &()).unwrap();
+        assert_eq!(ext.0, 42u32);
+    }
+
+    #[test]
+    fn extension_extractor_missing_returns_500() {
+        let mut req = Request::builder().uri("/").body(Bytes::new()).unwrap();
+        let result = tachyon_web::Extension::<u32>::from_request(&mut req, &());
+        let resp = tachyon_web::IntoResponse::into_response(result.unwrap_err());
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn path_extractor_missing_returns_500() {
+        // No PathParams in extensions → should 500
+        let mut req = Request::builder().uri("/user/1").body(Bytes::new()).unwrap();
+        let result = Path::<UserParams>::from_request(&mut req, &());
+        let resp = tachyon_web::IntoResponse::into_response(result.unwrap_err());
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn path_extractor_type_error_returns_400() {
+        let mut req = Request::builder().uri("/user/abc/bob").body(Bytes::new()).unwrap();
+        // Insert params with invalid type for `id`
+        let _ = req.extensions_mut().insert(PathParams(vec![
+            ("id".into(), "not-a-number".into()),
+            ("name".into(), "bob".into()),
+        ]));
+        let result = Path::<UserParams>::from_request(&mut req, &());
+        let resp = tachyon_web::IntoResponse::into_response(result.unwrap_err());
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn string_extractor_invalid_utf8_returns_400() {
+        let invalid_utf8 = vec![0xFF, 0xFE];
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .body(Bytes::from(invalid_utf8))
+            .unwrap();
+        let result = String::from_request(&mut req, &());
+        let resp = tachyon_web::IntoResponse::into_response(result.unwrap_err());
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+}

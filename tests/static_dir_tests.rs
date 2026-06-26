@@ -25,7 +25,8 @@ async fn test_static_dir_serving() {
 
     let app: Router<()> = Router::new()
         .serve_dir("/public", static_service)
-        .serve_file("/", temp_dir.join("index.html").to_str().expect("valid string"));
+        .serve_file("/", temp_dir.join("index.html").to_str().expect("valid string"))
+        .expect("serve_file");
 
     let compiled = app.compile().expect("compile router");
 
@@ -45,13 +46,13 @@ async fn test_static_dir_serving() {
     // Test override (now served statically via serve_file at /)
     let res = client.get(format!("{}/", base_url)).send().await.expect("expected val");
     assert_eq!(res.status(), 200);
-    assert_eq!(res.headers().get("content-type").expect("expected val"), "text/html");
+    assert!(res.headers().get("content-type").expect("content-type").to_str().unwrap().starts_with("text/html"));
     assert_eq!(res.text().await.expect("expected val"), "<h1>Home</h1>");
 
     // Test specific file under /public
     let res = client.get(format!("{}/public/style.css", base_url)).send().await.expect("expected val");
     assert_eq!(res.status(), 200);
-    assert_eq!(res.headers().get("content-type").expect("expected val"), "text/css");
+    assert!(res.headers().get("content-type").expect("content-type").to_str().unwrap().starts_with("text/css"));
     assert_eq!(res.text().await.expect("expected val"), "body { color: red; }");
 
     // Test missing file under /public

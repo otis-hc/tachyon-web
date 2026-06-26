@@ -2,8 +2,26 @@ use aho_corasick::AhoCorasick;
 use aws_lc_rs::digest;
 use base64_turbo::STANDARD;
 use bytes::{BufMut, Bytes, BytesMut};
+use std::sync::OnceLock;
+
+// ─── Shared, lazily-initialized AhoCorasick patterns ──────────────────────────
+
+/// `<script` and `<style` (case-sensitive, because HTML is case-sensitive in practice).
+static TAGS_AC: OnceLock<AhoCorasick> = OnceLock::new();
+
+fn tags_ac() -> &'static AhoCorasick {
+    TAGS_AC.get_or_init(|| {
+        AhoCorasick::new(["<script", "<style"])
+            .expect("static AhoCorasick patterns are valid")
+    })
+}
+
+// ─── CspManager ───────────────────────────────────────────────────────────────
 
 /// A high-performance Content Security Policy generator and injector.
+///
+/// `CspManager` is built with a fluent builder API and is designed to be constructed
+/// once (at startup) and cheaply cloned into application state.
 #[derive(Debug, Clone)]
 pub struct CspManager {
     default_src: &'static str,
@@ -66,10 +84,8 @@ impl Default for CspManager {
 }
 
 impl CspManager {
-    /// Creates a new CSP Manager with maximum default strictness.
-    pub fn new() -> Self {
-        Self::default()
-    }
+    /// Creates a new CSP Manager with maximum-strictness defaults.
+    pub fn new() -> Self { Self::default() }
 
     /// Appends an allowed script source (e.g., `'self'`, `https://trusted.com`).
     pub fn with_extra_script_src(mut self, src: &str) -> Self { self.extra_script_src.push(src.to_string()); self }
@@ -81,7 +97,7 @@ impl CspManager {
     pub fn with_font_src(mut self, src: &str) -> Self { self.font_src.push(src.to_string()); self }
     /// Appends an allowed connect source (AJAX/Fetch/WebSockets).
     pub fn with_connect_src(mut self, src: &str) -> Self { self.connect_src.push(src.to_string()); self }
-    /// Appends an allowed frame ancestor (preventing clickjacking).
+    /// Appends an allowed frame ancestor (prevents clickjacking).
     pub fn with_frame_ancestors(mut self, src: &str) -> Self { self.frame_ancestors.push(src.to_string()); self }
     /// Appends an allowed form action.
     pub fn with_form_action(mut self, src: &str) -> Self { self.form_action.push(src.to_string()); self }
@@ -120,15 +136,16 @@ impl CspManager {
 
     fn format_directives(&self, script_src: &[String], style_src: &[String]) -> String {
         let mut out = String::with_capacity(512);
-        out.push_str("default-src "); out.push_str(self.default_src); out.push(';');
-        
+        out.push_str("default-src ");
+        out.push_str(self.default_src);
+        out.push(';');
+
         let mut append = |name: &str, items: &[String]| {
             if !items.is_empty() {
                 out.push(' ');
                 out.push_str(name);
-                out.push(' ');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 { out.push(' '); }
+                for item in items {
+                    out.push(' ');
                     out.push_str(item);
                 }
                 out.push(';');
@@ -160,46 +177,61 @@ impl CspManager {
         if self.block_all_mixed_content { out.push_str(" block-all-mixed-content;"); }
         if let Some(r) = &self.require_trusted_types_for { out.push_str(" require-trusted-types-for "); out.push_str(r); out.push(';'); }
 
-        out.push_str(" base-uri "); out.push_str(self.base_uri); out.push(';');
+        out.push_str(" base-uri ");
+        out.push_str(self.base_uri);
+        out.push(';');
         out.push_str(" upgrade-insecure-requests;");
         out
     }
 
-    /// Computes a strict CSP header for a static HTML file by finding all inline scripts and styles
-    /// and computing their SHA-512 hashes. This requires ZERO mutations to the HTML itself,
-    /// enabling maximum performance caching for static assets.
+    /// Computes a strict CSP header for a static HTML file by finding all inline scripts
+    /// and styles and computing their SHA-512 hashes.
+    ///
+    /// This requires **zero mutations** to the HTML itself, enabling maximum-performance
+    /// caching for static assets.
+    ///
+    /// # Correctness
+    /// - External scripts (`<script src="..."></script>`) that have no inline content
+    ///   are **not** hashed.
+    /// - Tags that contain only whitespace are **not** hashed.
     pub fn compute_static_csp_header(&self, html_bytes: &[u8]) -> String {
+        let ac = tags_ac();
         let mut script_hashes = Vec::new();
         let mut style_hashes = Vec::new();
 
-        // High-performance AhoCorasick search for tags
-        let script_start_ac = AhoCorasick::new(["<script", "<style"]).expect("valid ac");
-        
-        let mut cursor = 0;
-        while let Some(mat) = script_start_ac.find(&html_bytes[cursor..]) {
+        let mut cursor = 0usize;
+        while let Some(mat) = ac.find(&html_bytes[cursor..]) {
+            let tag_start = cursor + mat.start();
             let mut end_tag_idx = cursor + mat.end();
-            
-            // Find the closing '>' of the opening tag
+
+            // Find the closing `>` of the opening tag (skips attributes).
             while end_tag_idx < html_bytes.len() && html_bytes[end_tag_idx] != b'>' {
                 end_tag_idx += 1;
             }
-            if end_tag_idx >= html_bytes.len() { break; }
+            if end_tag_idx >= html_bytes.len() {
+                break;
+            }
             let content_start = end_tag_idx + 1;
 
             let is_script = mat.pattern().as_usize() == 0;
             let closing_tag: &[u8] = if is_script { b"</script>" } else { b"</style>" };
-            
-            // Find the closing tag
-            if let Some(close_idx) = html_bytes[content_start..].windows(closing_tag.len()).position(|w| w == closing_tag) {
-                let absolute_close = content_start + close_idx;
+
+            if let Some(close_rel) = html_bytes[content_start..]
+                .windows(closing_tag.len())
+                .position(|w| w.eq_ignore_ascii_case(closing_tag))
+            {
+                let absolute_close = content_start + close_rel;
                 let content = &html_bytes[content_start..absolute_close];
-                
-                // Only hash if there is actually content (ignore `<script src="..."></script>`)
+
+                // Only hash if there is non-whitespace content
+                // (ignores `<script src="..."></script>`).
                 if !content.iter().all(|b| b.is_ascii_whitespace()) {
                     let d = digest::digest(&digest::SHA512, content);
                     let mut b64_buf = [0u8; 88];
-                    let len = STANDARD.encode_into(d.as_ref(), &mut b64_buf).expect("valid base64 buf");
-                    let b64 = std::str::from_utf8(&b64_buf[..len]).expect("valid utf8");
+                    let len = STANDARD.encode_into(d.as_ref(), &mut b64_buf)
+                        .expect("base64 buffer is always large enough for SHA-512");
+                    let b64 = std::str::from_utf8(&b64_buf[..len])
+                        .expect("base64 output is always valid UTF-8");
                     let hash_str = format!("'sha512-{}'", b64);
                     if is_script {
                         script_hashes.push(hash_str);
@@ -209,7 +241,9 @@ impl CspManager {
                 }
                 cursor = absolute_close + closing_tag.len();
             } else {
-                cursor = content_start;
+                // No closing tag found — advance past the matched tag start
+                // to avoid an infinite loop.
+                cursor = tag_start + mat.len();
             }
         }
 
@@ -230,23 +264,29 @@ impl CspManager {
         self.format_directives(&script_src, &style_src)
     }
 
-    /// Dynamically injects a secure cryptographically random nonce into an HTML body 
-    /// for every `<script` and `<style` tag. Returns the mutated HTML bytes and the generated CSP header.
+    /// Dynamically injects a per-request cryptographic nonce into every `<script`
+    /// and `<style` tag in an HTML body.
+    ///
+    /// Returns `(mutated_html_bytes, csp_header_value)`.
+    ///
+    /// The nonce is 16 bytes of CSPRNG output encoded as base64 (24 chars). Each
+    /// call produces a **fresh** nonce — never reuse across requests.
     pub fn inject_dynamic_nonce(&self, html_bytes: &[u8]) -> (Bytes, String) {
         let mut nonce_bytes = [0u8; 16];
-        aws_lc_rs::rand::fill(&mut nonce_bytes).expect("rng failed");
+        aws_lc_rs::rand::fill(&mut nonce_bytes).expect("CSPRNG must be available");
         let mut nonce_buf = [0u8; 24];
-        let len = STANDARD.encode_into(nonce_bytes, &mut nonce_buf).expect("valid base64 buf");
-        let nonce = std::str::from_utf8(&nonce_buf[..len]).expect("valid utf8");
+        let len = STANDARD.encode_into(nonce_bytes, &mut nonce_buf)
+            .expect("base64 buffer is always large enough for 16 bytes");
+        let nonce = std::str::from_utf8(&nonce_buf[..len])
+            .expect("base64 output is always valid UTF-8");
 
-        let ac = AhoCorasick::new(["<script", "<style"]).expect("valid ac");
-        
-        let mut out = BytesMut::with_capacity(html_bytes.len() + 128);
+        let ac = tags_ac();
+        let mut out = BytesMut::with_capacity(html_bytes.len() + 256);
         let mut last_match = 0;
 
         for mat in ac.find_iter(html_bytes) {
             out.put_slice(&html_bytes[last_match..mat.end()]);
-            // Inject the nonce seamlessly right after the tag declaration starts
+            // Inject ` nonce="<nonce>"` immediately after `<script` / `<style`.
             out.put_slice(b" nonce=\"");
             out.put_slice(nonce.as_bytes());
             out.put_slice(b"\"");
@@ -261,7 +301,150 @@ impl CspManager {
         style_src.push(format!("'nonce-{}'", nonce));
 
         let csp = self.format_directives(&script_src, &style_src);
-
         (out.freeze(), csp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_csp() -> CspManager { CspManager::new() }
+
+    // ── static hash computation ────────────────────────────────────────────────
+
+    #[test]
+    fn test_empty_script_not_hashed() {
+        // `<script src="..."></script>` has no inline content → should not produce a hash.
+        let html = b"<html><script src=\"/app.js\"></script></html>";
+        let header = base_csp().compute_static_csp_header(html);
+        // No hash → should fall back to 'none'
+        assert!(header.contains("'none'"), "header: {header}");
+    }
+
+    #[test]
+    fn test_whitespace_only_script_not_hashed() {
+        let html = b"<html><script>   \n\t  </script></html>";
+        let header = base_csp().compute_static_csp_header(html);
+        assert!(header.contains("'none'"), "header: {header}");
+    }
+
+    #[test]
+    fn test_inline_script_is_hashed() {
+        let html = b"<html><head><script>var x = 1;</script></head></html>";
+        let header = base_csp().compute_static_csp_header(html);
+        assert!(header.contains("script-src 'sha512-"), "header: {header}");
+        // script-src must NOT fall back to 'none' since there's inline content
+        assert!(!header.contains("script-src 'none'"), "script-src must not be 'none': {header}");
+    }
+
+    #[test]
+    fn test_inline_style_is_hashed() {
+        let html = b"<html><head><style>body { color: red; }</style></head></html>";
+        let header = base_csp().compute_static_csp_header(html);
+        assert!(header.contains("style-src 'sha512-"), "header: {header}");
+    }
+
+    #[test]
+    fn test_deterministic_hash() {
+        // Same content must always produce the same hash.
+        let html = b"<html><head><script>var x = 42;</script></head></html>";
+        let h1 = base_csp().compute_static_csp_header(html);
+        let h2 = base_csp().compute_static_csp_header(html);
+        assert_eq!(h1, h2);
+    }
+
+    #[test]
+    fn test_multiple_scripts_multiple_hashes() {
+        let html = b"<html><script>a()</script><script>b()</script></html>";
+        let header = base_csp().compute_static_csp_header(html);
+        // Count occurrences of 'sha512-
+        let count = header.matches("'sha512-").count();
+        assert_eq!(count, 2, "expected 2 hashes, got: {header}");
+    }
+
+    #[test]
+    fn test_upgrade_insecure_requests_always_present() {
+        let html = b"<html></html>";
+        let header = base_csp().compute_static_csp_header(html);
+        assert!(header.contains("upgrade-insecure-requests"), "header: {header}");
+    }
+
+    #[test]
+    fn test_base_uri_none_always_present() {
+        let html = b"<html></html>";
+        let header = base_csp().compute_static_csp_header(html);
+        assert!(header.contains("base-uri 'none'"), "header: {header}");
+    }
+
+    // ── dynamic nonce injection ───────────────────────────────────────────────
+
+    #[test]
+    fn test_nonce_injected_into_script() {
+        let html = b"<html><script>alert(1)</script></html>";
+        let (mutated, header) = base_csp().inject_dynamic_nonce(html);
+        let mutated_str = std::str::from_utf8(&mutated).expect("utf8");
+        assert!(mutated_str.contains("<script nonce=\""), "mutated: {mutated_str}");
+        // Nonce in header must match nonce in HTML
+        let nonce_start = mutated_str.find("nonce=\"").unwrap() + 7;
+        let nonce_end = mutated_str[nonce_start..].find('"').unwrap() + nonce_start;
+        let nonce = &mutated_str[nonce_start..nonce_end];
+        assert!(header.contains(&format!("'nonce-{}'", nonce)), "header: {header}");
+    }
+
+    #[test]
+    fn test_nonce_injected_into_style() {
+        let html = b"<html><style>body{}</style></html>";
+        let (mutated, _header) = base_csp().inject_dynamic_nonce(html);
+        let mutated_str = std::str::from_utf8(&mutated).expect("utf8");
+        assert!(mutated_str.contains("<style nonce=\""), "mutated: {mutated_str}");
+    }
+
+    #[test]
+    fn test_nonce_is_unique_per_call() {
+        let html = b"<html><script>1</script></html>";
+        let (_, h1) = base_csp().inject_dynamic_nonce(html);
+        let (_, h2) = base_csp().inject_dynamic_nonce(html);
+        // Different nonces must be produced each time.
+        assert_ne!(h1, h2, "nonces must differ across calls");
+    }
+
+    #[test]
+    fn test_nonce_format_is_base64() {
+        let html = b"<html><script>1</script></html>";
+        let (mutated, _) = base_csp().inject_dynamic_nonce(html);
+        let s = std::str::from_utf8(&mutated).unwrap();
+        let nonce_start = s.find("nonce=\"").unwrap() + 7;
+        let nonce_end = s[nonce_start..].find('"').unwrap() + nonce_start;
+        let nonce = &s[nonce_start..nonce_end];
+        // Base64 standard alphabet + padding
+        assert!(nonce.chars().all(|c| c.is_alphanumeric() || c == '+' || c == '/' || c == '='),
+            "nonce must be base64: {nonce}");
+    }
+
+    // ── builder / directive coverage ──────────────────────────────────────────
+
+    #[test]
+    fn test_all_directives_emitted() {
+        let csp = CspManager::new()
+            .with_extra_script_src("https://cdn.com")
+            .with_extra_style_src("https://fonts.com")
+            .with_img_src("https://img.com")
+            .with_connect_src("wss://ws.com")
+            .with_report_uri("/csp-report")
+            .with_report_to("csp-endpoint")
+            .with_block_all_mixed_content()
+            .with_sandbox("allow-scripts")
+            .with_require_trusted_types_for("'script'");
+        let header = csp.compute_static_csp_header(b"<html></html>");
+        assert!(header.contains("https://cdn.com"), "script-src");
+        assert!(header.contains("https://fonts.com"), "style-src");
+        assert!(header.contains("https://img.com"), "img-src");
+        assert!(header.contains("wss://ws.com"), "connect-src");
+        assert!(header.contains("report-uri /csp-report"), "report-uri");
+        assert!(header.contains("report-to csp-endpoint"), "report-to");
+        assert!(header.contains("block-all-mixed-content"), "mixed-content");
+        assert!(header.contains("sandbox allow-scripts"), "sandbox");
+        assert!(header.contains("require-trusted-types-for 'script'"), "trusted-types");
     }
 }

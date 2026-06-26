@@ -356,6 +356,18 @@ where
     type Rejection = Error;
 
     fn from_request(req: &mut hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
+        // Validate Content-Type: must be application/json (or application/json; charset=utf-8).
+        let ct = req
+            .headers()
+            .get(hyper::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !ct.starts_with("application/json") {
+            return Err(Error::Rejection {
+                status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                message: format!("Expected Content-Type: application/json, got: '{ct}'"),
+            });
+        }
         let body = std::mem::take(req.body_mut());
         let mut body_vec = body.to_vec();
         simd_json::from_slice::<T>(&mut body_vec)
@@ -422,8 +434,25 @@ where
     type Rejection = Error;
 
     fn from_request(req: &mut hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
+        // Validate Content-Type: must be application/x-www-form-urlencoded.
+        let ct = req
+            .headers()
+            .get(hyper::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !ct.starts_with("application/x-www-form-urlencoded") {
+            return Err(Error::Rejection {
+                status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                message: format!(
+                    "Expected Content-Type: application/x-www-form-urlencoded, got: '{ct}'"
+                ),
+            });
+        }
         let body = std::mem::take(req.body_mut());
-        let body_str = std::str::from_utf8(&body).unwrap_or("");
+        let body_str = std::str::from_utf8(&body).map_err(|_| Error::Rejection {
+            status: StatusCode::BAD_REQUEST,
+            message: "Form body is not valid UTF-8".to_string(),
+        })?;
         let iter = QueryIter { input: body_str };
         let map_de = serde::de::value::MapDeserializer::new(iter);
         T::deserialize(map_de)
