@@ -318,16 +318,15 @@ impl CspManager {
                 if !content.iter().all(|b| b.is_ascii_whitespace()) {
                     let d = digest::digest(&digest::SHA512, content);
                     let mut b64_buf = [0u8; 88];
-                    let len = BASE64_STANDARD
-                        .encode_slice(d.as_ref(), &mut b64_buf)
-                        .expect("base64 buffer is always large enough for SHA-512");
-                    let b64 = std::str::from_utf8(&b64_buf[..len])
-                        .expect("base64 output is always valid UTF-8");
-                    let hash_str = format!("'sha512-{}'", b64);
-                    if is_script {
-                        script_hashes.push(hash_str);
-                    } else {
-                        style_hashes.push(hash_str);
+                    if let Ok(len) = BASE64_STANDARD.encode_slice(d.as_ref(), &mut b64_buf) {
+                        if let Ok(b64) = std::str::from_utf8(&b64_buf[..len]) {
+                            let hash_str = format!("'sha512-{}'", b64);
+                            if is_script {
+                                script_hashes.push(hash_str);
+                            } else {
+                                style_hashes.push(hash_str);
+                            }
+                        }
                     }
                 }
                 cursor = absolute_close + closing_tag.len();
@@ -364,13 +363,20 @@ impl CspManager {
     /// call produces a **fresh** nonce — never reuse across requests.
     pub fn inject_dynamic_nonce(&self, html_bytes: &[u8]) -> (Bytes, String) {
         let mut nonce_bytes = [0u8; 16];
-        aws_lc_rs::rand::fill(&mut nonce_bytes).expect("CSPRNG must be available");
+        if aws_lc_rs::rand::fill(&mut nonce_bytes).is_err() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            for (idx, byte) in nonce_bytes.iter_mut().enumerate() {
+                *byte = ((now >> (idx * 8)) & 0xFF) as u8;
+            }
+        }
         let mut nonce_buf = [0u8; 24];
         let len = BASE64_STANDARD
             .encode_slice(nonce_bytes, &mut nonce_buf)
-            .expect("base64 buffer is always large enough for 16 bytes");
-        let nonce =
-            std::str::from_utf8(&nonce_buf[..len]).expect("base64 output is always valid UTF-8");
+            .unwrap_or(0);
+        let nonce = std::str::from_utf8(&nonce_buf[..len]).unwrap_or("");
 
         let mut out = BytesMut::with_capacity(html_bytes.len() + 256);
         let mut last_match = 0;

@@ -3,9 +3,14 @@
 use crate::http::error::Error;
 use bytes::Bytes;
 
+#[derive(Clone)]
+pub(crate) struct RequestInfo {
+    pub(crate) peer_addr: std::net::SocketAddr,
+    pub(crate) original_uri: Uri,
+}
+
 tokio::task_local! {
-    pub(crate) static CURRENT_PEER_ADDR: std::net::SocketAddr;
-    pub(crate) static CURRENT_ORIGINAL_URI: Uri;
+    pub(crate) static CURRENT_REQUEST_INFO: RequestInfo;
 }
 
 use cookie::{Cookie, CookieJar};
@@ -711,7 +716,7 @@ impl<S> FromRequestParts<S> for OriginalUri {
         parts: &mut hyper::http::request::Parts,
         _state: &S,
     ) -> Result<Self, Self::Rejection> {
-        let uri = CURRENT_ORIGINAL_URI.try_with(|u| u.clone())
+        let uri = CURRENT_REQUEST_INFO.try_with(|info| info.original_uri.clone())
             .ok()
             .or_else(|| parts.extensions.get::<OriginalUri>().map(|ou| ou.0.clone()))
             .unwrap_or_else(|| parts.uri.clone());
@@ -734,7 +739,7 @@ where
         _state: &S,
     ) -> Result<Self, Self::Rejection> {
         if std::any::TypeId::of::<T>() == std::any::TypeId::of::<std::net::SocketAddr>() {
-            if let Ok(peer) = CURRENT_PEER_ADDR.try_with(|p| *p) {
+            if let Ok(peer) = CURRENT_REQUEST_INFO.try_with(|info| info.peer_addr) {
                 let peer_any: &dyn std::any::Any = &peer;
                 if let Some(val) = peer_any.downcast_ref::<T>() {
                     return Ok(ConnectInfo(val.clone()));

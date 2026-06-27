@@ -345,7 +345,7 @@ impl Redirect {
     pub fn to(uri: &str) -> Self {
         Self {
             status_code: StatusCode::SEE_OTHER,
-            location: HeaderValue::try_from(uri).expect("invalid redirect URI"),
+            location: HeaderValue::try_from(uri).unwrap_or_else(|_| HeaderValue::from_static("/")),
         }
     }
 
@@ -353,7 +353,7 @@ impl Redirect {
     pub fn temporary(uri: &str) -> Self {
         Self {
             status_code: StatusCode::TEMPORARY_REDIRECT,
-            location: HeaderValue::try_from(uri).expect("invalid redirect URI"),
+            location: HeaderValue::try_from(uri).unwrap_or_else(|_| HeaderValue::from_static("/")),
         }
     }
 
@@ -361,7 +361,7 @@ impl Redirect {
     pub fn permanent(uri: &str) -> Self {
         Self {
             status_code: StatusCode::PERMANENT_REDIRECT,
-            location: HeaderValue::try_from(uri).expect("invalid redirect URI"),
+            location: HeaderValue::try_from(uri).unwrap_or_else(|_| HeaderValue::from_static("/")),
         }
     }
 }

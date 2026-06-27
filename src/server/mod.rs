@@ -76,14 +76,23 @@ where
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
+    let core_ids = core_affinity::get_core_ids().unwrap_or_default();
     let mut handles = Vec::new();
     let server = Arc::new(server);
     let serve_fn = Arc::new(serve_fn);
 
-    for _ in 0..cores {
+    for i in 0..cores {
         let server = server.clone();
         let serve_fn = serve_fn.clone();
-        let handle = std::thread::spawn(move || {
+        let core_id = core_ids.get(i).copied();
+        let handle = std::thread::Builder::new()
+            .name(format!("tachyon-worker-{}", i))
+            .stack_size(512 * 1024)
+            .spawn(move || {
+            if let Some(id) = core_id {
+                let _ = core_affinity::set_for_current(id);
+            }
+
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -112,7 +121,7 @@ where
                 
                 let _ = serve_fn(server_clone, listener).await;
             });
-        });
+        }).unwrap();
         handles.push(handle);
     }
 

@@ -49,6 +49,7 @@ matchit = "0.9"
 socket2 = { version = "0.6", features = ["all"] }
 cookie = { version = "0.18", features = ["percent-encode"] }
 base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
+core_affinity = "0.8"
 
 [dev-dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "cookies", "form"] }
@@ -90,3 +91,9 @@ unused_extern_crates = "deny"
 unwrap_used = "deny"
 panic = "warn"
 panic_in_result_fn = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

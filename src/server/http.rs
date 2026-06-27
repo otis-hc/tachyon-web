@@ -48,6 +48,7 @@ where
                 .timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(REQUEST_TIMEOUT)
                 .keep_alive(true)
+                .max_buf_size(65536)
                 .writev(true);
             b
         };
@@ -139,6 +140,9 @@ where
                     let mut builder = hyper::server::conn::http2::Builder::new(LocalExecutor);
                     let _ = builder
                         .timer(hyper_util::rt::TokioTimer::new())
+                        .initial_stream_window_size(1024 * 1024)
+                        .initial_connection_window_size(1024 * 1024)
+                        .max_frame_size(16384)
                         .keep_alive_timeout(REQUEST_TIMEOUT);
                     
                     if let Err(e) = builder.serve_connection(io, svc).await {
@@ -152,7 +156,8 @@ where
                 let _ = builder
                     .timer(hyper_util::rt::TokioTimer::new())
                     .header_read_timeout(REQUEST_TIMEOUT)
-                    .keep_alive(true);
+                    .keep_alive(true)
+                    .max_buf_size(65536);
                 
                 if let Err(e) = builder.serve_connection(io, svc).await {
                     tracing::debug!("[https] HTTP/1.1 Connection error: {}", e);
@@ -207,13 +212,13 @@ where
                 return Ok(Response::builder()
                     .status(status)
                     .body(Body::empty())
-                    .expect("Valid error response"));
+                    .unwrap_or_else(|_| Response::new(Body::empty())));
             }
             Err(_) => {
                 return Ok(Response::builder()
                     .status(StatusCode::REQUEST_TIMEOUT)
                     .body(Body::empty())
-                    .expect("Valid timeout response"));
+                    .unwrap_or_else(|_| Response::new(Body::empty())));
             }
         }
     };
@@ -221,10 +226,13 @@ where
     let rebuild_req = Request::from_parts(parts, body_bytes);
     let orig_uri = rebuild_req.uri().clone();
 
-    let resp = crate::routing::extract::CURRENT_PEER_ADDR.scope(peer, async move {
-        crate::routing::extract::CURRENT_ORIGINAL_URI.scope(orig_uri, async move {
-            state.router.handle_request(rebuild_req).await
-        }).await
+    let info = crate::routing::extract::RequestInfo {
+        peer_addr: peer,
+        original_uri: orig_uri,
+    };
+
+    let resp = crate::routing::extract::CURRENT_REQUEST_INFO.scope(info, async move {
+        state.router.handle_request(rebuild_req).await
     }).await;
     Ok(resp)
 }

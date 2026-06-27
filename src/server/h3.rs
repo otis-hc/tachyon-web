@@ -77,14 +77,14 @@ where
                                 })
                                 .await;
 
-                                match timeout_res {
+                                 match timeout_res {
                                     Ok(Err(status)) => {
                                         let _ = stream
                                             .send_response(
                                                 Response::builder()
                                                     .status(status)
                                                     .body(())
-                                                    .expect("valid response body"),
+                                                    .unwrap_or_else(|_| Response::new(())),
                                             )
                                             .await;
                                         let _ = stream.finish().await;
@@ -96,7 +96,7 @@ where
                                                 Response::builder()
                                                     .status(StatusCode::REQUEST_TIMEOUT)
                                                     .body(())
-                                                    .expect("valid response body"),
+                                                    .unwrap_or_else(|_| Response::new(())),
                                             )
                                             .await;
                                         let _ = stream.finish().await;
@@ -109,10 +109,13 @@ where
                                     Request::from_parts(parts, Bytes::from(body_vec));
                                 let orig_uri = rebuild_req.uri().clone();
 
-                                let full_resp = crate::routing::extract::CURRENT_PEER_ADDR.scope(_peer, async move {
-                                    crate::routing::extract::CURRENT_ORIGINAL_URI.scope(orig_uri, async move {
-                                        state.router.handle_request(rebuild_req).await
-                                    }).await
+                                let info = crate::routing::extract::RequestInfo {
+                                    peer_addr: _peer,
+                                    original_uri: orig_uri,
+                                };
+
+                                let full_resp = crate::routing::extract::CURRENT_REQUEST_INFO.scope(info, async move {
+                                    state.router.handle_request(rebuild_req).await
                                 }).await;
 
                                 let (resp_parts, body) = full_resp.into_parts();
