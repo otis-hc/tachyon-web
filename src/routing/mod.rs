@@ -237,10 +237,25 @@ where
         self
     }
 
-    /// Serve an entire static directory natively at the given prefix.
+    /// Serve an entire directory as static files — the simplest, Nginx-like API.
     ///
-    /// This completely abstracts away wildcard management, guaranteeing both the root
-    /// prefix and all deeply nested files are caught by the highly-optimized `ServeDir`.
+    /// # Example
+    /// ```rust,no_run
+    /// use tachyon_web::Router;
+    ///
+    /// // Serve ./public/ at /, with index.html as the default.
+    /// let router = Router::<()>::new()
+    ///     .serve_static("./public");
+    /// ```
+    pub fn serve_static(self, dir_path: impl AsRef<std::path::Path>) -> Self {
+        let sd = static_dir::ServeDir::new(&dir_path).index("index.html");
+        self.serve_dir("/", sd)
+    }
+
+    /// Serve an entire static directory under a URL prefix with full configuration control.
+    ///
+    /// Registers both an exact route (`prefix`) and a wildcard route (`prefix/*path`).
+    /// Use `serve_static()` for the common case of serving a dir at `/`.
     pub fn serve_dir(mut self, prefix: &str, serve_dir: static_dir::ServeDir) -> Self {
         let prefix = prefix.trim_end_matches('/');
         let exact_route = if prefix.is_empty() { "/" } else { prefix };
@@ -397,9 +412,9 @@ where
     /// bugs and change observable behavior.
     pub async fn handle_request(&self, req: Request<Bytes>) -> Response<Body> {
         let mut req = req;
-        let path = req.uri().path().to_owned();
+        let path = req.uri().path();
 
-        let (method_router, params) = match self.resolve(&path) {
+        let (method_router, params): RouteResolution<'_, S> = match self.resolve(path) {
             Some(r) => r,
             None => {
                 // Try with trailing slash toggled
@@ -407,7 +422,7 @@ where
                     path[..path.len() - 1].to_owned()
                 } else {
                     let mut p = String::with_capacity(path.len() + 1);
-                    p.push_str(&path);
+                    p.push_str(path);
                     p.push('/');
                     p
                 };
@@ -448,16 +463,19 @@ where
         }
     }
 
-    /// Internal: attempt to match `path`, returning `(MethodRouter, path_params)`.
-    fn resolve(&self, path: &str) -> Option<(MethodRouter<S>, Vec<(String, String)>)> {
+    /// Internal: attempt to match `path`, returning `RouteResolution`.
+    fn resolve(&self, path: &str) -> Option<RouteResolution<'_, S>> {
         let m = self.matcher.at(path).ok()?;
         let params: Vec<(String, String)> = m.params
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        Some((m.value.clone(), params))
+        Some((m.value, params))
     }
 }
+
+/// Type alias for matched route results to keep signatures clean.
+pub type RouteResolution<'a, S> = (&'a MethodRouter<S>, Vec<(String, String)>);
 
 // ─── Unit tests ───────────────────────────────────────────────────────────────
 

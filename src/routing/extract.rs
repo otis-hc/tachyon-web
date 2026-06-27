@@ -256,13 +256,12 @@ fn decode_query_param(s: &str) -> std::borrow::Cow<'_, str> {
     while i < bytes.len() {
         match bytes[i] {
             b'%' if i + 2 < bytes.len() => {
-                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                    if let Ok(val) = u8::from_str_radix(hex, 16) {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    && let Ok(val) = u8::from_str_radix(hex, 16) {
                         decoded.push(val);
                         i += 3;
                         continue;
                     }
-                }
                 decoded.push(b'%');
                 i += 1;
             }
@@ -369,7 +368,7 @@ where
             });
         }
         let body = std::mem::take(req.body_mut());
-        let mut body_vec = body.to_vec();
+        let mut body_vec = Vec::from(body);
         simd_json::from_slice::<T>(&mut body_vec)
             .map(Json)
             .map_err(|e| Error::Rejection {
@@ -416,7 +415,7 @@ impl<S> FromRequest<S> for String {
 
     fn from_request(req: &mut hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
         let body = std::mem::take(req.body_mut());
-        String::from_utf8(body.to_vec()).map_err(|e| Error::Rejection {
+        String::from_utf8(Vec::from(body)).map_err(|e| Error::Rejection {
             status: StatusCode::BAD_REQUEST,
             message: format!("Request body is not valid UTF-8: {e}"),
         })
@@ -515,13 +514,12 @@ impl<S> FromRequest<S> for Cookies {
 
     fn from_request(req: &mut hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
         let mut jar = CookieJar::new();
-        if let Some(cookie_header) = req.headers().get(hyper::header::COOKIE) {
-            if let Ok(cookie_str) = cookie_header.to_str() {
+        if let Some(cookie_header) = req.headers().get(hyper::header::COOKIE)
+            && let Ok(cookie_str) = cookie_header.to_str() {
                 for c in Cookie::split_parse_encoded(cookie_str).flatten() {
                     jar.add_original(c.into_owned());
                 }
             }
-        }
         Ok(Cookies { jar })
     }
 }
@@ -530,16 +528,9 @@ impl<S> FromRequest<S> for hyper::Request<Bytes> {
     type Rejection = Infallible;
 
     fn from_request(req: &mut hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
-        let mut new_req = hyper::Request::new(std::mem::take(req.body_mut()));
-        *new_req.method_mut() = req.method().clone();
-        *new_req.uri_mut() = req.uri().clone();
-        *new_req.version_mut() = req.version();
-        *new_req.headers_mut() = req.headers().clone();
-        
-        // Clone extensions if possible, or just copy PathParams
-        if let Some(params) = req.extensions().get::<PathParams>() {
-            let _ = new_req.extensions_mut().insert(params.clone());
-        }
+        // Swap out the request to take full ownership without allocating!
+        let mut new_req = hyper::Request::new(Bytes::new());
+        std::mem::swap(&mut new_req, req);
         Ok(new_req)
     }
 }

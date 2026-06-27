@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs;
 
-/// Helper function to perform high-speed, zero-DB extension-to-MIME mapping.
+/// Extension-to-MIME mapping (zero allocation — returns `&'static str`).
 pub(crate) fn guess_mime_type(path: &Path) -> &'static str {
     let ext = path.extension()
         .and_then(|s| s.to_str())
@@ -14,7 +14,6 @@ pub(crate) fn guess_mime_type(path: &Path) -> &'static str {
         .unwrap_or_default();
 
     match ext.as_str() {
-        // Web Fundamentals
         "html" | "htm" => "text/html; charset=utf-8",
         "css"          => "text/css; charset=utf-8",
         "js" | "mjs"   => "application/javascript; charset=utf-8",
@@ -24,91 +23,34 @@ pub(crate) fn guess_mime_type(path: &Path) -> &'static str {
         "xml"          => "text/xml; charset=utf-8",
         "txt"          => "text/plain; charset=utf-8",
         "csv"          => "text/csv; charset=utf-8",
-
-        // Images
-        "png"           => "image/png",
-        "jpg" | "jpeg"  => "image/jpeg",
-        "gif"           => "image/gif",
-        "svg" | "svgz"  => "image/svg+xml",
-        "ico"           => "image/x-icon",
-        "webp"          => "image/webp",
-        "avif"          => "image/avif",
-        "bmp"           => "image/bmp",
-        "tiff" | "tif"  => "image/tiff",
-
-        // Fonts
-        "woff"  => "font/woff",
-        "woff2" => "font/woff2",
-        "ttf"   => "font/ttf",
-        "otf"   => "font/otf",
-        "eot"   => "application/vnd.ms-fontobject",
-
-        // Audio
+        "png"          => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif"          => "image/gif",
+        "svg" | "svgz" => "image/svg+xml",
+        "ico"          => "image/x-icon",
+        "webp"         => "image/webp",
+        "avif"         => "image/avif",
+        "bmp"          => "image/bmp",
+        "woff"         => "font/woff",
+        "woff2"        => "font/woff2",
+        "ttf"          => "font/ttf",
+        "otf"          => "font/otf",
         "mp3"          => "audio/mpeg",
-        "wav"          => "audio/wav",
-        "ogg" | "oga"  => "audio/ogg",
-        "m4a"          => "audio/mp4",
-        "aac"          => "audio/aac",
-        "flac"         => "audio/flac",
-
-        // Video
-        "mp4" | "m4v"   => "video/mp4",
-        "webm"          => "video/webm",
-        "ogv"           => "video/ogg",
-        "avi"           => "video/x-msvideo",
-        "mov"           => "video/quicktime",
-        "mpeg" | "mpg"  => "video/mpeg",
-
-        // Documents
-        "pdf"  => "application/pdf",
-        "doc"  => "application/msword",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xls"  => "application/vnd.ms-excel",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "ppt"  => "application/vnd.ms-powerpoint",
-        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "rtf"  => "application/rtf",
-
-        // Archives & Compressed
-        "zip" => "application/zip",
-        "tar" => "application/x-tar",
-        "gz"  => "application/gzip",
-        "bz2" => "application/x-bzip2",
-        "7z"  => "application/x-7z-compressed",
-        "rar" => "application/vnd.rar",
-
-        _ => "application/octet-stream",
+        "mp4" | "m4v"  => "video/mp4",
+        "webm"         => "video/webm",
+        "pdf"          => "application/pdf",
+        "zip"          => "application/zip",
+        "gz"           => "application/gzip",
+        _              => "application/octet-stream",
     }
 }
 
-/// Validates that a resolved path does not escape the base directory.
-///
-/// This is the authoritative path-traversal check. It works on the canonical
-/// `Path` type *after* joining so it handles:
-/// - `../` sequences
-/// - URL-encoded variants (`%2e%2e`) — already decoded by the OS path layer
-/// - Null bytes (rejected by `std::path` before we get here)
-///
-/// Returns `true` if the path is safe (i.e. starts with `base`).
+/// Validates that `candidate` lives inside `base` (path-traversal guard).
 fn is_safe_path(base: &Path, candidate: &Path) -> bool {
-    // `starts_with` on `Path` compares component-by-component, so
-    // `/safe/dir` does NOT match `/safe/dirtraversal`.
     candidate.starts_with(base)
 }
 
-/// A handler for serving static directories and files natively.
-///
-/// Provides Axum-like ergonomics with Nginx-like performance.
-#[derive(Clone, Debug)]
-pub struct ServeDir {
-    base_path: PathBuf,
-    /// If `Some`, the directory was preloaded into memory at startup.
-    memory_cache: Option<Arc<HashMap<String, StaticAsset>>>,
-    /// Path overrides (e.g., `""` → `"index.html"`)
-    overrides: Arc<HashMap<String, String>>,
-    /// Optional CSP manager to auto-inject static hashes.
-    csp_manager: Option<crate::security::csp::CspManager>,
-}
+// ─── StaticAsset ──────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug)]
 struct StaticAsset {
@@ -116,49 +58,83 @@ struct StaticAsset {
     headers: hyper::HeaderMap,
 }
 
+// ─── ServeDir ─────────────────────────────────────────────────────────────────
+
+/// High-performance static file server.
+///
+/// ## Nginx-like usage
+///
+/// ```rust,no_run
+/// use tachyon_web::{Router, ServeDir};
+/// use tachyon_web::security::csp::CspManager;
+///
+/// # async fn example() -> std::io::Result<()> {
+/// // Simple: serve ./public/ at /, index.html as default
+/// let router = Router::<()>::new()
+///     .serve_static("./public");
+///
+/// // Advanced: with preloading + CSP auto-hashing
+/// let sd = ServeDir::new("./public")
+///     .index("index.html")
+///     .with_csp(CspManager::new())
+///     .preload().await?;
+/// let router = Router::<()>::new().serve_dir("/", sd);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Debug)]
+pub struct ServeDir {
+    base_path: PathBuf,
+    memory_cache: Option<Arc<HashMap<String, StaticAsset>>>,
+    index_file: Option<String>,
+    csp_manager: Option<crate::security::csp::CspManager>,
+}
+
 impl ServeDir {
-    /// Create a new `ServeDir` that reads from disk at runtime.
+    /// Create a `ServeDir` that reads files from disk on every request.
     pub fn new(path: impl AsRef<Path>) -> Self {
         let base = path.as_ref().to_path_buf();
-        // Resolve symlinks / `..` at construction time so we have a stable base.
         let base = std::fs::canonicalize(&base).unwrap_or(base);
         Self {
             base_path: base,
             memory_cache: None,
-            overrides: Arc::new(HashMap::new()),
+            index_file: None,
             csp_manager: None,
         }
     }
 
-    /// Enable auto-CSP static hashing for HTML files.
+    /// Serve `index_file` (e.g. `"index.html"`) when a directory or root is requested.
+    /// This is equivalent to Nginx's `index` directive.
+    pub fn index(mut self, file: impl Into<String>) -> Self {
+        self.index_file = Some(file.into());
+        self
+    }
+
+    /// Auto-compute and attach CSP headers to HTML files.
     pub fn with_csp(mut self, csp_manager: crate::security::csp::CspManager) -> Self {
         self.csp_manager = Some(csp_manager);
         self
     }
 
-    /// Preload the entire directory into memory.
+    /// Preload the entire directory tree into memory.
     ///
-    /// Recursively reads all files and caches them, providing blazing fast,
-    /// zero-I/O responses — without inflating the binary like `include_bytes!` would.
+    /// After this call, every request is served from `Arc<Bytes>` with **zero disk I/O**.
+    /// This is the recommended mode for production use.
     pub async fn preload(mut self) -> std::io::Result<Self> {
         let mut cache = HashMap::new();
-        Self::crawl_dir(&self.base_path, &self.base_path, &mut cache, self.csp_manager.as_ref()).await?;
+        Self::crawl_dir(
+            &self.base_path.clone(),
+            &self.base_path.clone(),
+            &mut cache,
+            self.csp_manager.as_ref(),
+        ).await?;
+        // Also store the index file under the empty string key for root lookups.
+        if let Some(ref idx) = self.index_file
+            && let Some(asset) = cache.get(idx.as_str()).cloned() {
+                let _ = cache.insert(String::new(), asset);
+            }
         self.memory_cache = Some(Arc::new(cache));
         Ok(self)
-    }
-
-    /// Add a path override rule.
-    ///
-    /// For example, `fallback_override("/", "index.html")` serves `index.html`
-    /// when the requested relative path is empty or `/`.
-    pub fn fallback_override(mut self, requested_path: &str, file_path: &str) -> Self {
-        let mut overrides = Arc::try_unwrap(self.overrides)
-            .unwrap_or_else(|arc| (*arc).clone());
-        let req_clean = requested_path.trim_start_matches('/');
-        let file_clean = file_path.trim_start_matches('/');
-        let _ = overrides.insert(req_clean.to_string(), file_clean.to_string());
-        self.overrides = Arc::new(overrides);
-        self
     }
 
     async fn crawl_dir(
@@ -176,72 +152,79 @@ impl ServeDir {
             if path.is_dir() {
                 Box::pin(Self::crawl_dir(base, &path, cache, csp_mgr)).await?;
             } else {
+                // Smart RAM Caching: Don't load giant files into memory.
+                let meta = fs::metadata(&path).await?;
+                if meta.len() > 5 * 1024 * 1024 { // 5 MB limit
+                    tracing::info!("Skipping preload for large file: {} ({} bytes)", path.display(), meta.len());
+                    continue;
+                }
+
                 let content = fs::read(&path).await?;
                 let relative = path
                     .strip_prefix(base)
-                    .expect("prefix matches")
+                    .expect("prefix always matches during crawl")
                     .to_string_lossy()
                     .trim_start_matches('/')
-                    .to_string();
+                    .replace('\\', "/"); // normalize Windows separators
+
                 let mime_type = guess_mime_type(&path);
-
                 let mut headers = hyper::HeaderMap::new();
-                let mime_val = hyper::header::HeaderValue::from_static(mime_type);
-                let _ = headers.insert(CONTENT_TYPE, mime_val);
+                let _ = headers.insert(
+                    CONTENT_TYPE,
+                    hyper::header::HeaderValue::from_static(mime_type),
+                );
 
-                if mime_type.starts_with("text/html") {
-                    if let Some(mgr) = csp_mgr {
-                        let csp_val_str = mgr.compute_static_csp_header(&content);
-                        if let Ok(csp_val) = hyper::header::HeaderValue::from_str(&csp_val_str) {
+                if mime_type.starts_with("text/html")
+                    && let Some(mgr) = csp_mgr {
+                        let csp_str = mgr.compute_static_csp_header(&content);
+                        if let Ok(csp_val) = hyper::header::HeaderValue::from_str(&csp_str) {
                             let _ = headers.insert(CONTENT_SECURITY_POLICY, csp_val);
                         }
                     }
-                }
 
-                let _ = cache.insert(relative, StaticAsset { content: Bytes::from(content), headers });
+                let _ = cache.insert(
+                    relative,
+                    StaticAsset { content: Bytes::from(content), headers },
+                );
             }
         }
         Ok(())
     }
 
-    /// The core resolution logic for serving a static file.
+    /// Serve a request for a file at the given `req_path` (relative to the base directory).
+    ///
+    /// This is the core resolution method. Both preloaded and dynamic modes go through here.
     pub async fn handle_request(&self, req_path: &str) -> Result<Response<Body>, StatusCode> {
         let req_clean = req_path.trim_start_matches('/');
 
-        // Resolve overrides
-        let resolved = self.overrides
-            .get(req_clean)
-            .map(|s| s.as_str())
-            .unwrap_or(req_clean);
-        let resolved = if resolved.is_empty() {
-            self.overrides.get("").map(|s| s.as_str()).unwrap_or(resolved)
-        } else {
-            resolved
-        };
-
-        // ── Security: reject path traversal attempts ──────────────────────────
-        // We check BEFORE joining to catch obvious cases.
-        // The `is_safe_path` check after joining catches everything else.
-        if resolved.contains("..") || resolved.contains('\0') {
+        // ── Security: reject obvious traversal before anything else ──────────
+        if req_clean.contains("..") || req_clean.contains('\0') {
             return Err(StatusCode::FORBIDDEN);
         }
 
-        // 1. Serve from memory cache if preloaded
-        if let Some(cache) = &self.memory_cache {
-            return match cache.get(resolved) {
-                Some(asset) => {
-                    let mut resp = Response::new(Body::full(asset.content.clone()));
-                    *resp.headers_mut() = asset.headers.clone();
-                    Ok(resp)
-                }
-                None => Err(StatusCode::NOT_FOUND),
-            };
+        // Resolve index file for empty path (root / directory requests)
+        let resolved = if req_clean.is_empty() {
+            self.index_file.as_deref().unwrap_or("")
+        } else {
+            req_clean
+        };
+
+        if resolved.is_empty() {
+            return Err(StatusCode::NOT_FOUND);
         }
 
-        // 2. Serve from disk dynamically (with path-traversal hardening)
+        // ── 1. Preloaded memory cache (zero I/O) ─────────────────────────────
+        if let Some(cache) = &self.memory_cache
+            && let Some(asset) = cache.get(resolved) {
+                let mut resp = Response::new(Body::full(asset.content.clone()));
+                *resp.headers_mut() = asset.headers.clone();
+                return Ok(resp);
+            }
+            // If preloaded but missing from cache (e.g. too large), fall through to disk!
+
+        // ── 2. Dynamic disk mode with path-traversal hardening ───────────────
         let candidate = self.base_path.join(resolved);
-        // Canonicalize resolves symlinks and `..` components.
-        let canonical = match std::fs::canonicalize(&candidate) {
+        let canonical = match fs::canonicalize(&candidate).await {
             Ok(c) => c,
             Err(_) => return Err(StatusCode::NOT_FOUND),
         };
@@ -255,25 +238,37 @@ impl ServeDir {
             return Err(StatusCode::FORBIDDEN);
         }
 
-        if !canonical.is_file() {
+        let meta = match fs::metadata(&canonical).await {
+            Ok(m) => m,
+            Err(_) => return Err(StatusCode::NOT_FOUND),
+        };
+        
+        if !meta.is_file() {
             return Err(StatusCode::NOT_FOUND);
         }
 
         match fs::read(&canonical).await {
             Ok(content) => {
                 let mime_type = guess_mime_type(&canonical);
-                let mut resp = Response::new(Body::full(Bytes::from(content.clone())));
-
-                let mime_val = hyper::header::HeaderValue::from_static(mime_type);
-                let _ = resp.headers_mut().insert(CONTENT_TYPE, mime_val);
-
-                if mime_type.starts_with("text/html") {
-                    if let Some(mgr) = &self.csp_manager {
-                        let csp_val_str = mgr.compute_static_csp_header(&content);
-                        if let Ok(csp_val) = hyper::header::HeaderValue::from_str(&csp_val_str) {
-                            let _ = resp.headers_mut().insert(CONTENT_SECURITY_POLICY, csp_val);
+                
+                let mut csp_val = None;
+                if mime_type.starts_with("text/html")
+                    && let Some(mgr) = &self.csp_manager {
+                        let csp_str = mgr.compute_static_csp_header(&content);
+                        if let Ok(val) = hyper::header::HeaderValue::from_str(&csp_str) {
+                            csp_val = Some(val);
                         }
                     }
+
+                // ZERO-COPY from Vec<u8> to Bytes
+                let mut resp = Response::new(Body::full(Bytes::from(content)));
+                let _ = resp.headers_mut().insert(
+                    CONTENT_TYPE,
+                    hyper::header::HeaderValue::from_static(mime_type),
+                );
+                
+                if let Some(val) = csp_val {
+                    let _ = resp.headers_mut().insert(CONTENT_SECURITY_POLICY, val);
                 }
 
                 Ok(resp)
@@ -285,23 +280,33 @@ impl ServeDir {
         }
     }
 
-    /// Convert this `ServeDir` into a `MethodRouter` that can be added to the `Router`.
+    /// Build a `MethodRouter` from this `ServeDir`.
+    ///
+    /// The path to serve is taken from the `{path}` or `{*path}` matchit capture.
+    /// This is used internally by `Router::serve_static` — you rarely need this directly.
     pub fn into_method_router<S>(self) -> crate::routing::MethodRouter<S>
     where
         S: Clone + Send + Sync + 'static,
     {
         crate::routing::get(move |req: hyper::Request<Bytes>| {
             let this = self.clone();
+
             async move {
-                let path = req
-                    .extensions()
-                    .get::<crate::routing::extract::PathParams>()
-                    .and_then(|p| p.0.iter().find(|(k, _)| k == "path").map(|(_, v)| v.as_str()))
-                    .unwrap_or_else(|| req.uri().path());
+                // By moving `req` into the async block FIRST, we can borrow `&str` 
+                // directly from its extensions or URI, achieving zero allocations!
+                let path_ext = req.extensions().get::<crate::routing::extract::PathParams>();
+                
+                let file_path = if let Some(p) = path_ext {
+                    if let Some((_, v)) = p.0.iter().find(|(k, _)| k == "path" || k == "*path") {
+                        v.as_str()
+                    } else {
+                        req.uri().path()
+                    }
+                } else {
+                    req.uri().path()
+                };
 
-                let clean_path = path.trim_start_matches('/');
-
-                match this.handle_request(clean_path).await {
+                match this.handle_request(file_path).await {
                     Ok(resp) => resp,
                     Err(status) => status.into_response(),
                 }
@@ -315,106 +320,83 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn make_temp_dir_with_files() -> tempfile::TempDir {
+    fn make_temp_dir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
-        fs::write(dir.path().join("index.html"), b"<html><head><script>var x=1;</script></head></html>").expect("write");
-        fs::write(dir.path().join("style.css"), b"body{}").expect("write");
-        fs::write(dir.path().join("app.js"), b"console.log(1)").expect("write");
+        fs::write(dir.path().join("index.html"), b"<html><script>var x=1;</script></html>").unwrap();
+        fs::write(dir.path().join("style.css"), b"body{}").unwrap();
+        fs::write(dir.path().join("app.js"), b"console.log(1)").unwrap();
         dir
     }
 
     #[tokio::test]
     async fn test_serve_existing_file() {
-        let dir = make_temp_dir_with_files();
-        let sd = ServeDir::new(dir.path()).preload().await.expect("preload");
-        let resp = sd.handle_request("style.css").await.expect("ok");
+        let dir = make_temp_dir();
+        let sd = ServeDir::new(dir.path()).preload().await.unwrap();
+        let resp = sd.handle_request("style.css").await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let ct = resp.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap();
-        assert!(ct.contains("text/css"), "content-type: {ct}");
+        assert!(ct.contains("text/css"), "ct: {ct}");
     }
 
     #[tokio::test]
     async fn test_not_found() {
-        let dir = make_temp_dir_with_files();
-        let sd = ServeDir::new(dir.path()).preload().await.expect("preload");
-        let err = sd.handle_request("doesnotexist.txt").await.expect_err("should 404");
-        assert_eq!(err, StatusCode::NOT_FOUND);
+        let dir = make_temp_dir();
+        let sd = ServeDir::new(dir.path()).preload().await.unwrap();
+        assert_eq!(sd.handle_request("missing.txt").await.unwrap_err(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_index_file_on_root_request() {
+        let dir = make_temp_dir();
+        let sd = ServeDir::new(dir.path())
+            .index("index.html")
+            .preload().await.unwrap();
+        let resp = sd.handle_request("").await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap();
+        assert!(ct.contains("text/html"), "ct: {ct}");
     }
 
     #[tokio::test]
     async fn test_path_traversal_dotdot() {
-        let dir = make_temp_dir_with_files();
-        let sd = ServeDir::new(dir.path()).preload().await.expect("preload");
-        let err = sd.handle_request("../../etc/passwd").await.expect_err("should 403");
+        let dir = make_temp_dir();
+        let sd = ServeDir::new(dir.path()).preload().await.unwrap();
+        let err = sd.handle_request("../../etc/passwd").await.unwrap_err();
         assert_eq!(err, StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test]
-    async fn test_path_traversal_encoded_blocked_by_preload() {
-        // In preload mode we only serve from the in-memory HashMap keyed by
-        // canonical relative paths, so encoded traversal attempts simply
-        // won't find a matching key and get 404.
-        let dir = make_temp_dir_with_files();
-        let sd = ServeDir::new(dir.path()).preload().await.expect("preload");
-        // Simulate a decoded-but-traversal path that would have come via URL decode
-        let err = sd.handle_request("subdir/../../../etc/passwd").await.expect_err("blocked");
-        // In preload mode, dotdot is caught before hash lookup → 403
-        assert!(err == StatusCode::FORBIDDEN || err == StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn test_path_traversal_dynamic_mode() {
-        let dir = make_temp_dir_with_files();
-        // Dynamic mode (no preload) → canonicalize-based check
+        let dir = make_temp_dir();
         let sd = ServeDir::new(dir.path());
-        let err = sd.handle_request("../../../etc/passwd").await.expect_err("blocked");
-        // Dotdot is caught early → 403 or canonicalize fails → 404
+        let err = sd.handle_request("../../../etc/passwd").await.unwrap_err();
         assert!(err == StatusCode::FORBIDDEN || err == StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
-    async fn test_fallback_override() {
-        let dir = make_temp_dir_with_files();
-        let sd = ServeDir::new(dir.path())
-            .fallback_override("/", "index.html")
-            .preload()
-            .await
-            .expect("preload");
-        let resp = sd.handle_request("").await.expect("ok");
-        assert_eq!(resp.status(), StatusCode::OK);
+    async fn test_null_byte_rejected() {
+        let dir = make_temp_dir();
+        let sd = ServeDir::new(dir.path()).preload().await.unwrap();
+        assert_eq!(sd.handle_request("style\x00.css").await.unwrap_err(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
     async fn test_html_has_csp_header() {
-        let dir = make_temp_dir_with_files();
+        let dir = make_temp_dir();
         let sd = ServeDir::new(dir.path())
             .with_csp(crate::security::csp::CspManager::new())
-            .preload()
-            .await
-            .expect("preload");
-        let resp = sd.handle_request("index.html").await.expect("ok");
-        assert!(resp.headers().contains_key(CONTENT_SECURITY_POLICY),
-            "HTML responses must carry CSP header");
+            .preload().await.unwrap();
+        let resp = sd.handle_request("index.html").await.unwrap();
+        assert!(resp.headers().contains_key(CONTENT_SECURITY_POLICY));
     }
 
     #[tokio::test]
-    async fn test_non_html_no_csp_header() {
-        let dir = make_temp_dir_with_files();
+    async fn test_non_html_no_csp() {
+        let dir = make_temp_dir();
         let sd = ServeDir::new(dir.path())
             .with_csp(crate::security::csp::CspManager::new())
-            .preload()
-            .await
-            .expect("preload");
-        let resp = sd.handle_request("style.css").await.expect("ok");
-        assert!(!resp.headers().contains_key(CONTENT_SECURITY_POLICY),
-            "Non-HTML responses must NOT carry CSP header");
-    }
-
-    #[tokio::test]
-    async fn test_null_byte_rejected() {
-        let dir = make_temp_dir_with_files();
-        let sd = ServeDir::new(dir.path()).preload().await.expect("preload");
-        let err = sd.handle_request("style\x00.css").await.expect_err("null byte");
-        assert_eq!(err, StatusCode::FORBIDDEN);
+            .preload().await.unwrap();
+        let resp = sd.handle_request("style.css").await.unwrap();
+        assert!(!resp.headers().contains_key(CONTENT_SECURITY_POLICY));
     }
 }

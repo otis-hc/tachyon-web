@@ -130,9 +130,21 @@ where
         Ok(())
     }
 
-    /// Serve HTTP/1.1 and HTTP/2 over plaintext TCP on the given listener.
+    /// Serve HTTP/1.1 over plaintext TCP on the given listener.
+    ///
+    /// Uses `hyper::server::conn::http1::Builder` directly — no ALPN negotiation,
+    /// no `auto` dispatch overhead. The `Builder` is constructed once and cloned
+    /// per connection (cheap: only pointer-sized fields).
     pub async fn serve_http(self, listener: TcpListener) -> Result<(), std::io::Error> {
         let state = Arc::new(self);
+        // Build once outside the loop — `clone()` inside is a few pointer copies.
+        let http1_builder = {
+            let mut b = hyper::server::conn::http1::Builder::new();
+            let _ = b.timer(hyper_util::rt::TokioTimer::new())
+                     .header_read_timeout(REQUEST_TIMEOUT)
+                     .keep_alive(true);
+            b
+        };
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(c) => c,
@@ -143,19 +155,11 @@ where
             };
             let _ = stream.set_nodelay(true);
             let state = state.clone();
+            let builder = http1_builder.clone();
 
             let _handle = tokio::spawn(async move {
                 let io = hyper_util::rt::TokioIo::new(stream);
                 let svc = service_fn(move |req| hyper_handler(state.clone(), req, peer));
-
-                let mut builder = hyper_util::server::conn::auto::Builder::new(
-                    hyper_util::rt::TokioExecutor::new(),
-                );
-                let _ = builder
-                    .http1()
-                    .timer(hyper_util::rt::TokioTimer::new())
-                    .header_read_timeout(REQUEST_TIMEOUT);
-
                 if let Err(e) = builder.serve_connection(io, svc).await {
                     tracing::debug!("[http] Connection error: {}", e);
                 }

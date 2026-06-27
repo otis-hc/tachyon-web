@@ -12,7 +12,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tachyon_web::{
-    delete, get, patch, post, put,
+    get, post,
     http::response::{Html, Json},
     routing::extract::{Form, Path, Query, State},
     Router, Server,

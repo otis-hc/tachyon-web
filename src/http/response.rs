@@ -235,7 +235,7 @@ where
         let (cookies, res) = self;
         let mut response = res.into_response();
         for cookie in cookies.jar.delta() {
-            if let Ok(header_val) = HeaderValue::from_str(&cookie.encoded().to_string()) {
+            if let Ok(header_val) = HeaderValue::try_from(cookie.encoded().to_string()) {
                 let _ = response.headers_mut().append(hyper::header::SET_COOKIE, header_val);
             }
         }
@@ -252,7 +252,7 @@ where
         let mut response = res.into_response();
         *response.status_mut() = status;
         for cookie in cookies.jar.delta() {
-            if let Ok(header_val) = HeaderValue::from_str(&cookie.encoded().to_string()) {
+            if let Ok(header_val) = HeaderValue::try_from(cookie.encoded().to_string()) {
                 let _ = response.headers_mut().append(hyper::header::SET_COOKIE, header_val);
             }
         }
