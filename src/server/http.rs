@@ -19,6 +19,7 @@ where
     /// no `auto` dispatch overhead. The `Builder` is constructed once and cloned
     /// per connection (cheap: only pointer-sized fields).
     pub async fn serve_http(self, listener: TcpListener) -> Result<(), std::io::Error> {
+        crate::server::enforce_fips_compliance()?;
         let state = Arc::new(self);
         // Build once outside the loop — `clone()` inside is a few pointer copies.
         let http1_builder = {
@@ -59,6 +60,7 @@ where
         listener: TcpListener,
         acceptor: TlsAcceptor,
     ) -> Result<(), std::io::Error> {
+        crate::server::enforce_fips_compliance()?;
         let state = Arc::new(self);
 
         loop {
@@ -109,6 +111,7 @@ where
         listener: TcpListener,
         config: rustls::ServerConfig,
     ) -> Result<(), std::io::Error> {
+        crate::server::enforce_fips_compliance()?;
         let acceptor = TlsAcceptor::from(Arc::new(config));
         self.serve_https(listener, acceptor).await
     }

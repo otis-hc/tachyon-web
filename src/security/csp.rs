@@ -1,18 +1,26 @@
-use aho_corasick::AhoCorasick;
 use aws_lc_rs::digest;
-use base64_turbo::STANDARD;
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD;
 use bytes::{BufMut, Bytes, BytesMut};
-use std::sync::OnceLock;
 
-// ─── Shared, lazily-initialized AhoCorasick patterns ──────────────────────────
+// ─── Custom, zero-allocation tag parser ──────────────────────────────────────
 
-/// `<script` and `<style` (case-sensitive, because HTML is case-sensitive in practice).
-static TAGS_AC: OnceLock<AhoCorasick> = OnceLock::new();
-
-fn tags_ac() -> &'static AhoCorasick {
-    TAGS_AC.get_or_init(|| {
-        AhoCorasick::new(["<script", "<style"]).expect("static AhoCorasick patterns are valid")
-    })
+#[inline]
+fn find_next_tag(html: &[u8], start: usize) -> Option<(usize, usize, usize)> {
+    let mut i = start;
+    let len = html.len();
+    while i < len {
+        if html[i] == b'<' {
+            if i + 7 <= len && &html[i..i+7] == b"<script" {
+                return Some((i, i + 7, 0));
+            }
+            if i + 6 <= len && &html[i..i+6] == b"<style" {
+                return Some((i, i + 6, 1));
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 // ─── CspManager ───────────────────────────────────────────────────────────────
@@ -279,14 +287,12 @@ impl CspManager {
     ///   are **not** hashed.
     /// - Tags that contain only whitespace are **not** hashed.
     pub fn compute_static_csp_header(&self, html_bytes: &[u8]) -> String {
-        let ac = tags_ac();
         let mut script_hashes = Vec::new();
         let mut style_hashes = Vec::new();
 
         let mut cursor = 0usize;
-        while let Some(mat) = ac.find(&html_bytes[cursor..]) {
-            let tag_start = cursor + mat.start();
-            let mut end_tag_idx = cursor + mat.end();
+        while let Some((tag_start, tag_end, pattern_id)) = find_next_tag(html_bytes, cursor) {
+            let mut end_tag_idx = tag_end;
 
             // Find the closing `>` of the opening tag (skips attributes).
             while end_tag_idx < html_bytes.len() && html_bytes[end_tag_idx] != b'>' {
@@ -297,7 +303,7 @@ impl CspManager {
             }
             let content_start = end_tag_idx + 1;
 
-            let is_script = mat.pattern().as_usize() == 0;
+            let is_script = pattern_id == 0;
             let closing_tag: &[u8] = if is_script { b"</script>" } else { b"</style>" };
 
             if let Some(close_rel) = html_bytes[content_start..]
@@ -312,8 +318,8 @@ impl CspManager {
                 if !content.iter().all(|b| b.is_ascii_whitespace()) {
                     let d = digest::digest(&digest::SHA512, content);
                     let mut b64_buf = [0u8; 88];
-                    let len = STANDARD
-                        .encode_into(d.as_ref(), &mut b64_buf)
+                    let len = BASE64_STANDARD
+                        .encode_slice(d.as_ref(), &mut b64_buf)
                         .expect("base64 buffer is always large enough for SHA-512");
                     let b64 = std::str::from_utf8(&b64_buf[..len])
                         .expect("base64 output is always valid UTF-8");
@@ -328,7 +334,7 @@ impl CspManager {
             } else {
                 // No closing tag found — advance past the matched tag start
                 // to avoid an infinite loop.
-                cursor = tag_start + mat.len();
+                cursor = tag_start + (tag_end - tag_start);
             }
         }
 
@@ -360,23 +366,24 @@ impl CspManager {
         let mut nonce_bytes = [0u8; 16];
         aws_lc_rs::rand::fill(&mut nonce_bytes).expect("CSPRNG must be available");
         let mut nonce_buf = [0u8; 24];
-        let len = STANDARD
-            .encode_into(nonce_bytes, &mut nonce_buf)
+        let len = BASE64_STANDARD
+            .encode_slice(nonce_bytes, &mut nonce_buf)
             .expect("base64 buffer is always large enough for 16 bytes");
         let nonce =
             std::str::from_utf8(&nonce_buf[..len]).expect("base64 output is always valid UTF-8");
 
-        let ac = tags_ac();
         let mut out = BytesMut::with_capacity(html_bytes.len() + 256);
         let mut last_match = 0;
+        let mut cursor = 0usize;
 
-        for mat in ac.find_iter(html_bytes) {
-            out.put_slice(&html_bytes[last_match..mat.end()]);
+        while let Some((_, tag_end, _pattern_id)) = find_next_tag(html_bytes, cursor) {
+            out.put_slice(&html_bytes[last_match..tag_end]);
             // Inject ` nonce="<nonce>"` immediately after `<script` / `<style`.
             out.put_slice(b" nonce=\"");
             out.put_slice(nonce.as_bytes());
             out.put_slice(b"\"");
-            last_match = mat.end();
+            last_match = tag_end;
+            cursor = tag_end;
         }
         out.put_slice(&html_bytes[last_match..]);
 

@@ -152,7 +152,7 @@ pub enum AcmeError {
     /// A certificate generation error from `rcgen`.
     CertGen(rcgen::Error),
     /// JSON serialization / deserialization error for stored credentials.
-    Json(serde_json::Error),
+    Json(simd_json::Error),
     /// The ACME order was rejected by the CA (challenge failed).
     OrderInvalid,
     /// No private key was found in the PEM data on disk.
@@ -195,8 +195,8 @@ impl From<rcgen::Error> for AcmeError {
         Self::CertGen(e)
     }
 }
-impl From<serde_json::Error> for AcmeError {
-    fn from(e: serde_json::Error) -> Self {
+impl From<simd_json::Error> for AcmeError {
+    fn from(e: simd_json::Error) -> Self {
         Self::Json(e)
     }
 }
@@ -213,7 +213,7 @@ impl From<serde_json::Error> for AcmeError {
 /// # async fn example() {
 /// // 1. Create the manager for your domains.
 /// let acme = AcmeManager::new(
-///     "/var/cache/tachyon/certs",        // persistent cache dir (survives restarts)
+///     "/var/cache/tachyon/certs",         // persistent cache dir (survives restarts)
 ///     vec!["example.com".to_string(), "www.example.com".to_string()],
 ///     "admin@example.com".to_string(),
 ///     false,                              // false = production Let's Encrypt
@@ -583,8 +583,8 @@ impl AcmeManager {
         let account_path = self.cache_dir.join(format!("account-{env_suffix}.json"));
 
         if account_path.exists() {
-            match fs::read_to_string(&account_path) {
-                Ok(creds_json) => match serde_json::from_str::<AccountCredentials>(&creds_json) {
+            match fs::read(&account_path) {
+                Ok(mut creds_bytes) => match simd_json::from_slice::<AccountCredentials>(&mut creds_bytes) {
                     Ok(creds) => {
                         let builder = Account::builder()?;
                         match builder.from_credentials(creds).await {
@@ -622,8 +622,8 @@ impl AcmeManager {
 
         // Persist credentials. If this fails, warn but don't fail the overall flow —
         // provisioning can still succeed; we'll just re-register next restart.
-        let creds_json = serde_json::to_string_pretty(&creds)?;
-        if let Err(e) = fs::write(&account_path, &creds_json) {
+        let creds_bytes = simd_json::to_vec(&creds)?;
+        if let Err(e) = fs::write(&account_path, &creds_bytes) {
             warn!("[acme] Failed to cache account credentials: {e}");
         }
 

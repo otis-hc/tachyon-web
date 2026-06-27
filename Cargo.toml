@@ -29,7 +29,7 @@ h3 = { version = "0.0.8", optional = true }
 s2n-quic-h3 = { version = "0.1", optional = true }
 
 # TLS & Cryptography
-rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"], optional = true }
 tokio-rustls = { version = "0.26", optional = true }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"], optional = true }
 aws-lc-rs = { version = "1.17", optional = true }
@@ -38,8 +38,7 @@ instant-acme = { version = "0.8", default-features = false, features = ["hyper-r
 x509-parser = { version = "0.18", optional = true }
 
 # Serialization
-serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", optional = true }
+serde = { version = "1", features = ["derive"] }
 simd-json = "0.17"
 
 # Utilities & Performance
@@ -47,8 +46,7 @@ bytes = "1"
 tracing = "0.1"
 matchit = "0.9"
 cookie = { version = "0.18", features = ["percent-encode"] }
-aho-corasick = { version = "1", optional = true }
-base64-turbo = { version = "0.2", optional = true }
+base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "cookies", "form"] }
@@ -60,14 +58,15 @@ tokio = { version = "1", features = ["test-util"] }
 futures = "0.3"
 
 [features]
-default = ["tls", "http2", "http3", "csp", "cert-gen"]
+default = ["tls", "http2", "http3", "csp", "cert-gen", "tls1.3-only"]
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:aws-lc-rs"]
 cert-gen = ["dep:rcgen", "dep:rustls-pemfile", "tls"]
 http2 = ["hyper/http2", "hyper-util/http2"]
 http3 = ["dep:s2n-quic", "dep:h3", "dep:s2n-quic-h3", "tls"]
-csp = ["dep:aho-corasick", "dep:base64-turbo", "dep:aws-lc-rs"]
-fips = ["aws-lc-rs?/fips", "rustls?/fips", "tls", "instant-acme?/fips"]
-lets-encrypt = ["dep:instant-acme", "tls", "cert-gen", "dep:x509-parser", "dep:serde_json"]
+csp = ["dep:base64", "dep:aws-lc-rs"]
+fips = ["aws-lc-rs?/fips", "rustls?/fips", "instant-acme?/fips", "rcgen?/fips", "tls"]
+lets-encrypt = ["dep:instant-acme", "tls", "cert-gen", "dep:x509-parser"]
+"tls1.3-only" = ["tls"]
 
 [[bench]]
 name = "tachyon_server"

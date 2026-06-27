@@ -147,3 +147,12 @@ async fn test_advanced_features() {
         "Chunk 1\nChunk 2\n"
     );
 }
+
+#[tokio::test]
+#[cfg(feature = "tls")]
+async fn test_custom_crypto_provider() {
+    use std::sync::Arc;
+    let router = Router::<()>::new().compile().unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let _server = Server::new(router).crypto_provider(provider);
+}

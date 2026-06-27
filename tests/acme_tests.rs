@@ -11,6 +11,7 @@
 
 #![allow(missing_docs)]
 #![allow(clippy::unwrap_used)]
+#![cfg(feature = "lets-encrypt")]
 
 use bytes::Bytes;
 use hyper::{Request, StatusCode};
@@ -429,7 +430,8 @@ fn test_acme_error_from_io() {
 
 #[test]
 fn test_acme_error_from_json() {
-    let json_err = serde_json::from_str::<serde_json::Value>("{{invalid}}").unwrap_err();
+    let mut bad_json = b"{{invalid}}".to_vec();
+    let json_err = simd_json::from_slice::<simd_json::OwnedValue>(&mut bad_json).unwrap_err();
     let acme_err: AcmeError = json_err.into();
     assert!(acme_err.to_string().contains("JSON error"));
 }

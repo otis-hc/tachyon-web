@@ -64,18 +64,21 @@
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-//!     let app = Router::<()>::new().route("/", get(hello)).compile()?;
+//!     #[cfg(feature = "lets-encrypt")]
+//!     {
+//!         let app = Router::<()>::new().route("/", get(hello)).compile()?;
 //!
-//!     Server::new(app)
-//!         .serve_all_acme(
-//!             "0.0.0.0:443",                          // HTTPS / HTTP/2 / HTTP/3
-//!             "0.0.0.0:80",                           // HTTP redirect + ACME challenges
-//!             vec!["example.com".to_string()],        // domains (must resolve to this server)
-//!             "admin@example.com".to_string(),        // Let's Encrypt contact email
-//!             "/var/cache/tachyon/certs",             // persistent cert cache (survives restarts)
-//!             false,                                  // false = production LE, true = staging
-//!         )
-//!         .await?;
+//!         Server::new(app)
+//!             .serve_all_acme(
+//!                 "0.0.0.0:443",                          // HTTPS / HTTP/2 / HTTP/3
+//!                 "0.0.0.0:80",                           // HTTP redirect + ACME challenges
+//!                 vec!["example.com".to_string()],        // domains (must resolve to this server)
+//!                 "admin@example.com".to_string(),        // Let's Encrypt contact email
+//!                 "/var/cache/tachyon/certs",             // persistent cert cache (survives restarts)
+//!                 false,                                  // false = production LE, true = staging
+//!             )
+//!             .await?;
+//!     }
 //!     Ok(())
 //! }
 //! ```

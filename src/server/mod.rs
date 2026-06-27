@@ -73,6 +73,8 @@ pub struct Server<S> {
     pub(crate) router: CompiledRouter<S>,
     /// Maximum permitted request body size in bytes (default: 10 MiB).
     pub max_body_size: usize,
+    #[cfg(feature = "tls")]
+    pub(crate) custom_crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
 }
 
 impl<S> Server<S>
@@ -84,6 +86,8 @@ where
         Self {
             router,
             max_body_size: 10 * 1024 * 1024, // 10 MiB
+            #[cfg(feature = "tls")]
+            custom_crypto_provider: None,
         }
     }
 
@@ -101,6 +105,88 @@ where
     pub fn max_body_size(mut self, size: usize) -> Self {
         self.max_body_size = size;
         self
+    }
+
+    /// Sets a custom `rustls::crypto::CryptoProvider` to be used for TLS operations.
+    ///
+    /// This overrides the default provider (which uses `aws-lc-rs` with customized Kex and AEAD).
+    #[cfg(feature = "tls")]
+    pub fn crypto_provider(mut self, provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
+        self.custom_crypto_provider = Some(provider);
+        self
+    }
+
+    /// Starts a pure plaintext HTTP server.
+    ///
+    /// # Arguments
+    /// - `http_addr`: The address to bind (e.g., `"0.0.0.0:80"`).
+    pub async fn start_http(self, http_addr: &str) -> Result<(), std::io::Error> {
+        let listener = TcpListener::bind(http_addr).await?;
+        self.serve_http(listener).await
+    }
+
+    /// Starts a pure HTTPS server (HTTP/1.1 and HTTP/2 over TLS) using a custom `rustls::ServerConfig`.
+    ///
+    /// This provides advanced control for users who want to configure TLS themselves,
+    /// without relying on `cert-gen` or Let's Encrypt automation.
+    ///
+    /// # Arguments
+    /// - `https_addr`: The address to bind for TLS (e.g., `"0.0.0.0:443"`).
+    /// - `config`: A configured `rustls::ServerConfig`.
+    #[cfg(feature = "tls")]
+    pub async fn start_https_with_config(
+        self,
+        https_addr: &str,
+        config: rustls::ServerConfig,
+    ) -> Result<(), std::io::Error> {
+        let listener = TcpListener::bind(https_addr).await?;
+        self.serve_https_config(listener, config).await
+    }
+
+    /// Starts HTTPS (HTTP/1.1 + HTTP/2 over TLS) and HTTP/3 (QUIC) using a custom `rustls::ServerConfig`.
+    ///
+    /// This provides advanced control for users who want to configure TLS themselves,
+    /// without relying on `cert-gen` or Let's Encrypt automation. Both listeners will bind
+    /// to the provided `https_addr` (TCP for HTTPS and UDP for HTTP/3).
+    ///
+    /// # Arguments
+    /// - `https_addr`: The address to bind for TCP and UDP (e.g., `"0.0.0.0:443"`).
+    /// - `config`: A configured `rustls::ServerConfig`.
+    #[cfg(all(feature = "tls", feature = "http3"))]
+    pub async fn start_https_and_h3_with_config(
+        self,
+        https_addr: &str,
+        mut config: rustls::ServerConfig,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        enforce_fips_compliance()?;
+
+        // Ensure ALPN includes HTTP/3 and standard HTTP/2 / HTTP/1.1
+        config.alpn_protocols = vec![b"h3".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()];
+        let config = Arc::new(config);
+
+        // Start HTTP/3 QUIC Server
+        let quic_tls = s2n_quic::provider::tls::rustls::Server::from(config.clone());
+        let quic_server = s2n_quic::Server::builder()
+            .with_tls(quic_tls)?
+            .with_io(https_addr)?
+            .start()?;
+
+        let server_h3 = Self {
+            router: self.router.clone(),
+            max_body_size: self.max_body_size,
+            #[cfg(feature = "tls")]
+            custom_crypto_provider: self.custom_crypto_provider.clone(),
+        };
+        let _h3_handle = tokio::spawn(async move {
+            let _ = server_h3.serve_h3(quic_server).await;
+        });
+
+        // Start HTTPS Server
+        let listener = TcpListener::bind(https_addr).await?;
+        let tls_acceptor = TlsAcceptor::from(config);
+        self.serve_https(listener, tls_acceptor).await?;
+
+        Ok(())
     }
 
     /// Starts the server across **all enabled protocols simultaneously** using
@@ -170,18 +256,21 @@ where
     ///
     /// #[tokio::main]
     /// async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    ///     let app = Router::<()>::new().route("/", get(hello)).compile()?;
+    ///     #[cfg(feature = "lets-encrypt")]
+    ///     {
+    ///         let app = Router::<()>::new().route("/", get(hello)).compile()?;
     ///
-    ///     Server::new(app)
-    ///         .serve_all_acme(
-    ///             "0.0.0.0:443",
-    ///             "0.0.0.0:80",
-    ///             vec!["example.com".to_string(), "www.example.com".to_string()],
-    ///             "admin@example.com".to_string(),
-    ///             "/var/cache/tachyon/certs",
-    ///             false,  // false = production Let's Encrypt
-    ///         )
-    ///         .await?;
+    ///         Server::new(app)
+    ///             .serve_all_acme(
+    ///                 "0.0.0.0:443",
+    ///                 "0.0.0.0:80",
+    ///                 vec!["example.com".to_string(), "www.example.com".to_string()],
+    ///                 "admin@example.com".to_string(),
+    ///                 "/var/cache/tachyon/certs",
+    ///                 false,  // false = production Let's Encrypt
+    ///             )
+    ///             .await?;
+    ///     }
     ///     Ok(())
     /// }
     /// ```
@@ -204,6 +293,7 @@ where
         cache_dir: impl Into<std::path::PathBuf>,
         staging: bool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        enforce_fips_compliance()?;
         use crate::tls::acme::AcmeManager;
 
         let acme = AcmeManager::new(cache_dir, domains, email, staging);
@@ -213,9 +303,14 @@ where
         acme.start();
 
         // Build the TLS config backed by the ACME hot-swap resolver.
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = self.get_crypto_provider();
+        let versions: &[&rustls::SupportedProtocolVersion] = if cfg!(feature = "tls1.3-only") {
+            &[&rustls::version::TLS13]
+        } else {
+            &[&rustls::version::TLS13, &rustls::version::TLS12]
+        };
         let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .with_protocol_versions(versions)
             .map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -225,9 +320,17 @@ where
             .with_no_client_auth()
             .with_cert_resolver(resolver);
 
-        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        #[cfg(feature = "http3")]
+        {
+            tls_config.alpn_protocols = vec![b"h3".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()];
+        }
+        #[cfg(not(feature = "http3"))]
+        {
+            tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        }
 
-        let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
+        let tls_config = Arc::new(tls_config);
+        let tls_acceptor = TlsAcceptor::from(tls_config.clone());
 
         let https_port = parse_port(https_addr, 443);
 
@@ -240,18 +343,24 @@ where
             })
         };
 
-        // Start HTTP/3 QUIC if available. We must wait for the first cert before building
-        // the QUIC server because s2n-quic needs the cert/key at construction time.
-        // For now we spin up QUIC only after the resolver has a certificate.
-        // The TCP HTTPS server below handles traffic in the meantime.
+        // Start HTTP/3 QUIC Server (if the feature is enabled).
         #[cfg(feature = "http3")]
         {
-            // We defer QUIC startup until the resolver has a certificate.
-            // This is handled internally via the TLS resolver.
-            tracing::info!(
-                "[server] HTTP/3 QUIC support enabled but requires initial cert load. \
-                Use start_all() with explicit cert PEM for immediate QUIC startup."
-            );
+            let quic_tls = s2n_quic::provider::tls::rustls::Server::from(tls_config);
+            let quic_server = s2n_quic::Server::builder()
+                .with_tls(quic_tls)?
+                .with_io(https_addr)?
+                .start()?;
+
+            let server_h3 = Self {
+                router: self.router.clone(),
+                max_body_size: self.max_body_size,
+                #[cfg(feature = "tls")]
+                custom_crypto_provider: self.custom_crypto_provider.clone(),
+            };
+            let _h3_handle = tokio::spawn(async move {
+                let _ = server_h3.serve_h3(quic_server).await;
+            });
         }
 
         // Bind the HTTPS listener and serve (blocks the calling task).
@@ -270,6 +379,7 @@ where
         cert_pem: String,
         key_pem: String,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        enforce_fips_compliance()?;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use rustls_pemfile::{certs, private_key};
 
@@ -289,9 +399,14 @@ where
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "No private key found in PEM")
             })?;
 
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = self.get_crypto_provider();
+        let versions: &[&rustls::SupportedProtocolVersion] = if cfg!(feature = "tls1.3-only") {
+            &[&rustls::version::TLS13]
+        } else {
+            &[&rustls::version::TLS13, &rustls::version::TLS12]
+        };
         let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .with_protocol_versions(versions)
             .map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -307,9 +422,17 @@ where
                 )
             })?;
 
-        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        #[cfg(feature = "http3")]
+        {
+            tls_config.alpn_protocols = vec![b"h3".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()];
+        }
+        #[cfg(not(feature = "http3"))]
+        {
+            tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        }
 
-        let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
+        let tls_config = Arc::new(tls_config);
+        let tls_acceptor = TlsAcceptor::from(tls_config.clone());
         let https_port = parse_port(https_addr, 443);
 
         // Start the HTTP redirect + ACME challenge listener.
@@ -324,10 +447,7 @@ where
         // Start HTTP/3 QUIC Server (if the feature is enabled).
         #[cfg(feature = "http3")]
         {
-            let quic_tls = s2n_quic::provider::tls::rustls::Server::builder()
-                .with_certificate(cert_pem.as_str(), key_pem.as_str())?
-                .with_application_protocols(["h3"].iter())?
-                .build()?;
+            let quic_tls = s2n_quic::provider::tls::rustls::Server::from(tls_config);
 
             let quic_server = s2n_quic::Server::builder()
                 .with_tls(quic_tls)?
@@ -337,6 +457,8 @@ where
             let server_h3 = Self {
                 router: self.router.clone(),
                 max_body_size: self.max_body_size,
+                #[cfg(feature = "tls")]
+                custom_crypto_provider: self.custom_crypto_provider.clone(),
             };
             let _h3_handle = tokio::spawn(async move {
                 let _ = server_h3.serve_h3(quic_server).await;
@@ -349,6 +471,72 @@ where
 
         Ok(())
     }
+
+    #[cfg(feature = "tls")]
+    fn get_crypto_provider(&self) -> Arc<rustls::crypto::CryptoProvider> {
+        if let Some(ref custom) = self.custom_crypto_provider {
+            custom.clone()
+        } else {
+            // Construct our specialized default provider with custom kx_groups and cipher suites order
+            static DEFAULT_PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> = std::sync::OnceLock::new();
+            DEFAULT_PROVIDER.get_or_init(|| {
+                let kx_groups = vec![
+                    rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+                    rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768,
+                    rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
+                    rustls::crypto::aws_lc_rs::kx_group::MLKEM768,
+                    rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+                    rustls::crypto::aws_lc_rs::kx_group::X25519,
+                    rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+                ];
+
+                let cipher_suites = if cfg!(feature = "tls1.3-only") {
+                    vec![
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                    ]
+                } else {
+                    vec![
+                        // TLS 1.3
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                        // TLS 1.2
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                    ]
+                };
+
+                Arc::new(rustls::crypto::CryptoProvider {
+                    cipher_suites,
+                    kx_groups,
+                    ..rustls::crypto::aws_lc_rs::default_provider()
+                })
+            }).clone()
+        }
+    }
+}
+
+/// Enforces FIPS compliance on the cryptographic module.
+/// If the `fips` feature is enabled and `aws-lc-rs` is not running in FIPS mode,
+/// returns an error to prevent server startup.
+#[allow(dead_code)]
+pub(crate) fn enforce_fips_compliance() -> Result<(), std::io::Error> {
+    #[cfg(feature = "fips")]
+    {
+        if let Err(e) = aws_lc_rs::try_fips_mode() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("FIPS compliance check failed: {e}. Cryptographic backend is not in FIPS mode!"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -373,7 +561,7 @@ fn parse_port(addr: &str, default_port: u16) -> u16 {
 ///    equivalent HTTPS URL. `308` (Permanent Redirect) is preferred over `301` (Moved Permanently)
 ///    because `308` preserves the request method, which is important for `POST` requests.
 #[cfg(feature = "tls")]
-async fn serve_http_redirect_and_challenges(
+pub async fn serve_http_redirect_and_challenges(
     listener: TcpListener,
     https_port: u16,
     _acceptor: TlsAcceptor,
@@ -397,6 +585,7 @@ async fn serve_http_redirect_and_challenges(
                 .serve_connection(
                     io,
                     service_fn(move |req: Request<hyper::body::Incoming>| {
+                        #[allow(unused_variables)]
                         let path = req.uri().path().to_owned();
                         async move {
                             // Serve ACME HTTP-01 challenge response.
