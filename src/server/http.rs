@@ -1,13 +1,33 @@
 use crate::http::response::Body;
-use crate::server::{REQUEST_TIMEOUT, Server};
+use crate::server::{REQUEST_TIMEOUT, Server, IS_LOCAL_WORKER};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
+use std::future::Future;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 #[cfg(feature = "tls")]
 use tokio_rustls::TlsAcceptor;
+
+#[derive(Clone, Copy, Debug)]
+struct LocalExecutor;
+
+impl<F> hyper::rt::Executor<F> for LocalExecutor
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        IS_LOCAL_WORKER.with(|flag| {
+            if flag.get() {
+                let _ = tokio::task::spawn_local(fut);
+            } else {
+                let _ = tokio::spawn(fut);
+            }
+        });
+    }
+}
 
 impl<S> Server<S>
 where
@@ -27,7 +47,8 @@ where
             let _ = b
                 .timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(REQUEST_TIMEOUT)
-                .keep_alive(true);
+                .keep_alive(true)
+                .writev(true);
             b
         };
 
@@ -40,14 +61,27 @@ where
                 }
             };
             let _ = stream.set_nodelay(true);
+            #[cfg(target_os = "linux")]
+            {
+                let sock_ref = socket2::SockRef::from(&stream);
+                let _ = sock_ref.set_tcp_quickack(true);
+            }
             let state = state.clone();
             let builder = http1_builder.clone();
 
-            let _handle = tokio::spawn(async move {
+            let serve_fut = async move {
                 let io = hyper_util::rt::TokioIo::new(stream);
                 let svc = service_fn(move |req| hyper_handler(state.clone(), req, peer));
                 if let Err(e) = builder.serve_connection(io, svc).await {
                     tracing::debug!("[http] Connection error: {}", e);
+                }
+            };
+
+            IS_LOCAL_WORKER.with(|flag| {
+                if flag.get() {
+                    let _ = tokio::task::spawn_local(serve_fut);
+                } else {
+                    let _ = tokio::spawn(serve_fut);
                 }
             });
         }
@@ -72,35 +106,66 @@ where
                 }
             };
             let _ = tcp_stream.set_nodelay(true);
+            #[cfg(target_os = "linux")]
+            {
+                let sock_ref = socket2::SockRef::from(&tcp_stream);
+                let _ = sock_ref.set_tcp_quickack(true);
+            }
             let acceptor = acceptor.clone();
             let state = state.clone();
 
-            let _handle =
-                tokio::spawn(async move {
-                    let tls_stream =
-                        match tokio::time::timeout(REQUEST_TIMEOUT, acceptor.accept(tcp_stream))
-                            .await
-                        {
-                            Ok(Ok(s)) => s,
-                            _ => return,
-                        };
+            let serve_fut = async move {
+                let tls_stream =
+                    match tokio::time::timeout(REQUEST_TIMEOUT, acceptor.accept(tcp_stream))
+                        .await
+                    {
+                        Ok(Ok(s)) => s,
+                        _ => return,
+                    };
 
-                    let io = hyper_util::rt::TokioIo::new(tls_stream);
-                    let svc = service_fn(move |req| hyper_handler(state.clone(), req, peer));
+                // Inspect TLS connection ALPN before consuming the stream.
+                // Copy bytes out so the borrow ends before the move.
+                let is_h2 = {
+                    let (_, connection) = tls_stream.get_ref();
+                    connection.alpn_protocol() == Some(b"h2")
+                };
 
-                    let mut builder = hyper_util::server::conn::auto::Builder::new(
-                        hyper_util::rt::TokioExecutor::new(),
-                    );
+                let io = hyper_util::rt::TokioIo::new(tls_stream);
+                let svc = service_fn(move |req| hyper_handler(state.clone(), req, peer));
 
+                #[cfg(feature = "http2")]
+                if is_h2 {
+                    // Use low-level HTTP/2 connection builder
+                    let mut builder = hyper::server::conn::http2::Builder::new(LocalExecutor);
                     let _ = builder
-                        .http1()
                         .timer(hyper_util::rt::TokioTimer::new())
-                        .header_read_timeout(REQUEST_TIMEOUT);
-
+                        .keep_alive_timeout(REQUEST_TIMEOUT);
+                    
                     if let Err(e) = builder.serve_connection(io, svc).await {
-                        tracing::debug!("[https] Connection error: {}", e);
+                        tracing::debug!("[https] HTTP/2 Connection error: {}", e);
                     }
-                });
+                    return;
+                }
+
+                // Use low-level HTTP/1.1 connection builder (bypasses auto-negotiation overhead)
+                let mut builder = hyper::server::conn::http1::Builder::new();
+                let _ = builder
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .header_read_timeout(REQUEST_TIMEOUT)
+                    .keep_alive(true);
+                
+                if let Err(e) = builder.serve_connection(io, svc).await {
+                    tracing::debug!("[https] HTTP/1.1 Connection error: {}", e);
+                }
+            };
+
+            IS_LOCAL_WORKER.with(|flag| {
+                if flag.get() {
+                    let _ = tokio::task::spawn_local(serve_fut);
+                } else {
+                    let _ = tokio::spawn(serve_fut);
+                }
+            });
         }
     }
 
@@ -153,16 +218,13 @@ where
         }
     };
 
-    let mut rebuild_req = Request::from_parts(parts, body_bytes);
-    let _ = rebuild_req
-        .extensions_mut()
-        .insert(crate::routing::extract::ConnectInfo(peer));
-
+    let rebuild_req = Request::from_parts(parts, body_bytes);
     let orig_uri = rebuild_req.uri().clone();
-    let _ = rebuild_req
-        .extensions_mut()
-        .insert(crate::routing::extract::OriginalUri(orig_uri));
 
-    let resp = state.router.handle_request(rebuild_req).await;
+    let resp = crate::routing::extract::CURRENT_PEER_ADDR.scope(peer, async move {
+        crate::routing::extract::CURRENT_ORIGINAL_URI.scope(orig_uri, async move {
+            state.router.handle_request(rebuild_req).await
+        }).await
+    }).await;
     Ok(resp)
 }

@@ -27,7 +27,10 @@ mod h3;
 mod http;
 
 use crate::routing::CompiledRouter;
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::net::TcpListener;
 
 #[cfg(feature = "tls")]
 use crate::http::response::Body;
@@ -36,14 +39,87 @@ use hyper::service::service_fn;
 #[cfg(feature = "tls")]
 use hyper::{Request, Response};
 #[cfg(feature = "tls")]
-use std::sync::Arc;
-#[cfg(feature = "tls")]
-use tokio::net::TcpListener;
-#[cfg(feature = "tls")]
 use tokio_rustls::TlsAcceptor;
 
 /// Default read timeout for both plaintext and TLS connections.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+thread_local! {
+    pub(crate) static IS_LOCAL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn bind_reuseport(addr: std::net::SocketAddr) -> Result<std::net::TcpListener, std::io::Error> {
+    use socket2::{Socket, Domain, Type, Protocol};
+    let domain = Domain::for_address(addr);
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    {
+        socket.set_reuse_port(true)?;
+    }
+    socket.bind(&addr.into())?;
+    socket.set_nonblocking(true)?;
+    socket.listen(4096)?;
+    Ok(std::net::TcpListener::from(socket))
+}
+
+async fn run_worker_pool<S, F, Fut>(
+    server: Server<S>,
+    addr: std::net::SocketAddr,
+    serve_fn: F,
+) -> Result<(), std::io::Error>
+where
+    S: Clone + Send + Sync + 'static,
+    F: Fn(Server<S>, TcpListener) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), std::io::Error>> + Send + 'static,
+{
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let mut handles = Vec::new();
+    let server = Arc::new(server);
+    let serve_fn = Arc::new(serve_fn);
+
+    for _ in 0..cores {
+        let server = server.clone();
+        let serve_fn = serve_fn.clone();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            let local = tokio::task::LocalSet::new();
+            local.block_on(&rt, async move {
+                IS_LOCAL_WORKER.with(|flag| flag.set(true));
+                
+                let listener_res = bind_reuseport(addr)
+                    .and_then(|std_l| TcpListener::from_std(std_l));
+                let listener = match listener_res {
+                    Ok(l) => l,
+                    Err(e) => {
+                        tracing::error!("Worker bind error: {e}");
+                        return;
+                    }
+                };
+                
+                let server_clone = Server {
+                    router: server.router.clone(),
+                    max_body_size: server.max_body_size,
+                    #[cfg(feature = "tls")]
+                    custom_crypto_provider: server.custom_crypto_provider.clone(),
+                };
+                
+                let _ = serve_fn(server_clone, listener).await;
+            });
+        });
+        handles.push(handle);
+    }
+
+    let _ = handles;
+    std::future::pending::<()>().await;
+    Ok(())
+}
 
 // ─── Server ──────────────────────────────────────────────────────────────────
 
@@ -75,6 +151,20 @@ pub struct Server<S> {
     pub max_body_size: usize,
     #[cfg(feature = "tls")]
     pub(crate) custom_crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
+}
+
+impl<S> Clone for Server<S>
+where
+    S: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            router: self.router.clone(),
+            max_body_size: self.max_body_size,
+            #[cfg(feature = "tls")]
+            custom_crypto_provider: self.custom_crypto_provider.clone(),
+        }
+    }
 }
 
 impl<S> Server<S>
@@ -121,8 +211,12 @@ where
     /// # Arguments
     /// - `http_addr`: The address to bind (e.g., `"0.0.0.0:80"`).
     pub async fn start_http(self, http_addr: &str) -> Result<(), std::io::Error> {
-        let listener = TcpListener::bind(http_addr).await?;
-        self.serve_http(listener).await
+        let addr: std::net::SocketAddr = http_addr
+            .parse()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        run_worker_pool(self, addr, |server, listener| async move {
+            server.serve_http(listener).await
+        }).await
     }
 
     /// Starts a pure HTTPS server (HTTP/1.1 and HTTP/2 over TLS) using a custom `rustls::ServerConfig`.
@@ -139,8 +233,16 @@ where
         https_addr: &str,
         config: rustls::ServerConfig,
     ) -> Result<(), std::io::Error> {
-        let listener = TcpListener::bind(https_addr).await?;
-        self.serve_https_config(listener, config).await
+        let addr: std::net::SocketAddr = https_addr
+            .parse()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let config = Arc::new(config);
+        run_worker_pool(self, addr, move |server, listener| {
+            let config = config.clone();
+            async move {
+                server.serve_https_config(listener, (*config).clone()).await
+            }
+        }).await
     }
 
     /// Starts HTTPS (HTTP/1.1 + HTTP/2 over TLS) and HTTP/3 (QUIC) using a custom `rustls::ServerConfig`.
@@ -182,9 +284,17 @@ where
         });
 
         // Start HTTPS Server
-        let listener = TcpListener::bind(https_addr).await?;
+        let addr: std::net::SocketAddr = https_addr
+            .parse()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let tls_acceptor = TlsAcceptor::from(config);
-        self.serve_https(listener, tls_acceptor).await?;
+        let tls_acceptor = Arc::new(tls_acceptor);
+        run_worker_pool(self, addr, move |server, listener| {
+            let tls_acceptor = tls_acceptor.clone();
+            async move {
+                server.serve_https(listener, (*tls_acceptor).clone()).await
+            }
+        }).await?;
 
         Ok(())
     }
@@ -363,8 +473,16 @@ where
         }
 
         // Bind the HTTPS listener and serve (blocks the calling task).
-        let https_listener = TcpListener::bind(https_addr).await?;
-        self.serve_https(https_listener, tls_acceptor).await?;
+        let addr: std::net::SocketAddr = https_addr
+            .parse()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let tls_acceptor = Arc::new(tls_acceptor);
+        run_worker_pool(self, addr, move |server, listener| {
+            let tls_acceptor = tls_acceptor.clone();
+            async move {
+                server.serve_https(listener, (*tls_acceptor).clone()).await
+            }
+        }).await?;
 
         Ok(())
     }
@@ -464,8 +582,16 @@ where
         }
 
         // Start the HTTPS listener (blocks this task).
-        let https_listener = TcpListener::bind(https_addr).await?;
-        self.serve_https(https_listener, tls_acceptor).await?;
+        let addr: std::net::SocketAddr = https_addr
+            .parse()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let tls_acceptor = Arc::new(tls_acceptor);
+        run_worker_pool(self, addr, move |server, listener| {
+            let tls_acceptor = tls_acceptor.clone();
+            async move {
+                server.serve_https(listener, (*tls_acceptor).clone()).await
+            }
+        }).await?;
 
         Ok(())
     }

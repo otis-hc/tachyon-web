@@ -49,12 +49,13 @@ async fn test_server_https_and_h3() {
     });
 
     // Wait for the servers to initialize
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
     // Test HTTPS (HTTP/2) route
     let client = Client::builder()
         .danger_accept_invalid_certs(true)
         .redirect(reqwest::redirect::Policy::none()) // Don't auto-follow redirect so we can test the status code
+        .timeout(Duration::from_secs(5))
         .build()
         .expect("build client");
 

@@ -182,6 +182,10 @@ where
     }
 }
 
+thread_local! {
+    static JSON_WRITE_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(1024));
+}
+
 /// A JSON response.
 #[derive(Debug, Clone)]
 pub struct Json<T>(pub T);
@@ -191,9 +195,22 @@ where
     T: Serialize,
 {
     fn into_response(self) -> Response<Body> {
-        match simd_json::to_vec(&self.0) {
+        let result = JSON_WRITE_BUF.with(|buf| {
+            let mut b = buf.borrow_mut();
+            b.clear();
+            let res = match serde_json::to_writer(&mut *b, &self.0) {
+                Ok(()) => Ok(Bytes::copy_from_slice(&b)),
+                Err(err) => Err(err),
+            };
+            if b.capacity() > 65536 {
+                b.shrink_to(1024);
+            }
+            res
+        });
+
+        match result {
             Ok(bytes) => {
-                let mut res = Response::new(Body::full(Bytes::from(bytes)));
+                let mut res = Response::new(Body::full(bytes));
                 let _ = res
                     .headers_mut()
                     .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));

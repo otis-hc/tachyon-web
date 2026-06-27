@@ -199,11 +199,11 @@ async fn get_metrics(res: &mut Response) {
 async fn main() {
     let router = Router::new()
         .push(Router::with_path("health").get(health))
-        .push(Router::with_path("api/v1/users/<id>")
+        .push(Router::with_path("api/v1/users/{id}")
             .get(get_user)
             .patch(patch_user)
             .delete(delete_user))
-        .push(Router::with_path("api/v1/users/<id>/posts").get(get_user_posts))
+        .push(Router::with_path("api/v1/users/{id}/posts").get(get_user_posts))
         .push(Router::with_path("api/v1/users").post(create_user))
         .push(Router::with_path("api/v1/search").get(search_users))
         .push(Router::with_path("api/v1/metrics").get(get_metrics));

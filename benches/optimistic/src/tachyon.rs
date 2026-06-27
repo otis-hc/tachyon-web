@@ -2,8 +2,6 @@
 #![allow(clippy::unwrap_used)]
 
 use serde::Serialize;
-use std::net::SocketAddr;
-use tokio::net::TcpListener;
 use tachyon_web::http::response::{IntoResponse, Json};
 use tachyon_web::routing::{Router, get};
 use tachyon_web::server::Server;
@@ -31,10 +29,8 @@ async fn main() {
         .compile()
         .unwrap();
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
-    let listener = TcpListener::bind(addr).await.unwrap();
-    println!("Tachyon server listening on {}", addr);
+    println!("Tachyon server listening on 127.0.0.1:8080");
 
     let server = Server::new(router);
-    server.serve_http(listener).await.unwrap();
+    server.start_http("127.0.0.1:8080").await.unwrap();
 }

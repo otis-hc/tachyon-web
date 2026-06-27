@@ -105,18 +105,15 @@ where
                                     _ => {}
                                 }
 
-                                let mut rebuild_req =
+                                let rebuild_req =
                                     Request::from_parts(parts, Bytes::from(body_vec));
-                                let _ = rebuild_req
-                                    .extensions_mut()
-                                    .insert(crate::routing::extract::ConnectInfo(_peer));
-
                                 let orig_uri = rebuild_req.uri().clone();
-                                let _ = rebuild_req
-                                    .extensions_mut()
-                                    .insert(crate::routing::extract::OriginalUri(orig_uri));
 
-                                let full_resp = state.router.handle_request(rebuild_req).await;
+                                let full_resp = crate::routing::extract::CURRENT_PEER_ADDR.scope(_peer, async move {
+                                    crate::routing::extract::CURRENT_ORIGINAL_URI.scope(orig_uri, async move {
+                                        state.router.handle_request(rebuild_req).await
+                                    }).await
+                                }).await;
 
                                 let (resp_parts, body) = full_resp.into_parts();
                                 let resp = Response::from_parts(resp_parts, ());

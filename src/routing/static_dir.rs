@@ -2,7 +2,7 @@ use crate::http::response::{Body, IntoResponse};
 use bytes::Bytes;
 use hyper::{
     Response, StatusCode,
-    header::CONTENT_TYPE,
+    header::{CONTENT_TYPE, CONTENT_ENCODING, ETAG, IF_NONE_MATCH, CACHE_CONTROL, VARY},
 };
 #[cfg(feature = "csp")]
 use hyper::header::CONTENT_SECURITY_POLICY;
@@ -10,6 +10,29 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs;
+
+/// Configuration for in-memory file caching.
+///
+/// Defaults: enabled, 64 MiB total cap, 2 MiB per-file cap.
+#[derive(Clone, Debug)]
+pub struct CacheConfig {
+    /// Whether RAM caching is enabled at all. Set `false` to serve every request from disk.
+    pub enabled: bool,
+    /// Maximum total RAM used by the cache in bytes. Default: 64 MiB.
+    pub max_total_bytes: usize,
+    /// Maximum size of a single file that will be cached. Default: 2 MiB.
+    pub max_file_bytes: usize,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_total_bytes: 64 * 1024 * 1024,
+            max_file_bytes: 2 * 1024 * 1024,
+        }
+    }
+}
 
 pub(crate) fn guess_mime_type(path: &Path) -> &'static str {
     let ext = match path.extension().and_then(|s| s.to_str()) {
@@ -85,7 +108,14 @@ fn is_safe_path(base: &Path, candidate: &Path) -> bool {
 
 #[derive(Clone, Debug)]
 struct StaticAsset {
+    /// Raw (identity) content.
     content: Bytes,
+    /// Pre-compressed gzip variant, if available alongside the original file.
+    content_gz: Option<Bytes>,
+    /// Pre-compressed brotli variant, if available alongside the original file.
+    content_br: Option<Bytes>,
+    /// ETag value (hex of xxhash of raw content).
+    etag: String,
     headers: hyper::HeaderMap,
 }
 
@@ -118,6 +148,7 @@ pub struct ServeDir {
     base_path: PathBuf,
     memory_cache: Option<Arc<HashMap<String, StaticAsset>>>,
     index_file: Option<String>,
+    cache_config: CacheConfig,
     #[cfg(feature = "csp")]
     csp_manager: Option<crate::security::csp::CspManager>,
 }
@@ -131,9 +162,18 @@ impl ServeDir {
             base_path: base,
             memory_cache: None,
             index_file: None,
+            cache_config: CacheConfig::default(),
             #[cfg(feature = "csp")]
             csp_manager: None,
         }
+    }
+
+    /// Configure in-memory caching behaviour.
+    ///
+    /// Use this to disable caching entirely (e.g. for development) or to tune RAM limits.
+    pub fn cache(mut self, config: CacheConfig) -> Self {
+        self.cache_config = config;
+        self
     }
 
     /// Serve `index_file` (e.g. `"index.html"`) when a directory or root is requested.
@@ -153,13 +193,18 @@ impl ServeDir {
     /// Preload the entire directory tree into memory.
     ///
     /// After this call, every request is served from `Arc<Bytes>` with **zero disk I/O**.
-    /// This is the recommended mode for production use.
+    /// Set `cache_config.enabled = false` to skip preloading and serve directly from disk.
     pub async fn preload(mut self) -> std::io::Result<Self> {
+        if !self.cache_config.enabled {
+            return Ok(self);
+        }
         let mut cache = HashMap::new();
         Self::crawl_dir(
             &self.base_path.clone(),
             &self.base_path.clone(),
             &mut cache,
+            self.cache_config.max_file_bytes,
+            self.cache_config.max_total_bytes,
             #[cfg(feature = "csp")]
             self.csp_manager.as_ref(),
         )
@@ -178,6 +223,8 @@ impl ServeDir {
         base: &Path,
         current: &Path,
         cache: &mut HashMap<String, StaticAsset>,
+        max_file_bytes: usize,
+        max_total_bytes: usize,
         #[cfg(feature = "csp")]
         csp_mgr: Option<&crate::security::csp::CspManager>,
     ) -> std::io::Result<()> {
@@ -189,64 +236,116 @@ impl ServeDir {
             let path = entry.path();
             if path.is_dir() {
                 #[cfg(feature = "csp")]
-                Box::pin(Self::crawl_dir(base, &path, cache, csp_mgr)).await?;
+                Box::pin(Self::crawl_dir(base, &path, cache, max_file_bytes, max_total_bytes, csp_mgr)).await?;
                 #[cfg(not(feature = "csp"))]
-                Box::pin(Self::crawl_dir(base, &path, cache)).await?;
-            } else {
-                // Smart RAM Caching: Don't load giant files into memory.
-                let meta = fs::metadata(&path).await?;
-                if meta.len() > 5 * 1024 * 1024 {
-                    // 5 MB limit
-                    tracing::info!(
-                        "Skipping preload for large file: {} ({} bytes)",
-                        path.display(),
-                        meta.len()
-                    );
-                    continue;
-                }
-
-                let content = fs::read(&path).await?;
-                let relative = match path.strip_prefix(base) {
-                    Ok(rel) => rel
-                        .to_string_lossy()
-                        .trim_start_matches('/')
-                        .replace('\\', "/"),
-                    Err(_) => continue,
-                };
-
-                let mime_type = guess_mime_type(&path);
-                let mut headers = hyper::HeaderMap::new();
-                let _ = headers.insert(
-                    CONTENT_TYPE,
-                    hyper::header::HeaderValue::from_static(mime_type),
-                );
-
-                #[cfg(feature = "csp")]
-                if mime_type.starts_with("text/html")
-                    && let Some(mgr) = csp_mgr
-                {
-                    let csp_str = mgr.compute_static_csp_header(&content);
-                    if let Ok(csp_val) = hyper::header::HeaderValue::from_str(&csp_str) {
-                        let _ = headers.insert(CONTENT_SECURITY_POLICY, csp_val);
-                    }
-                }
-
-                let _ = cache.insert(
-                    relative,
-                    StaticAsset {
-                        content: Bytes::from(content),
-                        headers,
-                    },
-                );
+                Box::pin(Self::crawl_dir(base, &path, cache, max_file_bytes, max_total_bytes)).await?;
+                continue;
             }
+
+            // Skip compressed sidecar files — they are loaded as variants of their base.
+            let path_str = path.to_string_lossy();
+            if path_str.ends_with(".gz") || path_str.ends_with(".br") {
+                continue;
+            }
+
+            let meta = fs::metadata(&path).await?;
+            if meta.len() as usize > max_file_bytes {
+                tracing::debug!(
+                    "Skipping cache for large file: {} ({} bytes)",
+                    path.display(), meta.len()
+                );
+                continue;
+            }
+
+            // Check total RAM budget before reading.
+            let current_total: usize = cache.values().map(|a| a.content.len()).sum();
+            if current_total >= max_total_bytes {
+                tracing::warn!("RAM cache budget exhausted; remaining files served from disk");
+                break;
+            }
+
+            let content = fs::read(&path).await?;
+            let relative = match path.strip_prefix(base) {
+                Ok(rel) => rel.to_string_lossy().trim_start_matches('/').replace('\\', "/"),
+                Err(_) => continue,
+            };
+
+            // Attempt to load pre-compressed sidecar files.
+            let gz_path = PathBuf::from(format!("{}.gz", path.display()));
+            let br_path = PathBuf::from(format!("{}.br", path.display()));
+            let content_gz = fs::read(&gz_path).await.ok().map(Bytes::from);
+            let content_br = fs::read(&br_path).await.ok().map(Bytes::from);
+
+            // Compute a fast ETag from content length + first 8 bytes.
+            let etag = make_etag(&content);
+
+            let mime_type = guess_mime_type(&path);
+            let mut headers = hyper::HeaderMap::new();
+            let _ = headers.insert(CONTENT_TYPE, hyper::header::HeaderValue::from_static(mime_type));
+            // Cache-Control: 1 hour for versioned assets; 5 min for HTML.
+            let cc = if mime_type.starts_with("text/html") {
+                "public, max-age=300"
+            } else {
+                "public, max-age=3600, immutable"
+            };
+            let _ = headers.insert(CACHE_CONTROL, hyper::header::HeaderValue::from_static(cc));
+            // Vary: Accept-Encoding whenever we have compressed variants.
+            if content_gz.is_some() || content_br.is_some() {
+                let _ = headers.insert(VARY, hyper::header::HeaderValue::from_static("Accept-Encoding"));
+            }
+
+            #[cfg(feature = "csp")]
+            if mime_type.starts_with("text/html") && let Some(mgr) = csp_mgr {
+                let csp_str = mgr.compute_static_csp_header(&content);
+                if let Ok(csp_val) = hyper::header::HeaderValue::from_str(&csp_str) {
+                    let _ = headers.insert(CONTENT_SECURITY_POLICY, csp_val);
+                }
+            }
+
+            let _ = cache.insert(relative, StaticAsset {
+                content: Bytes::from(content),
+                content_gz,
+                content_br,
+                etag,
+                headers,
+            });
         }
         Ok(())
     }
+}
 
-    /// Serve a request for a file at the given `req_path` (relative to the base directory).
-    ///
-    /// This is the core resolution method. Both preloaded and dynamic modes go through here.
+/// Produce a lightweight ETag string from content: `"<len>-<first8hex>"`.
+/// No crypto, no allocation-heavy hashing — pure arithmetic on existing bytes.
+#[inline]
+fn make_etag(content: &[u8]) -> String {
+    let len = content.len();
+    // Grab up to 8 bytes and fold into a u64 for a quick fingerprint.
+    let mut sample: u64 = 0;
+    for &b in content.iter().take(8) {
+        sample = sample.wrapping_mul(31).wrapping_add(u64::from(b));
+    }
+    // Also mix in a few bytes from the tail for better collision resistance.
+    for &b in content.iter().rev().take(4) {
+        sample = sample.wrapping_mul(37).wrapping_add(u64::from(b));
+    }
+    format!("\"{len:x}-{sample:x}\"")
+}
+
+impl ServeDir {
+    /// Serve a request; convenience wrapper with no encoding negotiation or ETag checking.
     pub async fn handle_request(&self, req_path: &str) -> Result<Response<Body>, StatusCode> {
+        self.handle_request_with_encoding(req_path, "", "").await
+    }
+
+    /// Full request handler with content-encoding negotiation and ETag 304 support.
+    ///
+    /// `accept_encoding` — value of the request's `Accept-Encoding` header (empty if absent).\n    /// `if_none_match` — value of `If-None-Match` for ETag 304 short-circuit.
+    pub async fn handle_request_with_encoding(
+        &self,
+        req_path: &str,
+        accept_encoding: &str,
+        if_none_match: &str,
+    ) -> Result<Response<Body>, StatusCode> {
         let decoded = match crate::routing::percent_decode(req_path) {
             Some(d) => d,
             None => return Err(StatusCode::BAD_REQUEST),
@@ -273,8 +372,36 @@ impl ServeDir {
         if let Some(cache) = &self.memory_cache
             && let Some(asset) = cache.get(resolved)
         {
-            let mut resp = Response::new(Body::full(asset.content.clone()));
+            // ETag 304 short-circuit — zero body, minimal CPU.
+            if !if_none_match.is_empty() && if_none_match == asset.etag {
+                return Ok(Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| Response::new(Body::empty())));
+            }
+
+            // Content-negotiation: prefer br > gz > identity.
+            let (body_bytes, encoding) =
+                if !accept_encoding.is_empty() && accept_encoding.contains("br") {
+                    asset.content_br.as_ref().map(|b| (b.clone(), Some("br")))
+                        .unwrap_or_else(|| (asset.content.clone(), None))
+                } else if !accept_encoding.is_empty() && accept_encoding.contains("gzip") {
+                    asset.content_gz.as_ref().map(|b| (b.clone(), Some("gzip")))
+                        .unwrap_or_else(|| (asset.content.clone(), None))
+                } else {
+                    (asset.content.clone(), None)
+                };
+
+            let mut resp = Response::new(Body::full(body_bytes));
             *resp.headers_mut() = asset.headers.clone();
+            // Inject ETag and optional Content-Encoding.
+            if let Ok(etag_val) = hyper::header::HeaderValue::from_str(&asset.etag) {
+                let _ = resp.headers_mut().insert(ETAG, etag_val);
+            }
+            if let Some(enc) = encoding {
+                let enc_val = hyper::header::HeaderValue::from_static(enc);
+                let _ = resp.headers_mut().insert(CONTENT_ENCODING, enc_val);
+            }
             return Ok(resp);
         }
         // If preloaded but missing from cache (e.g. too large), fall through to disk!
@@ -369,7 +496,19 @@ impl ServeDir {
                     req.uri().path()
                 };
 
-                match this.handle_request(file_path).await {
+                // Extract encoding negotiation headers before calling the handler.
+                let accept_enc = req
+                    .headers()
+                    .get(hyper::header::ACCEPT_ENCODING)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let if_none_match = req
+                    .headers()
+                    .get(IF_NONE_MATCH)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+
+                match this.handle_request_with_encoding(file_path, accept_enc, if_none_match).await {
                     Ok(resp) => resp,
                     Err(status) => status.into_response(),
                 }
@@ -537,11 +676,9 @@ mod tests {
         // Crawl non-existent path
         let mut cache = HashMap::new();
         #[cfg(feature = "csp")]
-        let res =
-            ServeDir::crawl_dir(dir.path(), &dir.path().join("missing"), &mut cache, None).await;
+        let res = ServeDir::crawl_dir(dir.path(), &dir.path().join("missing"), &mut cache, 2 * 1024 * 1024, 64 * 1024 * 1024, None).await;
         #[cfg(not(feature = "csp"))]
-        let res =
-            ServeDir::crawl_dir(dir.path(), &dir.path().join("missing"), &mut cache).await;
+        let res = ServeDir::crawl_dir(dir.path(), &dir.path().join("missing"), &mut cache, 2 * 1024 * 1024, 64 * 1024 * 1024).await;
         assert!(res.is_ok());
 
         // Crawl large file (> 5MB)

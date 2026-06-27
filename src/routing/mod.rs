@@ -675,15 +675,26 @@ where
         };
 
         // Insert path params into extensions before handing off to the handler.
+        // Skip the extension insert entirely on parameterless routes (common case).
         if !params.is_empty() {
             let _ = req.extensions_mut().insert(PathParams(params));
         }
 
-        let idx = method_index(req.method());
-        let handler = idx.and_then(|i| method_router.handlers[i].as_ref());
+        let method = req.method();
+        let idx = method_index(method);
+
+        // HEAD falls back to GET handler — respond with empty body after GET runs.
+        let is_head = *method == Method::HEAD;
+        let effective_idx = if is_head { Some(IDX_GET) } else { idx };
+
+        let handler = effective_idx.and_then(|i| method_router.handlers[i].as_ref());
 
         if let Some(h) = handler {
-            h(req, self.state.clone()).await
+            let mut resp = h(req, self.state.clone()).await;
+            if is_head && effective_idx == Some(IDX_GET) {
+                *resp.body_mut() = Body::empty();
+            }
+            resp
         } else {
             // Route exists but this method has no handler → 405 with Allow header.
             let allow = method_router.allow_header();

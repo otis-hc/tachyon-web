@@ -2,6 +2,12 @@
 
 use crate::http::error::Error;
 use bytes::Bytes;
+
+tokio::task_local! {
+    pub(crate) static CURRENT_PEER_ADDR: std::net::SocketAddr;
+    pub(crate) static CURRENT_ORIGINAL_URI: Uri;
+}
+
 use cookie::{Cookie, CookieJar};
 use hyper::header::HeaderMap;
 use hyper::{Method, StatusCode, Uri};
@@ -461,8 +467,7 @@ where
             });
         }
         let body = req.into_body();
-        let mut body_vec = Vec::from(body);
-        simd_json::from_slice::<T>(&mut body_vec)
+        serde_json::from_slice::<T>(&body)
             .map(Json)
             .map_err(|e| Error::Rejection {
                 status: StatusCode::UNPROCESSABLE_ENTITY,
@@ -706,10 +711,9 @@ impl<S> FromRequestParts<S> for OriginalUri {
         parts: &mut hyper::http::request::Parts,
         _state: &S,
     ) -> Result<Self, Self::Rejection> {
-        let uri = parts
-            .extensions
-            .get::<OriginalUri>()
-            .map(|ou| ou.0.clone())
+        let uri = CURRENT_ORIGINAL_URI.try_with(|u| u.clone())
+            .ok()
+            .or_else(|| parts.extensions.get::<OriginalUri>().map(|ou| ou.0.clone()))
             .unwrap_or_else(|| parts.uri.clone());
         Ok(OriginalUri(uri))
     }
@@ -729,6 +733,14 @@ where
         parts: &mut hyper::http::request::Parts,
         _state: &S,
     ) -> Result<Self, Self::Rejection> {
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<std::net::SocketAddr>() {
+            if let Ok(peer) = CURRENT_PEER_ADDR.try_with(|p| *p) {
+                let peer_any: &dyn std::any::Any = &peer;
+                if let Some(val) = peer_any.downcast_ref::<T>() {
+                    return Ok(ConnectInfo(val.clone()));
+                }
+            }
+        }
         parts
             .extensions
             .get::<ConnectInfo<T>>()
