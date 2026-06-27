@@ -12,19 +12,18 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::http::response::{Body, IntoResponse};
-use crate::routing::extract::FromRequest;
+use crate::routing::extract::{FromRequest, FromRequestParts};
 
 /// A pinned, boxed, `Send` future returning an HTTP response.
 pub type BoxedFuture = Pin<Box<dyn Future<Output = Response<Body>> + Send + 'static>>;
 
 /// A type-erased handler: `Arc<dyn Fn(Request<Bytes>, &S) -> BoxedFuture>`.
-pub type BoxedHandler<S> =
-    Arc<dyn Fn(Request<Bytes>, &S) -> BoxedFuture + Send + Sync + 'static>;
+pub type BoxedHandler<S> = Arc<dyn Fn(Request<Bytes>, &S) -> BoxedFuture + Send + Sync + 'static>;
 
 /// Trait for types that can asynchronously handle an HTTP request.
 ///
 /// This is blanket-implemented for `async fn`s whose arguments all implement
-/// [`FromRequest<S>`].
+/// [`FromRequestParts<S>`] (except possibly the last one, which may implement [`FromRequest<S>`]).
 pub trait Handler<T, S>: Clone + Send + Sync + 'static {
     /// Consume `self` and produce a future that resolves to the response.
     fn call(self, req: Request<Bytes>, state: &S) -> BoxedFuture;
@@ -47,59 +46,84 @@ where
 // ─── arities 1-8 (macro-generated) ──────────────────────────────────────────
 
 macro_rules! impl_handler {
-    // single extractor
-    ($t1:ident) => {
-        impl<F, Fut, S, Res, $t1> Handler<($t1,), S> for F
+    ( $($ty:ident),* ; $last:ident ) => {
+        impl<F, Fut, S, Res, $($ty,)* $last> Handler<( $($ty,)* $last, ), S> for F
         where
-            F: Fn($t1) -> Fut + Clone + Send + Sync + 'static,
+            F: Fn($($ty,)* $last) -> Fut + Clone + Send + Sync + 'static,
             Fut: Future<Output = Res> + Send + 'static,
             Res: IntoResponse + Send + 'static,
-            $t1: FromRequest<S> + Send + 'static,
+            $( $ty: FromRequestParts<S> + Send + 'static, )*
+            $last: FromRequest<S> + Send + 'static,
             S: Send + Sync + 'static,
         {
+            #[allow(non_snake_case, unused_mut)]
             fn call(self, req: Request<Bytes>, state: &S) -> BoxedFuture {
-                let mut req = req;
-                let a1 = match $t1::from_request(&mut req, state) {
-                    Ok(v) => v,
-                    Err(r) => return Box::pin(async move { r.into_response() }),
-                };
-                Box::pin(async move { self(a1).await.into_response() })
-            }
-        }
-    };
-
-    // two or more extractors
-    ($t1:ident, $($rest:ident),+) => {
-        impl<F, Fut, S, Res, $t1, $($rest),+> Handler<($t1, $($rest),+), S> for F
-        where
-            F: Fn($t1, $($rest),+) -> Fut + Clone + Send + Sync + 'static,
-            Fut: Future<Output = Res> + Send + 'static,
-            Res: IntoResponse + Send + 'static,
-            $t1: FromRequest<S> + Send + 'static,
-            $($rest: FromRequest<S> + Send + 'static,)+
-            S: Send + Sync + 'static,
-        {
-            #[allow(non_snake_case)]
-            fn call(self, req: Request<Bytes>, state: &S) -> BoxedFuture {
-                let mut req = req;
-                let $t1 = match $t1::from_request(&mut req, state) {
-                    Ok(v) => v,
-                    Err(r) => return Box::pin(async move { r.into_response() }),
-                };
+                let (mut parts, body) = req.into_parts();
                 $(
-                    let $rest = match $rest::from_request(&mut req, state) {
+                    let $ty = match <$ty as FromRequestParts<S>>::from_request_parts(&mut parts, state) {
                         Ok(v) => v,
                         Err(r) => return Box::pin(async move { r.into_response() }),
                     };
-                )+
-                Box::pin(async move { self($t1, $($rest),+).await.into_response() })
+                )*
+                let req = Request::from_parts(parts, body);
+                let $last = match <$last as FromRequest<S>>::from_request(req, state) {
+                    Ok(v) => v,
+                    Err(r) => return Box::pin(async move { r.into_response() }),
+                };
+                Box::pin(async move { self($($ty,)* $last).await.into_response() })
             }
         }
-
-        // recurse to cover sub-arities
-        impl_handler!($($rest),+);
     };
 }
 
-// Generate impls for arities 1 through 8.
-impl_handler!(A1, A2, A3, A4, A5, A6, A7, A8);
+impl_handler!(; A1);
+impl_handler!(A1; A2);
+impl_handler!(A1, A2; A3);
+impl_handler!(A1, A2, A3; A4);
+impl_handler!(A1, A2, A3, A4; A5);
+impl_handler!(A1, A2, A3, A4, A5; A6);
+impl_handler!(A1, A2, A3, A4, A5, A6; A7);
+impl_handler!(A1, A2, A3, A4, A5, A6, A7; A8);
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    struct FailParts;
+    impl<S> FromRequestParts<S> for FailParts {
+        type Rejection = crate::http::error::Error;
+        fn from_request_parts(
+            _parts: &mut hyper::http::request::Parts,
+            _state: &S,
+        ) -> Result<Self, Self::Rejection> {
+            Err(crate::http::error::Error::Rejection {
+                status: hyper::StatusCode::BAD_REQUEST,
+                message: "parts fail".to_string(),
+            })
+        }
+    }
+
+    struct FailReq;
+    impl<S> FromRequest<S> for FailReq {
+        type Rejection = crate::http::error::Error;
+        fn from_request(_req: Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
+            Err(crate::http::error::Error::Rejection {
+                status: hyper::StatusCode::BAD_REQUEST,
+                message: "req fail".to_string(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handler_failures() {
+        async fn h1(_p: FailParts, _r: FailReq) -> &'static str {
+            "ok"
+        }
+
+        let req = Request::builder().body(Bytes::new()).unwrap();
+        let fut = h1.call(req, &());
+        let res = fut.await;
+        assert_eq!(res.status(), hyper::StatusCode::BAD_REQUEST);
+    }
+}

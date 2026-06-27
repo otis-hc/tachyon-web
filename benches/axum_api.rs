@@ -16,7 +16,9 @@ use tokio::net::TcpListener;
 // ─── Common types ─────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
-struct IdParam { id: u64 }
+struct IdParam {
+    id: u64,
+}
 
 #[derive(Serialize)]
 struct User {
@@ -103,12 +105,19 @@ struct Health {
 }
 
 #[derive(Serialize)]
-struct Deleted { id: u64, deleted: bool }
+struct Deleted {
+    id: u64,
+    deleted: bool,
+}
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
 async fn health() -> Json<Health> {
-    Json(Health { status: "ok", version: "0.1.0", uptime_secs: 1234 })
+    Json(Health {
+        status: "ok",
+        version: "0.1.0",
+        uptime_secs: 1234,
+    })
 }
 
 async fn get_user(Path(p): Path<IdParam>) -> Json<User> {
@@ -123,12 +132,16 @@ async fn get_user(Path(p): Path<IdParam>) -> Json<User> {
 }
 
 async fn get_user_posts(Path(p): Path<IdParam>) -> Json<Vec<Post>> {
-    Json((1u64..=5).map(|i| Post {
-        id: p.id * 100 + i,
-        user_id: p.id,
-        title: "How to write fast web servers",
-        slug: "fast-web-servers",
-    }).collect())
+    Json(
+        (1u64..=5)
+            .map(|i| Post {
+                id: p.id * 100 + i,
+                user_id: p.id,
+                title: "How to write fast web servers",
+                slug: "fast-web-servers",
+            })
+            .collect(),
+    )
 }
 
 async fn create_user(Json(req): Json<CreateUser>) -> Json<CreateUserResp> {
@@ -141,16 +154,21 @@ async fn create_user(Json(req): Json<CreateUser>) -> Json<CreateUserResp> {
     })
 }
 
-async fn patch_user(
-    Path(p): Path<IdParam>,
-    Json(body): Json<PatchUser>,
-) -> Json<PatchUserResp> {
-    let changed = body.name.is_some() as u8 + body.email.is_some() as u8 + body.active.is_some() as u8;
-    Json(PatchUserResp { id: p.id, updated: true, fields_changed: changed })
+async fn patch_user(Path(p): Path<IdParam>, Json(body): Json<PatchUser>) -> Json<PatchUserResp> {
+    let changed =
+        body.name.is_some() as u8 + body.email.is_some() as u8 + body.active.is_some() as u8;
+    Json(PatchUserResp {
+        id: p.id,
+        updated: true,
+        fields_changed: changed,
+    })
 }
 
 async fn delete_user(Path(p): Path<IdParam>) -> Json<Deleted> {
-    Json(Deleted { id: p.id, deleted: true })
+    Json(Deleted {
+        id: p.id,
+        deleted: true,
+    })
 }
 
 async fn search_users(Query(q): Query<SearchQuery>) -> Json<SearchResult> {
@@ -161,24 +179,31 @@ async fn search_users(Query(q): Query<SearchQuery>) -> Json<SearchResult> {
         page,
         per_page,
         total: 1337,
-        results: (0..3).map(|i| User {
-            id: i + 1,
-            name: "Alice Rustacean",
-            email: "alice@example.com",
-            role: "user",
-            active: true,
-            created_at: "2025-06-01T00:00:00Z",
-        }).collect(),
+        results: (0..3)
+            .map(|i| User {
+                id: i + 1,
+                name: "Alice Rustacean",
+                email: "alice@example.com",
+                role: "user",
+                active: true,
+                created_at: "2025-06-01T00:00:00Z",
+            })
+            .collect(),
     })
 }
 
 async fn get_metrics() -> Json<Metrics> {
-    let points: Vec<MetricPoint> = (0u64..60).map(|i| MetricPoint {
-        ts: 1_750_000_000 + i * 60,
-        value: 100.0 + (i as f64).sin() * 25.0,
-        label: "req_per_sec",
-    }).collect();
-    Json(Metrics { window: "1h", points })
+    let points: Vec<MetricPoint> = (0u64..60)
+        .map(|i| MetricPoint {
+            ts: 1_750_000_000 + i * 60,
+            value: 100.0 + (i as f64).sin() * 25.0,
+            label: "req_per_sec",
+        })
+        .collect();
+    Json(Metrics {
+        window: "1h",
+        points,
+    })
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
@@ -186,12 +211,15 @@ async fn get_metrics() -> Json<Metrics> {
 #[tokio::main]
 async fn main() {
     let app = Router::new()
-        .route("/health",                   get(health))
-        .route("/api/v1/users/{id}",        get(get_user).patch(patch_user).delete(delete_user))
-        .route("/api/v1/users/{id}/posts",  get(get_user_posts))
-        .route("/api/v1/users",             post(create_user))
-        .route("/api/v1/search",            get(search_users))
-        .route("/api/v1/metrics",           get(get_metrics));
+        .route("/health", get(health))
+        .route(
+            "/api/v1/users/{id}",
+            get(get_user).patch(patch_user).delete(delete_user),
+        )
+        .route("/api/v1/users/{id}/posts", get(get_user_posts))
+        .route("/api/v1/users", post(create_user))
+        .route("/api/v1/search", get(search_users))
+        .route("/api/v1/metrics", get(get_metrics));
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 8081));
     let listener = TcpListener::bind(addr).await.unwrap();

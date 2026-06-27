@@ -5,8 +5,8 @@ use serde::Serialize;
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
 
-use tachyon_web::routing::{get, Router};
 use tachyon_web::http::response::{IntoResponse, Json};
+use tachyon_web::routing::{Router, get};
 use tachyon_web::server::Server;
 
 #[derive(Serialize)]

@@ -23,15 +23,17 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
 
-use tachyon_web::routing::{get, post, put, delete, patch, Router};
 use tachyon_web::http::response::{IntoResponse, Json};
 use tachyon_web::routing::extract::{Path, Query};
+use tachyon_web::routing::{Router, delete, get, patch, post, put};
 use tachyon_web::server::Server;
 
 // ─── Common types ─────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
-struct IdParam { id: u64 }
+struct IdParam {
+    id: u64,
+}
 
 #[derive(Serialize)]
 struct User {
@@ -126,7 +128,11 @@ struct Deleted {
 // ─── Handlers ─────────────────────────────────────────────────────────────────
 
 async fn health() -> impl IntoResponse {
-    Json(Health { status: "ok", version: env!("CARGO_PKG_VERSION"), uptime_secs: 1234 })
+    Json(Health {
+        status: "ok",
+        version: env!("CARGO_PKG_VERSION"),
+        uptime_secs: 1234,
+    })
 }
 
 async fn get_user(Path(p): Path<IdParam>) -> impl IntoResponse {
@@ -141,12 +147,14 @@ async fn get_user(Path(p): Path<IdParam>) -> impl IntoResponse {
 }
 
 async fn get_user_posts(Path(p): Path<IdParam>) -> impl IntoResponse {
-    let posts: Vec<Post> = (1u64..=5).map(|i| Post {
-        id: p.id * 100 + i,
-        user_id: p.id,
-        title: "How to write fast web servers",
-        slug: "fast-web-servers",
-    }).collect();
+    let posts: Vec<Post> = (1u64..=5)
+        .map(|i| Post {
+            id: p.id * 100 + i,
+            user_id: p.id,
+            title: "How to write fast web servers",
+            slug: "fast-web-servers",
+        })
+        .collect();
     Json(posts)
 }
 
@@ -166,36 +174,57 @@ async fn patch_user(
     Path(p): Path<IdParam>,
     tachyon_web::routing::extract::Json(body): tachyon_web::routing::extract::Json<PatchUser>,
 ) -> impl IntoResponse {
-    let changed = body.name.is_some() as u8 + body.email.is_some() as u8 + body.active.is_some() as u8;
-    Json(PatchUserResp { id: p.id, updated: true, fields_changed: changed })
+    let changed =
+        body.name.is_some() as u8 + body.email.is_some() as u8 + body.active.is_some() as u8;
+    Json(PatchUserResp {
+        id: p.id,
+        updated: true,
+        fields_changed: changed,
+    })
 }
 
 async fn delete_user(Path(p): Path<IdParam>) -> impl IntoResponse {
-    Json(Deleted { id: p.id, deleted: true })
+    Json(Deleted {
+        id: p.id,
+        deleted: true,
+    })
 }
 
 async fn search_users(Query(q): Query<SearchQuery>) -> impl IntoResponse {
     let page = q.page.unwrap_or(1);
     let per_page = q.per_page.unwrap_or(20).min(100);
-    let results: Vec<User> = (0..3).map(|i| User {
-        id: i + 1,
-        name: "Alice Rustacean",
-        email: "alice@example.com",
-        role: "user",
-        active: true,
-        created_at: "2025-06-01T00:00:00Z",
-    }).collect();
-    Json(SearchResult { query: q.q, page, per_page, total: 1337, results })
+    let results: Vec<User> = (0..3)
+        .map(|i| User {
+            id: i + 1,
+            name: "Alice Rustacean",
+            email: "alice@example.com",
+            role: "user",
+            active: true,
+            created_at: "2025-06-01T00:00:00Z",
+        })
+        .collect();
+    Json(SearchResult {
+        query: q.q,
+        page,
+        per_page,
+        total: 1337,
+        results,
+    })
 }
 
 async fn get_metrics() -> impl IntoResponse {
     // ~60 data points — simulates a moderately large JSON response
-    let points: Vec<MetricPoint> = (0u64..60).map(|i| MetricPoint {
-        ts: 1_750_000_000 + i * 60,
-        value: 100.0 + (i as f64).sin() * 25.0,
-        label: "req_per_sec",
-    }).collect();
-    Json(Metrics { window: "1h", points })
+    let points: Vec<MetricPoint> = (0u64..60)
+        .map(|i| MetricPoint {
+            ts: 1_750_000_000 + i * 60,
+            value: 100.0 + (i as f64).sin() * 25.0,
+            label: "req_per_sec",
+        })
+        .collect();
+    Json(Metrics {
+        window: "1h",
+        points,
+    })
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
@@ -203,12 +232,15 @@ async fn get_metrics() -> impl IntoResponse {
 #[tokio::main]
 async fn main() {
     let router = Router::<()>::new()
-        .route("/health",                   get(health))
-        .route("/api/v1/users/:id",         get(get_user).patch(patch_user).delete(delete_user))
-        .route("/api/v1/users/:id/posts",   get(get_user_posts))
-        .route("/api/v1/users",             post(create_user))
-        .route("/api/v1/search",            get(search_users))
-        .route("/api/v1/metrics",           get(get_metrics))
+        .route("/health", get(health))
+        .route(
+            "/api/v1/users/:id",
+            get(get_user).patch(patch_user).delete(delete_user),
+        )
+        .route("/api/v1/users/:id/posts", get(get_user_posts))
+        .route("/api/v1/users", post(create_user))
+        .route("/api/v1/search", get(search_users))
+        .route("/api/v1/metrics", get(get_metrics))
         .compile()
         .unwrap();
 

@@ -50,19 +50,25 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations, missing_docs)]
+#![cfg_attr(test, allow(clippy::unwrap_used))]
 
 pub mod http;
 pub mod routing;
 /// Provides advanced, high-performance security primitives like auto-CSP generation.
+#[cfg(feature = "csp")]
 pub mod security;
 pub mod server;
+#[cfg(feature = "tls")]
 pub mod tls;
 
 // Public re-exports
 pub use http::error::{Error, Result};
-pub use routing::extract::{Cookies, Extension, Form, FromRef, FromRequest, Json, Path, Query, State};
+pub use http::response::{IntoResponse, Redirect};
+pub use routing::extract::{
+    ConnectInfo, Cookies, Extension, Form, FromRef, FromRequest, FromRequestParts, Host, Json,
+    OriginalUri, Path, Query, State,
+};
 pub use routing::handler::{BoxedFuture, BoxedHandler, Handler};
 pub use routing::static_dir::ServeDir;
-pub use http::response::IntoResponse;
-pub use routing::{MethodRouter, Router, delete, get, patch, post, put};
+pub use routing::{MethodRouter, Router, RouterError, delete, get, patch, post, put};
 pub use server::Server;

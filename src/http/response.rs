@@ -1,15 +1,15 @@
 //! Response utilities and the `IntoResponse` trait.
 
 use bytes::Bytes;
+use http_body_util::BodyExt;
 use http_body_util::Full;
+use http_body_util::combinators::BoxBody;
+use hyper::body::{Body as HyperBody, Frame, SizeHint};
 use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use hyper::{Response, StatusCode};
 use serde::Serialize;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use hyper::body::{Body as HyperBody, Frame, SizeHint};
-use http_body_util::combinators::BoxBody;
-use http_body_util::BodyExt;
 
 /// The unified body type for Tachyon-Web responses.
 #[derive(Default)]
@@ -65,7 +65,9 @@ impl HyperBody for Body {
         match self.get_mut() {
             Body::Full(full) => match Pin::new(full).poll_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
-                Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(crate::http::error::Error::Internal(e.to_string())))),
+                Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(
+                    crate::http::error::Error::Internal(e.to_string()),
+                ))),
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             },
@@ -121,7 +123,10 @@ impl IntoResponse for StatusCode {
 impl IntoResponse for String {
     fn into_response(self) -> Response<Body> {
         let mut res = Response::new(Body::full(Bytes::from(self)));
-        let _ = res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        let _ = res.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
         res
     }
 }
@@ -129,7 +134,10 @@ impl IntoResponse for String {
 impl IntoResponse for &'static str {
     fn into_response(self) -> Response<Body> {
         let mut res = Response::new(Body::full(Bytes::from_static(self.as_bytes())));
-        let _ = res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        let _ = res.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
         res
     }
 }
@@ -137,7 +145,10 @@ impl IntoResponse for &'static str {
 impl IntoResponse for Vec<u8> {
     fn into_response(self) -> Response<Body> {
         let mut res = Response::new(Body::full(Bytes::from(self)));
-        let _ = res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+        let _ = res.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
         res
     }
 }
@@ -145,7 +156,10 @@ impl IntoResponse for Vec<u8> {
 impl IntoResponse for &'static [u8] {
     fn into_response(self) -> Response<Body> {
         let mut res = Response::new(Body::full(Bytes::from_static(self)));
-        let _ = res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+        let _ = res.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
         res
     }
 }
@@ -160,7 +174,10 @@ where
 {
     fn into_response(self) -> Response<Body> {
         let mut res = Response::new(Body::full(self.0.into()));
-        let _ = res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+        let _ = res.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
         res
     }
 }
@@ -177,13 +194,20 @@ where
         match simd_json::to_vec(&self.0) {
             Ok(bytes) => {
                 let mut res = Response::new(Body::full(Bytes::from(bytes)));
-                let _ = res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                let _ = res
+                    .headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
                 res
             }
             Err(err) => {
-                let mut res = Response::new(Body::full(Bytes::from(format!("Failed to serialize JSON: {err}"))));
+                let mut res = Response::new(Body::full(Bytes::from(format!(
+                    "Failed to serialize JSON: {err}"
+                ))));
                 *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-                let _ = res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+                let _ = res.headers_mut().insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
                 res
             }
         }
@@ -236,7 +260,9 @@ where
         let mut response = res.into_response();
         for cookie in cookies.jar.delta() {
             if let Ok(header_val) = HeaderValue::try_from(cookie.encoded().to_string()) {
-                let _ = response.headers_mut().append(hyper::header::SET_COOKIE, header_val);
+                let _ = response
+                    .headers_mut()
+                    .append(hyper::header::SET_COOKIE, header_val);
             }
         }
         response
@@ -253,7 +279,9 @@ where
         *response.status_mut() = status;
         for cookie in cookies.jar.delta() {
             if let Ok(header_val) = HeaderValue::try_from(cookie.encoded().to_string()) {
-                let _ = response.headers_mut().append(hyper::header::SET_COOKIE, header_val);
+                let _ = response
+                    .headers_mut()
+                    .append(hyper::header::SET_COOKIE, header_val);
             }
         }
         response
@@ -285,5 +313,153 @@ where
 impl IntoResponse for std::convert::Infallible {
     fn into_response(self) -> Response<Body> {
         match self {}
+    }
+}
+
+/// Response that redirects the client to another location.
+#[derive(Debug, Clone)]
+pub struct Redirect {
+    status_code: StatusCode,
+    location: HeaderValue,
+}
+
+impl Redirect {
+    /// Create a `303 See Other` redirect to the given URI.
+    pub fn to(uri: &str) -> Self {
+        Self {
+            status_code: StatusCode::SEE_OTHER,
+            location: HeaderValue::try_from(uri).expect("invalid redirect URI"),
+        }
+    }
+
+    /// Create a `307 Temporary Redirect` redirect to the given URI.
+    pub fn temporary(uri: &str) -> Self {
+        Self {
+            status_code: StatusCode::TEMPORARY_REDIRECT,
+            location: HeaderValue::try_from(uri).expect("invalid redirect URI"),
+        }
+    }
+
+    /// Create a `308 Permanent Redirect` redirect to the given URI.
+    pub fn permanent(uri: &str) -> Self {
+        Self {
+            status_code: StatusCode::PERMANENT_REDIRECT,
+            location: HeaderValue::try_from(uri).expect("invalid redirect URI"),
+        }
+    }
+}
+
+impl IntoResponse for Redirect {
+    fn into_response(self) -> Response<Body> {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = self.status_code;
+        let _ = resp
+            .headers_mut()
+            .insert(hyper::header::LOCATION, self.location);
+        resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routing::extract::Cookies;
+    use hyper::HeaderMap;
+
+    #[test]
+    fn test_body_debug_and_size_hint() {
+        let b1 = Body::empty();
+        assert!(format!("{:?}", b1).contains("Empty"));
+        assert!(b1.is_end_stream());
+        assert_eq!(b1.size_hint().exact(), Some(0));
+
+        let b2 = Body::full(Bytes::from("test"));
+        assert!(format!("{:?}", b2).contains("Full"));
+        assert!(!b2.is_end_stream());
+        assert_eq!(b2.size_hint().exact(), Some(4));
+
+        let stream_body = BoxBody::new(
+            http_body_util::Empty::<Bytes>::new()
+                .map_err(|e| crate::http::error::Error::Internal(e.to_string())),
+        );
+        let b3 = Body::Stream(stream_body);
+        assert!(format!("{:?}", b3).contains("Stream"));
+        assert!(b3.is_end_stream());
+        assert_eq!(b3.size_hint().exact(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn test_body_poll_frame() {
+        use hyper::body::Body as _;
+        let mut b1 = Body::full(Bytes::from("a"));
+        let mut b1_pin = Pin::new(&mut b1);
+        let cx = &mut Context::from_waker(futures::task::noop_waker_ref());
+        let f1 = b1_pin.as_mut().poll_frame(cx);
+        assert!(matches!(f1, Poll::Ready(Some(Ok(_)))));
+        let f2 = b1_pin.as_mut().poll_frame(cx);
+        assert!(matches!(f2, Poll::Ready(None)));
+
+        let mut b2 = Body::empty();
+        let f3 = Pin::new(&mut b2).poll_frame(cx);
+        assert!(matches!(f3, Poll::Ready(None)));
+    }
+
+    struct FailSerialize;
+    impl Serialize for FailSerialize {
+        fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            Err(serde::ser::Error::custom("failed"))
+        }
+    }
+
+    #[test]
+    fn test_into_response_implementations() {
+        let full_resp = Response::new(Full::new(Bytes::from("abc")));
+        let r1 = full_resp.into_response();
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        let v: Vec<u8> = vec![1, 2, 3];
+        let r2 = v.into_response();
+        assert_eq!(
+            r2.headers().get(CONTENT_TYPE).unwrap(),
+            "application/octet-stream"
+        );
+
+        let s: &'static [u8] = b"static";
+        let r3 = s.into_response();
+        assert_eq!(
+            r3.headers().get(CONTENT_TYPE).unwrap(),
+            "application/octet-stream"
+        );
+
+        let fail_json = Json(FailSerialize);
+        let r4 = fail_json.into_response();
+        assert_eq!(r4.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let mut h = HeaderMap::new();
+        let _ = h.insert("x-custom", HeaderValue::from_static("val"));
+        let r5 = (h.clone(), "body").into_response();
+        assert_eq!(r5.headers().get("x-custom").unwrap(), "val");
+
+        let r6 = (StatusCode::CREATED, h.clone(), "body").into_response();
+        assert_eq!(r6.status(), StatusCode::CREATED);
+        assert_eq!(r6.headers().get("x-custom").unwrap(), "val");
+
+        let cookies = Cookies::new();
+        let r7 = (StatusCode::ACCEPTED, cookies, "body").into_response();
+        assert_eq!(r7.status(), StatusCode::ACCEPTED);
+
+        let r8 = ().into_response();
+        assert_eq!(r8.status(), StatusCode::OK);
+
+        let res_ok: Result<&str, &str> = Ok("ok");
+        let r9 = res_ok.into_response();
+        assert_eq!(r9.status(), StatusCode::OK);
+
+        let res_err: Result<&str, &str> = Err("err");
+        let r10 = res_err.into_response();
+        assert_eq!(r10.status(), StatusCode::OK);
     }
 }

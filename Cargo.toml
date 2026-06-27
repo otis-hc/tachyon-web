@@ -2,7 +2,7 @@
 name = "tachyon-web"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 authors = ["Hacer"]
 readme = "README.md"
 license = "MIT OR Apache-2.0"
@@ -15,41 +15,40 @@ categories = ["web-programming", "development-tools::debugging", "development-to
 
 [dependencies]
 # Async & Concurrency
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync", "io-util", "fs"] }
 tokio-util = { version = "0.7", features = ["io"] }
-futures = "0.3"
 
 # HTTP & Web
-hyper = { version = "1", features = ["full"] }
-hyper-util = { version = "0.1", features = ["full"] }
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server", "server-auto"] }
 http-body-util = "0.1"
 
 # QUIC & HTTP/3
-s2n-quic = { version = "1", default-features = false, features = ["provider-tls-rustls"] }
-h3 = "0.0.8"
-s2n-quic-h3 = "0.1"
+s2n-quic = { version = "1", default-features = false, features = ["provider-tls-rustls"], optional = true }
+h3 = { version = "0.0.8", optional = true }
+s2n-quic-h3 = { version = "0.1", optional = true }
 
 # TLS & Cryptography
-rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
-tokio-rustls = "0.26"
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-aws-lc-rs = { version = "1.17" }
-rustls-pemfile = "2"
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
+tokio-rustls = { version = "0.26", optional = true }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"], optional = true }
+aws-lc-rs = { version = "1.17", optional = true }
+rustls-pemfile = { version = "2", optional = true }
+instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "aws-lc-rs"], optional = true }
+x509-parser = { version = "0.18", optional = true }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", optional = true }
 simd-json = "0.17"
-memchr = "2"
 
 # Utilities & Performance
 bytes = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 matchit = "0.9"
 cookie = { version = "0.18", features = ["percent-encode"] }
-aho-corasick = "1"
-base64-turbo = "0.2"
+aho-corasick = { version = "1", optional = true }
+base64-turbo = { version = "0.2", optional = true }
 
 [dev-dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "cookies", "form"] }
@@ -57,6 +56,18 @@ tempfile = "3.27"
 tokio-stream = "0.1"
 axum = "0.8"
 tower-http = { version = "0.7", features = ["fs", "set-header"] }
+tokio = { version = "1", features = ["test-util"] }
+futures = "0.3"
+
+[features]
+default = ["tls", "http2", "http3", "csp", "cert-gen"]
+tls = ["dep:rustls", "dep:tokio-rustls", "dep:aws-lc-rs"]
+cert-gen = ["dep:rcgen", "dep:rustls-pemfile", "tls"]
+http2 = ["hyper/http2", "hyper-util/http2"]
+http3 = ["dep:s2n-quic", "dep:h3", "dep:s2n-quic-h3", "tls"]
+csp = ["dep:aho-corasick", "dep:base64-turbo", "dep:aws-lc-rs"]
+fips = ["aws-lc-rs?/fips", "rustls?/fips", "tls", "instant-acme?/fips"]
+lets-encrypt = ["dep:instant-acme", "tls", "cert-gen", "dep:x509-parser", "dep:serde_json"]
 
 [[bench]]
 name = "tachyon_server"

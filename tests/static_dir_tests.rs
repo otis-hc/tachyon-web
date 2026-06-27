@@ -1,8 +1,9 @@
 #![allow(missing_docs)]
+#![allow(clippy::unwrap_used)]
 
 use reqwest::Client;
 use std::fs;
-use tachyon_web::{Router, Server, ServeDir};
+use tachyon_web::{Router, ServeDir, Server};
 use tokio::net::TcpListener;
 
 #[tokio::test]
@@ -22,8 +23,7 @@ async fn test_static_dir_serving() {
         .expect("preload");
 
     // Serve at / — root → index.html, /style.css → style.css
-    let app: Router<()> = Router::new()
-        .serve_dir("/", static_service);
+    let app: Router<()> = Router::new().serve_dir("/", static_service);
 
     let compiled = app.compile().expect("compile router");
 
@@ -39,18 +39,44 @@ async fn test_static_dir_serving() {
     let base = format!("http://127.0.0.1:{}", port);
 
     // Root → index.html
-    let res = client.get(format!("{}/", base)).send().await.expect("get /");
+    let res = client
+        .get(format!("{}/", base))
+        .send()
+        .await
+        .expect("get /");
     assert_eq!(res.status(), 200);
-    assert!(res.headers().get("content-type").unwrap().to_str().unwrap().starts_with("text/html"));
+    assert!(
+        res.headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
     assert_eq!(res.text().await.unwrap(), "<h1>Home</h1>");
 
     // Direct file path
-    let res = client.get(format!("{}/style.css", base)).send().await.expect("get css");
+    let res = client
+        .get(format!("{}/style.css", base))
+        .send()
+        .await
+        .expect("get css");
     assert_eq!(res.status(), 200);
-    assert!(res.headers().get("content-type").unwrap().to_str().unwrap().starts_with("text/css"));
+    assert!(
+        res.headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/css")
+    );
     assert_eq!(res.text().await.unwrap(), "body { color: red; }");
 
     // Missing file → 404
-    let res = client.get(format!("{}/missing.js", base)).send().await.expect("get missing");
+    let res = client
+        .get(format!("{}/missing.js", base))
+        .send()
+        .await
+        .expect("get missing");
     assert_eq!(res.status(), 404);
 }

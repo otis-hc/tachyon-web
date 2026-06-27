@@ -18,9 +18,9 @@ pub mod handler;
 /// Module for serving static directories with compile-time-like performance.
 pub mod static_dir;
 
-pub use handler::{BoxedFuture, BoxedHandler, Handler};
-use crate::routing::extract::PathParams;
 use crate::http::response::{Body, IntoResponse};
+use crate::routing::extract::PathParams;
+pub use handler::{BoxedFuture, BoxedHandler, Handler};
 
 // ─── Method array indices ─────────────────────────────────────────────────────
 
@@ -59,7 +59,9 @@ pub struct MethodRouter<S> {
 
 impl<S> std::fmt::Debug for MethodRouter<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let methods = ["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE"];
+        let methods = [
+            "GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE",
+        ];
         let mut dbg = f.debug_struct("MethodRouter");
         for (i, name) in methods.iter().enumerate() {
             let _ = dbg.field(name, &self.handlers[i].is_some());
@@ -99,25 +101,75 @@ where
     }
 
     /// Add a handler for HTTP GET requests.
-    pub fn get<H, T>(self, handler: H) -> Self where H: Handler<T, S>, T: 'static { self.set(IDX_GET, handler) }
+    pub fn get<H, T>(self, handler: H) -> Self
+    where
+        H: Handler<T, S>,
+        T: 'static,
+    {
+        self.set(IDX_GET, handler)
+    }
     /// Add a handler for HTTP POST requests.
-    pub fn post<H, T>(self, handler: H) -> Self where H: Handler<T, S>, T: 'static { self.set(IDX_POST, handler) }
+    pub fn post<H, T>(self, handler: H) -> Self
+    where
+        H: Handler<T, S>,
+        T: 'static,
+    {
+        self.set(IDX_POST, handler)
+    }
     /// Add a handler for HTTP PUT requests.
-    pub fn put<H, T>(self, handler: H) -> Self where H: Handler<T, S>, T: 'static { self.set(IDX_PUT, handler) }
+    pub fn put<H, T>(self, handler: H) -> Self
+    where
+        H: Handler<T, S>,
+        T: 'static,
+    {
+        self.set(IDX_PUT, handler)
+    }
     /// Add a handler for HTTP DELETE requests.
-    pub fn delete<H, T>(self, handler: H) -> Self where H: Handler<T, S>, T: 'static { self.set(IDX_DELETE, handler) }
+    pub fn delete<H, T>(self, handler: H) -> Self
+    where
+        H: Handler<T, S>,
+        T: 'static,
+    {
+        self.set(IDX_DELETE, handler)
+    }
     /// Add a handler for HTTP OPTIONS requests.
-    pub fn options<H, T>(self, handler: H) -> Self where H: Handler<T, S>, T: 'static { self.set(IDX_OPTIONS, handler) }
+    pub fn options<H, T>(self, handler: H) -> Self
+    where
+        H: Handler<T, S>,
+        T: 'static,
+    {
+        self.set(IDX_OPTIONS, handler)
+    }
     /// Add a handler for HTTP HEAD requests.
-    pub fn head<H, T>(self, handler: H) -> Self where H: Handler<T, S>, T: 'static { self.set(IDX_HEAD, handler) }
+    pub fn head<H, T>(self, handler: H) -> Self
+    where
+        H: Handler<T, S>,
+        T: 'static,
+    {
+        self.set(IDX_HEAD, handler)
+    }
     /// Add a handler for HTTP PATCH requests.
-    pub fn patch<H, T>(self, handler: H) -> Self where H: Handler<T, S>, T: 'static { self.set(IDX_PATCH, handler) }
+    pub fn patch<H, T>(self, handler: H) -> Self
+    where
+        H: Handler<T, S>,
+        T: 'static,
+    {
+        self.set(IDX_PATCH, handler)
+    }
     /// Add a handler for HTTP TRACE requests.
-    pub fn trace<H, T>(self, handler: H) -> Self where H: Handler<T, S>, T: 'static { self.set(IDX_TRACE, handler) }
+    pub fn trace<H, T>(self, handler: H) -> Self
+    where
+        H: Handler<T, S>,
+        T: 'static,
+    {
+        self.set(IDX_TRACE, handler)
+    }
 
     /// Returns the `Allow` header value listing registered methods.
     fn allow_header(&self) -> String {
-        let names = ["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE"];
+        let names = [
+            "GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE",
+        ];
         names
             .iter()
             .enumerate()
@@ -132,28 +184,53 @@ where
 
 /// Helper to construct a GET-only route.
 pub fn get<H, T, S>(handler: H) -> MethodRouter<S>
-where H: Handler<T, S>, T: 'static, S: Clone + Send + Sync + 'static
-{ MethodRouter::new().get(handler) }
+where
+    H: Handler<T, S>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    MethodRouter::new().get(handler)
+}
 
 /// Helper to construct a POST-only route.
 pub fn post<H, T, S>(handler: H) -> MethodRouter<S>
-where H: Handler<T, S>, T: 'static, S: Clone + Send + Sync + 'static
-{ MethodRouter::new().post(handler) }
+where
+    H: Handler<T, S>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    MethodRouter::new().post(handler)
+}
 
 /// Helper to construct a PUT-only route.
 pub fn put<H, T, S>(handler: H) -> MethodRouter<S>
-where H: Handler<T, S>, T: 'static, S: Clone + Send + Sync + 'static
-{ MethodRouter::new().put(handler) }
+where
+    H: Handler<T, S>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    MethodRouter::new().put(handler)
+}
 
 /// Helper to construct a DELETE-only route.
 pub fn delete<H, T, S>(handler: H) -> MethodRouter<S>
-where H: Handler<T, S>, T: 'static, S: Clone + Send + Sync + 'static
-{ MethodRouter::new().delete(handler) }
+where
+    H: Handler<T, S>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    MethodRouter::new().delete(handler)
+}
 
 /// Helper to construct a PATCH-only route.
 pub fn patch<H, T, S>(handler: H) -> MethodRouter<S>
-where H: Handler<T, S>, T: 'static, S: Clone + Send + Sync + 'static
-{ MethodRouter::new().patch(handler) }
+where
+    H: Handler<T, S>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    MethodRouter::new().patch(handler)
+}
 
 // ─── Router ──────────────────────────────────────────────────────────────────
 
@@ -192,16 +269,19 @@ fn normalize_route_pattern(path: &str) -> String {
     if !path.contains(':') && !path.contains('*') {
         return path.to_string();
     }
-    let segments: Vec<String> = path.split('/').map(|segment| {
-        if segment.starts_with(':') && segment.len() > 1 {
-            format!("{{{}}}", &segment[1..])
-        } else if segment.starts_with('*') && segment.len() > 1 {
-            // matchit wildcard syntax: {*name}
-            format!("{{{}}}", segment)
-        } else {
-            segment.to_string()
-        }
-    }).collect();
+    let segments: Vec<String> = path
+        .split('/')
+        .map(|segment| {
+            if segment.starts_with(':') && segment.len() > 1 {
+                format!("{{{}}}", &segment[1..])
+            } else if segment.starts_with('*') && segment.len() > 1 {
+                // matchit wildcard syntax: {*name}
+                format!("{{{}}}", segment)
+            } else {
+                segment.to_string()
+            }
+        })
+        .collect();
     segments.join("/")
 }
 
@@ -279,15 +359,20 @@ where
         let content_bytes = Bytes::from(content);
         let mime_type = static_dir::guess_mime_type(std::path::Path::new(file_path));
 
-        Ok(self.route(path, get(move |_req: Request<Bytes>| {
-            let body_content = content_bytes.clone();
-            async move {
-                let mut resp = Response::new(Body::full(body_content));
-                let mime_val = hyper::header::HeaderValue::from_static(mime_type);
-                let _ = resp.headers_mut().insert(hyper::header::CONTENT_TYPE, mime_val);
-                resp
-            }
-        })))
+        Ok(self.route(
+            path,
+            get(move |_req: Request<Bytes>| {
+                let body_content = content_bytes.clone();
+                async move {
+                    let mut resp = Response::new(Body::full(body_content));
+                    let mime_val = hyper::header::HeaderValue::from_static(mime_type);
+                    let _ = resp
+                        .headers_mut()
+                        .insert(hyper::header::CONTENT_TYPE, mime_val);
+                    resp
+                }
+            }),
+        ))
     }
 
     /// Natively serve a specific file on a specific route dynamically.
@@ -298,24 +383,29 @@ where
         let file_path_str = file_path.to_string();
         let mime_type = static_dir::guess_mime_type(std::path::Path::new(file_path));
 
-        self.route(path, get(move |_req: Request<Bytes>| {
-            let fp = file_path_str.clone();
-            async move {
-                match tokio::fs::read(&fp).await {
-                    Ok(content) => {
-                        let mut resp = Response::new(Body::full(Bytes::from(content)));
-                        let mime_val = hyper::header::HeaderValue::from_static(mime_type);
-                        let _ = resp.headers_mut().insert(hyper::header::CONTENT_TYPE, mime_val);
-                        resp
-                    }
-                    Err(_) => {
-                        let mut resp = Response::new(Body::empty());
-                        *resp.status_mut() = StatusCode::NOT_FOUND;
-                        resp
+        self.route(
+            path,
+            get(move |_req: Request<Bytes>| {
+                let fp = file_path_str.clone();
+                async move {
+                    match tokio::fs::read(&fp).await {
+                        Ok(content) => {
+                            let mut resp = Response::new(Body::full(Bytes::from(content)));
+                            let mime_val = hyper::header::HeaderValue::from_static(mime_type);
+                            let _ = resp
+                                .headers_mut()
+                                .insert(hyper::header::CONTENT_TYPE, mime_val);
+                            resp
+                        }
+                        Err(_) => {
+                            let mut resp = Response::new(Body::empty());
+                            *resp.status_mut() = StatusCode::NOT_FOUND;
+                            resp
+                        }
                     }
                 }
-            }
-        }))
+            }),
+        )
     }
 
     /// Nest another router under a given path prefix.
@@ -339,6 +429,14 @@ where
         self
     }
 
+    /// Merge another router's routes into this router.
+    pub fn merge(mut self, mut other: Router<S>) -> Self {
+        for (path, method_router) in other.routes.drain(..) {
+            self.routes.push((path, method_router));
+        }
+        self
+    }
+
     /// Set a custom fallback handler for requests that don't match any route.
     pub fn fallback<F, Fut, Res>(mut self, fallback: F) -> Self
     where
@@ -355,20 +453,17 @@ where
 
     /// Build and compile the routing tree, returning a `CompiledRouter`.
     ///
-    /// Duplicate routes are deduplicated: later `.route()` calls win.
-    pub fn compile(self) -> Result<CompiledRouter<S>, matchit::InsertError> {
+    /// # Errors
+    /// Returns `RouterError::DuplicateRoute` if the same path is registered twice.
+    pub fn compile(self) -> Result<CompiledRouter<S>, RouterError> {
         let mut matcher: matchit::Router<MethodRouter<S>> = matchit::Router::new();
 
-        // De-duplicate: last registration wins. We iterate in reverse and skip any
-        // path already seen.
         let mut seen = std::collections::HashSet::new();
-        let routes_rev: Vec<_> = self.routes.into_iter().rev().collect();
-        for (path, method_router) in routes_rev {
-            if seen.contains(&path) {
-                continue;
+        for (path, method_router) in self.routes {
+            if !seen.insert(path.clone()) {
+                return Err(RouterError::DuplicateRoute(path));
             }
-            matcher.insert(path.clone(), method_router)?;
-            let _ = seen.insert(path);
+            matcher.insert(path, method_router)?;
         }
 
         Ok(CompiledRouter {
@@ -376,6 +471,32 @@ where
             fallback: self.fallback,
             state: self.state,
         })
+    }
+}
+
+/// Errors that can occur during router construction or compilation.
+#[derive(Debug)]
+pub enum RouterError {
+    /// Duplicate route registered.
+    DuplicateRoute(String),
+    /// matchit insert error.
+    Insert(matchit::InsertError),
+}
+
+impl std::fmt::Display for RouterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuplicateRoute(path) => write!(f, "Duplicate route path registered: '{path}'"),
+            Self::Insert(e) => write!(f, "Router insert error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RouterError {}
+
+impl From<matchit::InsertError> for RouterError {
+    fn from(e: matchit::InsertError) -> Self {
+        Self::Insert(e)
     }
 }
 
@@ -397,6 +518,38 @@ impl<S> std::fmt::Debug for CompiledRouter<S> {
     }
 }
 
+/// Zero-allocation percent-decoding helper for path parameters.
+///
+/// Returns `None` if the input contains invalid percent encoding.
+pub(crate) fn percent_decode(s: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let bytes = s.as_bytes();
+    if !bytes.contains(&b'%') {
+        return Some(std::borrow::Cow::Borrowed(s));
+    }
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 < bytes.len() {
+                let hex = &bytes[i + 1..i + 3];
+                if let Ok(hex_str) = std::str::from_utf8(hex)
+                    && let Ok(val) = u8::from_str_radix(hex_str, 16)
+                {
+                    decoded.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+            return None; // invalid percent encoding
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let s = String::from_utf8(decoded).ok()?;
+    Some(std::borrow::Cow::Owned(s))
+}
+
 impl<S> CompiledRouter<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -414,17 +567,30 @@ where
         let mut req = req;
         let path = req.uri().path();
 
+        #[cfg(feature = "lets-encrypt")]
+        if path.starts_with("/.well-known/acme-challenge/") {
+            use hyper::StatusCode;
+            let token = path.strip_prefix("/.well-known/acme-challenge/").unwrap_or("");
+            if let Some(key_auth) = crate::tls::acme::get_challenge(token) {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(hyper::header::CONTENT_TYPE, "text/plain")
+                    .body(Body::full(Bytes::copy_from_slice(key_auth.as_bytes())))
+                    .unwrap_or_else(|_| Response::new(Body::empty()));
+            }
+        }
+
         let (method_router, params): RouteResolution<'_, S> = match self.resolve(path) {
             Some(r) => r,
             None => {
-                // Try with trailing slash toggled
+                // Try with trailing slash toggled: strip if ends with /, else add /
                 let alt = if path.ends_with('/') && path.len() > 1 {
-                    path[..path.len() - 1].to_owned()
+                    std::borrow::Cow::Borrowed(&path[..path.len() - 1])
                 } else {
                     let mut p = String::with_capacity(path.len() + 1);
                     p.push_str(path);
                     p.push('/');
-                    p
+                    std::borrow::Cow::Owned(p)
                 };
                 match self.resolve(&alt) {
                     Some(r) => r,
@@ -466,10 +632,16 @@ where
     /// Internal: attempt to match `path`, returning `RouteResolution`.
     fn resolve(&self, path: &str) -> Option<RouteResolution<'_, S>> {
         let m = self.matcher.at(path).ok()?;
-        let params: Vec<(String, String)> = m.params
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
+        let params = if m.params.is_empty() {
+            Vec::new()
+        } else {
+            let mut p = Vec::with_capacity(m.params.len());
+            for (k, v) in m.params.iter() {
+                let decoded = percent_decode(v)?.into_owned();
+                p.push((k.to_string(), decoded));
+            }
+            p
+        };
         Some((m.value, params))
     }
 }
@@ -481,18 +653,29 @@ pub type RouteResolution<'a, S> = (&'a MethodRouter<S>, Vec<(String, String)>);
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::routing::extract::Path;
-    use serde::Deserialize;
     use bytes::Bytes;
+    use serde::Deserialize;
 
     #[derive(Debug, Deserialize)]
-    struct IdParam { id: u32 }
+    struct IdParam {
+        id: u32,
+    }
 
-    async fn handle_root() -> &'static str { "root" }
-    async fn handle_id(Path(p): Path<IdParam>) -> String { format!("id:{}", p.id) }
-    async fn handle_post() -> &'static str { "post" }
-    async fn handle_delete() -> &'static str { "deleted" }
+    async fn handle_root() -> &'static str {
+        "root"
+    }
+    async fn handle_id(Path(p): Path<IdParam>) -> String {
+        format!("id:{}", p.id)
+    }
+    async fn handle_post() -> &'static str {
+        "post"
+    }
+    async fn handle_delete() -> &'static str {
+        "deleted"
+    }
 
     fn make_req(method: &str, uri: &str) -> Request<Bytes> {
         Request::builder()
@@ -505,7 +688,10 @@ mod tests {
     fn compile_app() -> CompiledRouter<()> {
         Router::new()
             .route("/", get(handle_root))
-            .route("/user/:id", get(handle_id).post(handle_post).delete(handle_delete))
+            .route(
+                "/user/:id",
+                get(handle_id).post(handle_post).delete(handle_delete),
+            )
             .with_state(())
             .compile()
             .expect("compile router")
@@ -543,7 +729,9 @@ mod tests {
         // /user/:id has GET, POST, DELETE — PATCH is not registered
         let resp = router.handle_request(make_req("PATCH", "/user/1")).await;
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
-        let allow = resp.headers().get(hyper::header::ALLOW)
+        let allow = resp
+            .headers()
+            .get(hyper::header::ALLOW)
             .expect("Allow header must be present");
         let allow_str = allow.to_str().expect("valid utf8");
         assert!(allow_str.contains("GET"), "Allow: {allow_str}");
@@ -600,19 +788,21 @@ mod tests {
     // ── route deduplication ───────────────────────────────────────────────────
 
     #[tokio::test]
-    async fn test_duplicate_routes_last_wins() {
-        async fn v1() -> &'static str { "v1" }
-        async fn v2() -> &'static str { "v2" }
+    async fn test_duplicate_routes_fail_compile() {
+        async fn v1() -> &'static str {
+            "v1"
+        }
+        async fn v2() -> &'static str {
+            "v2"
+        }
 
-        let router = Router::<()>::new()
+        let result = Router::<()>::new()
             .route("/dup", get(v1))
             .route("/dup", get(v2))
-            .compile()
-            .expect("compile");
-        let resp = router.handle_request(make_req("GET", "/dup")).await;
-        use http_body_util::BodyExt;
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(body.as_ref(), b"v2");
+            .compile();
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(matches!(err, RouterError::DuplicateRoute(_)));
     }
 
     // ── normalize_route_pattern ───────────────────────────────────────────────
@@ -644,8 +834,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_nested_router() {
-        let api = Router::<()>::new()
-            .route("/status", get(handle_root));
+        let api = Router::<()>::new().route("/status", get(handle_root));
         let app = Router::<()>::new()
             .nest("/api/v1", api)
             .compile()
@@ -657,8 +846,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_nested_router_root() {
-        let api = Router::<()>::new()
-            .route("/", get(handle_root));
+        let api = Router::<()>::new().route("/", get(handle_root));
         let app = Router::<()>::new()
             .nest("/api", api)
             .compile()
@@ -666,5 +854,106 @@ mod tests {
 
         let resp = app.handle_request(make_req("GET", "/api")).await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_extra_routing_features() {
+        // 1. method_index with other methods
+        assert_eq!(method_index(&Method::OPTIONS), Some(4));
+        assert_eq!(method_index(&Method::HEAD), Some(5));
+        assert_eq!(method_index(&Method::TRACE), Some(7));
+        assert_eq!(method_index(&Method::CONNECT), None);
+
+        // 2. MethodRouter debug and default
+        let mr = MethodRouter::<()>::default();
+        let dbg = format!("{:?}", mr);
+        assert!(dbg.contains("MethodRouter"));
+
+        // 3. MethodRouter shortcuts & helpers
+        async fn dummy() -> &'static str {
+            "ok"
+        }
+        let _mr2 = MethodRouter::<()>::new()
+            .options(dummy)
+            .head(dummy)
+            .trace(dummy)
+            .put(dummy)
+            .delete(dummy)
+            .patch(dummy);
+
+        let _mr3 = put::<_, _, ()>(dummy);
+        let _mr4 = delete::<_, _, ()>(dummy);
+        let _mr5 = patch::<_, _, ()>(dummy);
+
+        // 4. Router debug, default, and RouterError display/from
+        let r = Router::<()>::default();
+        let r_dbg = format!("{:?}", r);
+        assert!(r_dbg.contains("Router"));
+
+        let compiled = r.compile().unwrap();
+        let cr_dbg = format!("{:?}", compiled);
+        assert!(cr_dbg.contains("CompiledRouter"));
+
+        let dup_err = RouterError::DuplicateRoute("foo".to_string());
+        assert!(dup_err.to_string().contains("Duplicate route"));
+
+        // Trigger matchit InsertError
+        let bad_router = Router::<()>::new()
+            .route("/user/:id", get(dummy))
+            .route("/user/*path", get(dummy))
+            .compile();
+        assert!(bad_router.is_err());
+        let insert_err = bad_router.unwrap_err();
+        assert!(insert_err.to_string().contains("Router insert error"));
+
+        // 5. serve_static
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "hello static").unwrap();
+        let app_static = Router::<()>::new()
+            .serve_static(dir.path())
+            .compile()
+            .unwrap();
+        let resp = app_static.handle_request(make_req("GET", "/")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 6. serve_file_dynamic
+        let file_path = dir.path().join("dynamic.txt");
+        std::fs::write(&file_path, "hello dynamic").unwrap();
+        let app_dynamic = Router::<()>::new()
+            .serve_file_dynamic("/dyn", file_path.to_str().unwrap())
+            .compile()
+            .unwrap();
+
+        let resp_dyn = app_dynamic.handle_request(make_req("GET", "/dyn")).await;
+        assert_eq!(resp_dyn.status(), StatusCode::OK);
+
+        // serve_file_dynamic error path
+        let app_dyn_err = Router::<()>::new()
+            .serve_file_dynamic("/dyn_err", "/nonexistent/file")
+            .compile()
+            .unwrap();
+        let resp_dyn_err = app_dyn_err
+            .handle_request(make_req("GET", "/dyn_err"))
+            .await;
+        assert_eq!(resp_dyn_err.status(), StatusCode::NOT_FOUND);
+
+        // 7. Nest empty nested_path
+        let sub = Router::<()>::new().route("/", get(dummy));
+        let nested_empty = Router::<()>::new().nest("", sub).compile().unwrap();
+        let resp_nested = nested_empty.handle_request(make_req("GET", "/")).await;
+        assert_eq!(resp_nested.status(), StatusCode::OK);
+
+        // 8. Router merge
+        let r1 = Router::<()>::new().route("/r1", get(dummy));
+        let r2 = Router::<()>::new().route("/r2", get(dummy));
+        let merged = r1.merge(r2).compile().unwrap();
+        assert_eq!(
+            merged.handle_request(make_req("GET", "/r1")).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            merged.handle_request(make_req("GET", "/r2")).await.status(),
+            StatusCode::OK
+        );
     }
 }

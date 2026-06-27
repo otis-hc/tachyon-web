@@ -1,11 +1,12 @@
 #![allow(missing_docs)]
+#![allow(clippy::unwrap_used)]
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tachyon_web::Path;
 use tachyon_web::http::response::Html;
-use tachyon_web::{get, Router, Server};
+use tachyon_web::{Router, Server, get};
 use tokio::net::TcpListener;
 
 #[derive(Clone, Default)]
@@ -35,7 +36,9 @@ async fn test_server_e2e() {
     let compiled = app.compile().expect("compile router");
     let server = Server::new(compiled);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
     let port = listener.local_addr().expect("local addr").port();
 
     let _handle = tokio::spawn(async move {

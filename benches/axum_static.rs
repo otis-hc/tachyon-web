@@ -15,8 +15,7 @@ use tower_http::services::ServeDir;
 async fn main() {
     // Standard out-of-the-box ServeDir serving the public folder.
     // In Axum, nesting at the root is not supported, so we use fallback_service instead.
-    let app = Router::new()
-        .fallback_service(ServeDir::new("benches/public"));
+    let app = Router::new().fallback_service(ServeDir::new("benches/public"));
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 8081));
     let listener = TcpListener::bind(addr).await.unwrap();

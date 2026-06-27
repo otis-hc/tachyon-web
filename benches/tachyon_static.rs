@@ -7,8 +7,8 @@
 #![allow(clippy::unwrap_used)]
 
 use std::net::SocketAddr;
-use tokio::net::TcpListener;
 use tachyon_web::{Router, Server};
+use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() {

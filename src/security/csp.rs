@@ -11,8 +11,7 @@ static TAGS_AC: OnceLock<AhoCorasick> = OnceLock::new();
 
 fn tags_ac() -> &'static AhoCorasick {
     TAGS_AC.get_or_init(|| {
-        AhoCorasick::new(["<script", "<style"])
-            .expect("static AhoCorasick patterns are valid")
+        AhoCorasick::new(["<script", "<style"]).expect("static AhoCorasick patterns are valid")
     })
 }
 
@@ -85,54 +84,125 @@ impl Default for CspManager {
 
 impl CspManager {
     /// Creates a new CSP Manager with maximum-strictness defaults.
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     /// Appends an allowed script source (e.g., `'self'`, `https://trusted.com`).
-    pub fn with_extra_script_src(mut self, src: &str) -> Self { self.extra_script_src.push(src.to_string()); self }
+    pub fn with_extra_script_src(mut self, src: &str) -> Self {
+        self.extra_script_src.push(src.to_string());
+        self
+    }
     /// Appends an allowed style source.
-    pub fn with_extra_style_src(mut self, src: &str) -> Self { self.extra_style_src.push(src.to_string()); self }
+    pub fn with_extra_style_src(mut self, src: &str) -> Self {
+        self.extra_style_src.push(src.to_string());
+        self
+    }
     /// Appends an allowed image source.
-    pub fn with_img_src(mut self, src: &str) -> Self { self.img_src.push(src.to_string()); self }
+    pub fn with_img_src(mut self, src: &str) -> Self {
+        self.img_src.push(src.to_string());
+        self
+    }
     /// Appends an allowed font source.
-    pub fn with_font_src(mut self, src: &str) -> Self { self.font_src.push(src.to_string()); self }
+    pub fn with_font_src(mut self, src: &str) -> Self {
+        self.font_src.push(src.to_string());
+        self
+    }
     /// Appends an allowed connect source (AJAX/Fetch/WebSockets).
-    pub fn with_connect_src(mut self, src: &str) -> Self { self.connect_src.push(src.to_string()); self }
+    pub fn with_connect_src(mut self, src: &str) -> Self {
+        self.connect_src.push(src.to_string());
+        self
+    }
     /// Appends an allowed frame ancestor (prevents clickjacking).
-    pub fn with_frame_ancestors(mut self, src: &str) -> Self { self.frame_ancestors.push(src.to_string()); self }
+    pub fn with_frame_ancestors(mut self, src: &str) -> Self {
+        self.frame_ancestors.push(src.to_string());
+        self
+    }
     /// Appends an allowed form action.
-    pub fn with_form_action(mut self, src: &str) -> Self { self.form_action.push(src.to_string()); self }
+    pub fn with_form_action(mut self, src: &str) -> Self {
+        self.form_action.push(src.to_string());
+        self
+    }
     /// Appends an allowed child-src (Web Workers and nested browsing contexts).
-    pub fn with_child_src(mut self, src: &str) -> Self { self.child_src.push(src.to_string()); self }
+    pub fn with_child_src(mut self, src: &str) -> Self {
+        self.child_src.push(src.to_string());
+        self
+    }
     /// Appends an allowed frame-src.
-    pub fn with_frame_src(mut self, src: &str) -> Self { self.frame_src.push(src.to_string()); self }
+    pub fn with_frame_src(mut self, src: &str) -> Self {
+        self.frame_src.push(src.to_string());
+        self
+    }
     /// Appends an allowed manifest-src.
-    pub fn with_manifest_src(mut self, src: &str) -> Self { self.manifest_src.push(src.to_string()); self }
+    pub fn with_manifest_src(mut self, src: &str) -> Self {
+        self.manifest_src.push(src.to_string());
+        self
+    }
     /// Appends an allowed media-src.
-    pub fn with_media_src(mut self, src: &str) -> Self { self.media_src.push(src.to_string()); self }
+    pub fn with_media_src(mut self, src: &str) -> Self {
+        self.media_src.push(src.to_string());
+        self
+    }
     /// Appends an allowed object-src.
-    pub fn with_object_src(mut self, src: &str) -> Self { self.object_src.push(src.to_string()); self }
+    pub fn with_object_src(mut self, src: &str) -> Self {
+        self.object_src.push(src.to_string());
+        self
+    }
     /// Appends an allowed worker-src.
-    pub fn with_worker_src(mut self, src: &str) -> Self { self.worker_src.push(src.to_string()); self }
+    pub fn with_worker_src(mut self, src: &str) -> Self {
+        self.worker_src.push(src.to_string());
+        self
+    }
     /// Appends an allowed script-src-elem.
-    pub fn with_script_src_elem(mut self, src: &str) -> Self { self.script_src_elem.push(src.to_string()); self }
+    pub fn with_script_src_elem(mut self, src: &str) -> Self {
+        self.script_src_elem.push(src.to_string());
+        self
+    }
     /// Appends an allowed script-src-attr.
-    pub fn with_script_src_attr(mut self, src: &str) -> Self { self.script_src_attr.push(src.to_string()); self }
+    pub fn with_script_src_attr(mut self, src: &str) -> Self {
+        self.script_src_attr.push(src.to_string());
+        self
+    }
     /// Appends an allowed style-src-elem.
-    pub fn with_style_src_elem(mut self, src: &str) -> Self { self.style_src_elem.push(src.to_string()); self }
+    pub fn with_style_src_elem(mut self, src: &str) -> Self {
+        self.style_src_elem.push(src.to_string());
+        self
+    }
     /// Appends an allowed style-src-attr.
-    pub fn with_style_src_attr(mut self, src: &str) -> Self { self.style_src_attr.push(src.to_string()); self }
+    pub fn with_style_src_attr(mut self, src: &str) -> Self {
+        self.style_src_attr.push(src.to_string());
+        self
+    }
     /// Appends a sandbox directive.
-    pub fn with_sandbox(mut self, val: &str) -> Self { self.sandbox.push(val.to_string()); self }
+    pub fn with_sandbox(mut self, val: &str) -> Self {
+        self.sandbox.push(val.to_string());
+        self
+    }
     /// Sets the report-uri directive.
-    pub fn with_report_uri(mut self, uri: &str) -> Self { self.report_uri = Some(uri.to_string()); self }
+    pub fn with_report_uri(mut self, uri: &str) -> Self {
+        self.report_uri = Some(uri.to_string());
+        self
+    }
     /// Sets the report-to directive.
-    pub fn with_report_to(mut self, group: &str) -> Self { self.report_to = Some(group.to_string()); self }
+    pub fn with_report_to(mut self, group: &str) -> Self {
+        self.report_to = Some(group.to_string());
+        self
+    }
     /// Enables block-all-mixed-content.
-    pub fn with_block_all_mixed_content(mut self) -> Self { self.block_all_mixed_content = true; self }
+    pub fn with_block_all_mixed_content(mut self) -> Self {
+        self.block_all_mixed_content = true;
+        self
+    }
     /// Sets require-trusted-types-for.
-    pub fn with_require_trusted_types_for(mut self, val: &str) -> Self { self.require_trusted_types_for = Some(val.to_string()); self }
+    pub fn with_require_trusted_types_for(mut self, val: &str) -> Self {
+        self.require_trusted_types_for = Some(val.to_string());
+        self
+    }
     /// Appends a trusted-types directive.
-    pub fn with_trusted_types(mut self, val: &str) -> Self { self.trusted_types.push(val.to_string()); self }
+    pub fn with_trusted_types(mut self, val: &str) -> Self {
+        self.trusted_types.push(val.to_string());
+        self
+    }
 
     fn format_directives(&self, script_src: &[String], style_src: &[String]) -> String {
         let mut out = String::with_capacity(512);
@@ -172,10 +242,24 @@ impl CspManager {
         append("sandbox", &self.sandbox);
         append("trusted-types", &self.trusted_types);
 
-        if let Some(r) = &self.report_uri { out.push_str(" report-uri "); out.push_str(r); out.push(';'); }
-        if let Some(r) = &self.report_to { out.push_str(" report-to "); out.push_str(r); out.push(';'); }
-        if self.block_all_mixed_content { out.push_str(" block-all-mixed-content;"); }
-        if let Some(r) = &self.require_trusted_types_for { out.push_str(" require-trusted-types-for "); out.push_str(r); out.push(';'); }
+        if let Some(r) = &self.report_uri {
+            out.push_str(" report-uri ");
+            out.push_str(r);
+            out.push(';');
+        }
+        if let Some(r) = &self.report_to {
+            out.push_str(" report-to ");
+            out.push_str(r);
+            out.push(';');
+        }
+        if self.block_all_mixed_content {
+            out.push_str(" block-all-mixed-content;");
+        }
+        if let Some(r) = &self.require_trusted_types_for {
+            out.push_str(" require-trusted-types-for ");
+            out.push_str(r);
+            out.push(';');
+        }
 
         out.push_str(" base-uri ");
         out.push_str(self.base_uri);
@@ -228,7 +312,8 @@ impl CspManager {
                 if !content.iter().all(|b| b.is_ascii_whitespace()) {
                     let d = digest::digest(&digest::SHA512, content);
                     let mut b64_buf = [0u8; 88];
-                    let len = STANDARD.encode_into(d.as_ref(), &mut b64_buf)
+                    let len = STANDARD
+                        .encode_into(d.as_ref(), &mut b64_buf)
                         .expect("base64 buffer is always large enough for SHA-512");
                     let b64 = std::str::from_utf8(&b64_buf[..len])
                         .expect("base64 output is always valid UTF-8");
@@ -275,10 +360,11 @@ impl CspManager {
         let mut nonce_bytes = [0u8; 16];
         aws_lc_rs::rand::fill(&mut nonce_bytes).expect("CSPRNG must be available");
         let mut nonce_buf = [0u8; 24];
-        let len = STANDARD.encode_into(nonce_bytes, &mut nonce_buf)
+        let len = STANDARD
+            .encode_into(nonce_bytes, &mut nonce_buf)
             .expect("base64 buffer is always large enough for 16 bytes");
-        let nonce = std::str::from_utf8(&nonce_buf[..len])
-            .expect("base64 output is always valid UTF-8");
+        let nonce =
+            std::str::from_utf8(&nonce_buf[..len]).expect("base64 output is always valid UTF-8");
 
         let ac = tags_ac();
         let mut out = BytesMut::with_capacity(html_bytes.len() + 256);
@@ -307,9 +393,12 @@ impl CspManager {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
-    fn base_csp() -> CspManager { CspManager::new() }
+    fn base_csp() -> CspManager {
+        CspManager::new()
+    }
 
     // ── static hash computation ────────────────────────────────────────────────
 
@@ -335,7 +424,10 @@ mod tests {
         let header = base_csp().compute_static_csp_header(html);
         assert!(header.contains("script-src 'sha512-"), "header: {header}");
         // script-src must NOT fall back to 'none' since there's inline content
-        assert!(!header.contains("script-src 'none'"), "script-src must not be 'none': {header}");
+        assert!(
+            !header.contains("script-src 'none'"),
+            "script-src must not be 'none': {header}"
+        );
     }
 
     #[test]
@@ -367,7 +459,10 @@ mod tests {
     fn test_upgrade_insecure_requests_always_present() {
         let html = b"<html></html>";
         let header = base_csp().compute_static_csp_header(html);
-        assert!(header.contains("upgrade-insecure-requests"), "header: {header}");
+        assert!(
+            header.contains("upgrade-insecure-requests"),
+            "header: {header}"
+        );
     }
 
     #[test]
@@ -384,12 +479,18 @@ mod tests {
         let html = b"<html><script>alert(1)</script></html>";
         let (mutated, header) = base_csp().inject_dynamic_nonce(html);
         let mutated_str = std::str::from_utf8(&mutated).expect("utf8");
-        assert!(mutated_str.contains("<script nonce=\""), "mutated: {mutated_str}");
+        assert!(
+            mutated_str.contains("<script nonce=\""),
+            "mutated: {mutated_str}"
+        );
         // Nonce in header must match nonce in HTML
         let nonce_start = mutated_str.find("nonce=\"").unwrap() + 7;
         let nonce_end = mutated_str[nonce_start..].find('"').unwrap() + nonce_start;
         let nonce = &mutated_str[nonce_start..nonce_end];
-        assert!(header.contains(&format!("'nonce-{}'", nonce)), "header: {header}");
+        assert!(
+            header.contains(&format!("'nonce-{}'", nonce)),
+            "header: {header}"
+        );
     }
 
     #[test]
@@ -397,7 +498,10 @@ mod tests {
         let html = b"<html><style>body{}</style></html>";
         let (mutated, _header) = base_csp().inject_dynamic_nonce(html);
         let mutated_str = std::str::from_utf8(&mutated).expect("utf8");
-        assert!(mutated_str.contains("<style nonce=\""), "mutated: {mutated_str}");
+        assert!(
+            mutated_str.contains("<style nonce=\""),
+            "mutated: {mutated_str}"
+        );
     }
 
     #[test]
@@ -418,8 +522,12 @@ mod tests {
         let nonce_end = s[nonce_start..].find('"').unwrap() + nonce_start;
         let nonce = &s[nonce_start..nonce_end];
         // Base64 standard alphabet + padding
-        assert!(nonce.chars().all(|c| c.is_alphanumeric() || c == '+' || c == '/' || c == '='),
-            "nonce must be base64: {nonce}");
+        assert!(
+            nonce
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '+' || c == '/' || c == '='),
+            "nonce must be base64: {nonce}"
+        );
     }
 
     // ── builder / directive coverage ──────────────────────────────────────────
@@ -445,6 +553,9 @@ mod tests {
         assert!(header.contains("report-to csp-endpoint"), "report-to");
         assert!(header.contains("block-all-mixed-content"), "mixed-content");
         assert!(header.contains("sandbox allow-scripts"), "sandbox");
-        assert!(header.contains("require-trusted-types-for 'script'"), "trusted-types");
+        assert!(
+            header.contains("require-trusted-types-for 'script'"),
+            "trusted-types"
+        );
     }
 }

@@ -1,12 +1,13 @@
 #![allow(missing_docs)]
 #![allow(clippy::unwrap_used)]
+#![cfg(feature = "csp")]
 
-use tachyon_web::security::csp::CspManager;
-use tachyon_web::routing::Router;
-use tachyon_web::routing::static_dir::ServeDir;
 use bytes::Bytes;
 use hyper::Request;
 use std::fs;
+use tachyon_web::routing::Router;
+use tachyon_web::routing::static_dir::ServeDir;
+use tachyon_web::security::csp::CspManager;
 
 #[tokio::test]
 async fn test_csp_manager_builder() {
@@ -22,7 +23,7 @@ async fn test_csp_manager_builder() {
 
     let html = b"<html><head><script>console.log('test');</script></head><body></body></html>";
     let header = csp.compute_static_csp_header(html);
-    
+
     println!("HEADER 1: {}", header);
 
     assert!(header.contains("default-src 'none';"));
@@ -38,14 +39,13 @@ async fn test_csp_manager_builder() {
 
 #[tokio::test]
 async fn test_csp_dynamic_injection() {
-    let csp = CspManager::new()
-        .with_extra_script_src("https://trusted.com");
+    let csp = CspManager::new().with_extra_script_src("https://trusted.com");
 
     let raw_html = b"<html><head><script>alert(1)</script><style>body { color: red; }</style></head><body></body></html>";
     let (mutated_bytes, header) = csp.inject_dynamic_nonce(raw_html);
 
     let mutated_html = String::from_utf8(mutated_bytes.to_vec()).unwrap();
-    
+
     // Nonce should be injected
     assert!(mutated_html.contains("<script nonce=\""));
     assert!(mutated_html.contains("<style nonce=\""));
@@ -64,8 +64,12 @@ async fn test_csp_static_dir_e2e() {
     // Set up a temporary directory with an HTML file
     let test_dir = tempfile::tempdir().unwrap();
     let index_path = test_dir.path().join("index.html");
-    fs::write(&index_path, "<html><head><script>console.log('hi');</script></head><body></body></html>").unwrap();
-    
+    fs::write(
+        &index_path,
+        "<html><head><script>console.log('hi');</script></head><body></body></html>",
+    )
+    .unwrap();
+
     let css_path = test_dir.path().join("style.css");
     fs::write(&css_path, "body { color: blue; }").unwrap();
 
@@ -77,25 +81,34 @@ async fn test_csp_static_dir_e2e() {
         .await
         .unwrap();
 
-    let router = Router::<()>::new().serve_dir("/public", serve_dir).compile().unwrap();
+    let router = Router::<()>::new()
+        .serve_dir("/public", serve_dir)
+        .compile()
+        .unwrap();
 
     // Test HTML file - should have CSP header
-    let req = Request::builder().uri("/public/index.html").body(Bytes::new()).unwrap();
+    let req = Request::builder()
+        .uri("/public/index.html")
+        .body(Bytes::new())
+        .unwrap();
     let resp = router.handle_request(req).await;
-    
+
     assert_eq!(resp.status(), hyper::StatusCode::OK);
-    
+
     let csp_header = resp.headers().get("Content-Security-Policy");
     assert!(csp_header.is_some());
     let csp_str = csp_header.unwrap().to_str().unwrap();
     println!("HEADER 2: {}", csp_str);
-    
+
     assert!(csp_str.contains("script-src 'sha512-"));
     assert!(csp_str.contains("style-src https://fonts.com;"));
     assert!(csp_str.contains("default-src 'none';"));
 
     // Test CSS file - should NOT have CSP header
-    let req_css = Request::builder().uri("/public/style.css").body(Bytes::new()).unwrap();
+    let req_css = Request::builder()
+        .uri("/public/style.css")
+        .body(Bytes::new())
+        .unwrap();
     let resp_css = router.handle_request(req_css).await;
 
     assert_eq!(resp_css.status(), hyper::StatusCode::OK);

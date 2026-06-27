@@ -49,3 +49,34 @@ impl IntoResponse for Error {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_error_display() {
+        let err1 = Error::Rejection {
+            status: StatusCode::BAD_REQUEST,
+            message: "bad".to_string(),
+        };
+        assert_eq!(err1.to_string(), "Rejection (400 Bad Request): bad");
+
+        let err2 = Error::Internal("oops".to_string());
+        assert_eq!(err2.to_string(), "Internal Error: oops");
+    }
+
+    #[test]
+    fn test_error_into_response() {
+        let err1 = Error::Rejection {
+            status: StatusCode::NOT_FOUND,
+            message: "not found".to_string(),
+        };
+        let resp1 = err1.into_response();
+        assert_eq!(resp1.status(), StatusCode::NOT_FOUND);
+
+        let err2 = Error::Internal("failure".to_string());
+        let resp2 = err2.into_response();
+        assert_eq!(resp2.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}
