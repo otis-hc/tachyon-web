@@ -1,0 +1,35 @@
+[package]
+name = "static-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "tachyon"
+path = "src/tachyon.rs"
+
+[[bin]]
+name = "axum"
+path = "src/axum.rs"
+
+[[bin]]
+name = "actix"
+path = "src/actix.rs"
+
+[[bin]]
+name = "rocket"
+path = "src/rocket.rs"
+
+[[bin]]
+name = "salvo"
+path = "src/salvo.rs"
+
+[dependencies]
+tachyon-web = { path = "../.." }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs"] }
+axum = "0.8"
+tower-http = { version = "0.7", features = ["fs", "set-header"] }
+actix-web = "4"
+actix-files = "0.6"
+rocket = "0.5"
+salvo = { version = "0.93", features = ["rustls", "serve-static"] }

@@ -1,13 +1,8 @@
-//! Axum Realistic REST API Benchmark
-//!
-//! Mirror of `tachyon_api.rs` using Axum — identical routes, identical logic,
-//! equivalent types. The only difference is the framework layer.
-
 #![allow(missing_docs)]
 #![allow(clippy::unwrap_used)]
 
 use axum::extract::{Path, Query};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;

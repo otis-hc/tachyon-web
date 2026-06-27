@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 pub mod extract;
 pub mod handler;
+/// Middleware primitives like the `Next` continuation struct.
+pub mod middleware;
 /// Module for serving static directories with compile-time-like performance.
 pub mod static_dir;
 
@@ -183,6 +185,31 @@ where
         }
         out
     }
+
+    /// Apply a middleware handler to all endpoints registered in this `MethodRouter`.
+    ///
+    /// Middleware takes a `Request` and a `Next<S>` continuation.
+    pub fn hoop<F, Fut, Res>(mut self, middleware: F) -> Self
+    where
+        F: Fn(Request<Bytes>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse + Send + 'static,
+    {
+        for i in 0..METHOD_COUNT {
+            if let Some(handler) = self.handlers[i].take() {
+                let mw = middleware.clone();
+                self.handlers[i] = Some(Arc::new(move |req, state| {
+                    let next = middleware::Next {
+                        handler: handler.clone(),
+                        state: state.clone(),
+                    };
+                    let fut = mw(req, next);
+                    Box::pin(async move { fut.await.into_response() })
+                }));
+            }
+        }
+        self
+    }
 }
 
 // ─── MethodRouter shortcuts ───────────────────────────────────────────────────
@@ -243,7 +270,7 @@ where
 #[derive(Clone)]
 pub struct Router<S = ()> {
     routes: Vec<(String, MethodRouter<S>)>,
-    fallback: Option<Arc<dyn Fn(Request<Bytes>) -> BoxedFuture + Send + Sync + 'static>>,
+    fallback: Option<BoxedHandler<S>>,
     state: Arc<S>,
 }
 
@@ -449,10 +476,38 @@ where
         Fut: Future<Output = Res> + Send + 'static,
         Res: IntoResponse + Send + 'static,
     {
-        self.fallback = Some(Arc::new(move |req| {
+        self.fallback = Some(Arc::new(move |req, _state| {
             let fallback = fallback.clone();
             Box::pin(async move { fallback(req).await.into_response() })
         }));
+        self
+    }
+
+    /// Apply a middleware handler to ALL routes and the fallback registered in this `Router`.
+    pub fn hoop<F, Fut, Res>(mut self, middleware: F) -> Self
+    where
+        F: Fn(Request<Bytes>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse + Send + 'static,
+    {
+        for (_path, method_router) in &mut self.routes {
+            let mw = middleware.clone();
+            let old_mr = std::mem::replace(method_router, MethodRouter::new());
+            *method_router = old_mr.hoop(mw);
+        }
+
+        if let Some(fallback) = self.fallback.take() {
+            let mw = middleware.clone();
+            self.fallback = Some(Arc::new(move |req, state| {
+                let next = middleware::Next {
+                    handler: fallback.clone(),
+                    state: state.clone(),
+                };
+                let fut = mw(req, next);
+                Box::pin(async move { fut.await.into_response() })
+            }));
+        }
+
         self
     }
 
@@ -511,7 +566,7 @@ impl From<matchit::InsertError> for RouterError {
 #[derive(Clone)]
 pub struct CompiledRouter<S> {
     matcher: matchit::Router<MethodRouter<S>>,
-    fallback: Option<Arc<dyn Fn(Request<Bytes>) -> BoxedFuture + Send + Sync + 'static>>,
+    fallback: Option<BoxedHandler<S>>,
     state: Arc<S>,
 }
 
@@ -607,7 +662,7 @@ where
                     Some(r) => r,
                     None => {
                         return if let Some(fb) = &self.fallback {
-                            fb(req).await
+                            fb(req, self.state.clone()).await
                         } else {
                             Response::builder()
                                 .status(StatusCode::NOT_FOUND)
@@ -628,7 +683,7 @@ where
         let handler = idx.and_then(|i| method_router.handlers[i].as_ref());
 
         if let Some(h) = handler {
-            h(req, &self.state).await
+            h(req, self.state.clone()).await
         } else {
             // Route exists but this method has no handler → 405 with Allow header.
             let allow = method_router.allow_header();

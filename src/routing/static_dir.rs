@@ -608,7 +608,7 @@ mod tests {
             .body(Bytes::new())
             .unwrap();
         let h = router.handlers[super::super::IDX_GET].as_ref().unwrap();
-        let resp = h(req, &()).await;
+        let resp = h(req, Arc::new(())).await;
         assert_eq!(resp.status(), StatusCode::OK);
     }
 }

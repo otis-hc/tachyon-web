@@ -355,7 +355,6 @@ where
             let server_h3 = Self {
                 router: self.router.clone(),
                 max_body_size: self.max_body_size,
-                #[cfg(feature = "tls")]
                 custom_crypto_provider: self.custom_crypto_provider.clone(),
             };
             let _h3_handle = tokio::spawn(async move {
@@ -457,7 +456,6 @@ where
             let server_h3 = Self {
                 router: self.router.clone(),
                 max_body_size: self.max_body_size,
-                #[cfg(feature = "tls")]
                 custom_crypto_provider: self.custom_crypto_provider.clone(),
             };
             let _h3_handle = tokio::spawn(async move {

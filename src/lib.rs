@@ -134,6 +134,7 @@ pub use routing::extract::{
     OriginalUri, Path, Query, State,
 };
 pub use routing::handler::{BoxedFuture, BoxedHandler, Handler};
+pub use routing::middleware::Next;
 pub use routing::static_dir::ServeDir;
 pub use routing::{MethodRouter, Router, RouterError, delete, get, patch, post, put};
 pub use server::Server;

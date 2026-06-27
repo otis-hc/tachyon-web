@@ -156,3 +156,43 @@ async fn test_custom_crypto_provider() {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let _server = Server::new(router).crypto_provider(provider);
 }
+
+#[tokio::test]
+async fn test_hoop_middleware() {
+    use tachyon_web::routing::middleware::Next;
+    use hyper::{Request, Response};
+    use bytes::Bytes;
+    
+    async fn add_header(req: Request<Bytes>, next: Next<()>) -> Response<Body> {
+        let mut res = next.run(req).await;
+        let _ = res.headers_mut().insert(hyper::header::SERVER, hyper::header::HeaderValue::from_static("Tachyon"));
+        res
+    }
+
+    async fn handler() -> &'static str {
+        "hello"
+    }
+
+    let app = Router::new()
+        .route("/hello", get(handler))
+        .hoop(add_header)
+        .compile()
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = Server::new(app);
+    let _ = tokio::spawn(async move {
+        server.serve_http(listener).await.unwrap();
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let res = reqwest::get(format!("http://127.0.0.1:{}/hello", port))
+        .await
+        .unwrap();
+    
+    assert_eq!(res.headers().get("server").unwrap(), "Tachyon");
+    assert_eq!(res.text().await.unwrap(), "hello");
+}

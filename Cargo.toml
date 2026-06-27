@@ -52,8 +52,6 @@ base64 = { version = "0.22", default-features = false, features = ["alloc"], opt
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "cookies", "form"] }
 tempfile = "3.27"
 tokio-stream = "0.1"
-axum = "0.8"
-tower-http = { version = "0.7", features = ["fs", "set-header"] }
 tokio = { version = "1", features = ["test-util"] }
 futures = "0.3"
 
@@ -61,36 +59,20 @@ futures = "0.3"
 default = ["tls", "http2", "http3", "csp", "cert-gen", "tls1.3-only"]
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:aws-lc-rs"]
 cert-gen = ["dep:rcgen", "dep:rustls-pemfile", "tls"]
-http2 = ["hyper/http2", "hyper-util/http2"]
+http2 = ["hyper/http2", "hyper-util/http2", "tls"]
 http3 = ["dep:s2n-quic", "dep:h3", "dep:s2n-quic-h3", "tls"]
 csp = ["dep:base64", "dep:aws-lc-rs"]
 fips = ["aws-lc-rs?/fips", "rustls?/fips", "instant-acme?/fips", "rcgen?/fips", "tls"]
 lets-encrypt = ["dep:instant-acme", "tls", "cert-gen", "dep:x509-parser"]
 "tls1.3-only" = ["tls"]
 
-[[bench]]
-name = "tachyon_server"
-harness = false
-
-[[bench]]
-name = "axum_server"
-harness = false
-
-[[bench]]
-name = "tachyon_static"
-harness = false
-
-[[bench]]
-name = "axum_static"
-harness = false
-
-[[bench]]
-name = "tachyon_api"
-harness = false
-
-[[bench]]
-name = "axum_api"
-harness = false
+[workspace]
+members = [
+    ".",
+    "benches/optimistic",
+    "benches/static",
+    "benches/api",
+]
 
 [lints.rust]
 missing_docs = "deny"

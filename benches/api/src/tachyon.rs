@@ -1,21 +1,3 @@
-//! Tachyon-Web Realistic REST API Benchmark
-//!
-//! Simulates a real-world JSON REST API backend:
-//!
-//! | Route                        | Method | Represents           |
-//! |------------------------------|--------|----------------------|
-//! | /health                      | GET    | Health check         |
-//! | /api/v1/users/:id            | GET    | Fetch resource       |
-//! | /api/v1/users/:id/posts      | GET    | Nested resource list |
-//! | /api/v1/users                | POST   | Create resource      |
-//! | /api/v1/users/:id            | PATCH  | Partial update       |
-//! | /api/v1/users/:id            | DELETE | Delete resource      |
-//! | /api/v1/search               | GET    | Query + pagination   |
-//! | /api/v1/metrics              | GET    | Large JSON response  |
-//!
-//! The benchmark script rotates through these routes using Lua to simulate
-//! realistic traffic distribution.
-
 #![allow(missing_docs)]
 #![allow(clippy::unwrap_used)]
 
@@ -25,7 +7,7 @@ use tokio::net::TcpListener;
 
 use tachyon_web::http::response::{IntoResponse, Json};
 use tachyon_web::routing::extract::{Path, Query};
-use tachyon_web::routing::{Router, delete, get, patch, post, put};
+use tachyon_web::routing::{Router, get, post};
 use tachyon_web::server::Server;
 
 // ─── Common types ─────────────────────────────────────────────────────────────
@@ -130,7 +112,7 @@ struct Deleted {
 async fn health() -> impl IntoResponse {
     Json(Health {
         status: "ok",
-        version: env!("CARGO_PKG_VERSION"),
+        version: "0.1.0",
         uptime_secs: 1234,
     })
 }
@@ -213,7 +195,6 @@ async fn search_users(Query(q): Query<SearchQuery>) -> impl IntoResponse {
 }
 
 async fn get_metrics() -> impl IntoResponse {
-    // ~60 data points — simulates a moderately large JSON response
     let points: Vec<MetricPoint> = (0u64..60)
         .map(|i| MetricPoint {
             ts: 1_750_000_000 + i * 60,

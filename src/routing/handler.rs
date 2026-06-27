@@ -17,8 +17,8 @@ use crate::routing::extract::{FromRequest, FromRequestParts};
 /// A pinned, boxed, `Send` future returning an HTTP response.
 pub type BoxedFuture = Pin<Box<dyn Future<Output = Response<Body>> + Send + 'static>>;
 
-/// A type-erased handler: `Arc<dyn Fn(Request<Bytes>, &S) -> BoxedFuture>`.
-pub type BoxedHandler<S> = Arc<dyn Fn(Request<Bytes>, &S) -> BoxedFuture + Send + Sync + 'static>;
+/// A type-erased handler: `Arc<dyn Fn(Request<Bytes>, Arc<S>) -> BoxedFuture>`.
+pub type BoxedHandler<S> = Arc<dyn Fn(Request<Bytes>, Arc<S>) -> BoxedFuture + Send + Sync + 'static>;
 
 /// Trait for types that can asynchronously handle an HTTP request.
 ///
@@ -26,7 +26,7 @@ pub type BoxedHandler<S> = Arc<dyn Fn(Request<Bytes>, &S) -> BoxedFuture + Send 
 /// [`FromRequestParts<S>`] (except possibly the last one, which may implement [`FromRequest<S>`]).
 pub trait Handler<T, S>: Clone + Send + Sync + 'static {
     /// Consume `self` and produce a future that resolves to the response.
-    fn call(self, req: Request<Bytes>, state: &S) -> BoxedFuture;
+    fn call(self, req: Request<Bytes>, state: Arc<S>) -> BoxedFuture;
 }
 
 // ─── arity 0 ─────────────────────────────────────────────────────────────────
@@ -38,7 +38,7 @@ where
     Res: IntoResponse + Send + 'static,
     S: Send + Sync + 'static,
 {
-    fn call(self, _req: Request<Bytes>, _state: &S) -> BoxedFuture {
+    fn call(self, _req: Request<Bytes>, _state: Arc<S>) -> BoxedFuture {
         Box::pin(async move { self().await.into_response() })
     }
 }
@@ -57,16 +57,16 @@ macro_rules! impl_handler {
             S: Send + Sync + 'static,
         {
             #[allow(non_snake_case, unused_mut)]
-            fn call(self, req: Request<Bytes>, state: &S) -> BoxedFuture {
+            fn call(self, req: Request<Bytes>, state: Arc<S>) -> BoxedFuture {
                 let (mut parts, body) = req.into_parts();
                 $(
-                    let $ty = match <$ty as FromRequestParts<S>>::from_request_parts(&mut parts, state) {
+                    let $ty = match <$ty as FromRequestParts<S>>::from_request_parts(&mut parts, &*state) {
                         Ok(v) => v,
                         Err(r) => return Box::pin(async move { r.into_response() }),
                     };
                 )*
                 let req = Request::from_parts(parts, body);
-                let $last = match <$last as FromRequest<S>>::from_request(req, state) {
+                let $last = match <$last as FromRequest<S>>::from_request(req, &*state) {
                     Ok(v) => v,
                     Err(r) => return Box::pin(async move { r.into_response() }),
                 };
@@ -122,7 +122,7 @@ mod tests {
         }
 
         let req = Request::builder().body(Bytes::new()).unwrap();
-        let fut = h1.call(req, &());
+        let fut = h1.call(req, Arc::new(()));
         let res = fut.await;
         assert_eq!(res.status(), hyper::StatusCode::BAD_REQUEST);
     }
