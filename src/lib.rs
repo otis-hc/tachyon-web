@@ -1,23 +1,31 @@
 //! # Tachyon-Web
 //!
-//! A clean, highly optimized, multi-protocol web server framework in Rust.
+//! A clean, highly optimized, multi-protocol web framework for Rust.
 //!
-//! `tachyon-web` follows the philosophy of an **Axum-like API**, but takes a simpler, more unified
-//! approach to high-performance transport protocols. Where other frameworks require complex configurations
-//! and separate crates to handle modern protocols, `tachyon-web` provides a seamless, unified experience
-//! out-of-the box for **HTTP/1.1, HTTP/2, and HTTP/3**.
+//! `tachyon-web` follows the philosophy of an **Axum-compatible API**, but takes a simpler,
+//! more unified approach to high-performance transport protocols. Where other frameworks require
+//! complex configurations and separate crates to handle modern protocols, `tachyon-web` provides
+//! a seamless, unified experience out-of-the-box for **HTTP/1.1, HTTP/2, and HTTP/3**, as well
+//! as **automatic Let's Encrypt TLS certificate management**.
 //!
-//! ## Design Philosophy
+//! ## Design philosophy
 //!
-//! 1. **Axum-like Simplicity**: We use the same intuitive pattern of building a `Router`, chaining `.route()` calls,
-//!    and utilizing type-safe extractors (`Path`, `Query`, `Json`, `State`) in handler functions.
-//! 2. **Effortless TLS and HTTP/3**: Setting up TLS is far simpler than in Axum. With built-in, easy-to-use helpers
-//!    (like `tls::generate_self_signed_cert`), you can spin up an encrypted server locally in seconds. HTTP/3 (QUIC)
-//!    support is treated as a first-class citizen alongside standard TCP-based HTTP/1.1 and HTTP/2.
-//! 3. **High Performance**: Built natively on `hyper` and `s2n-quic`, `tachyon-web` prioritizes minimal allocations
-//!    and direct socket handling, making it an extremely fast choice for production workloads.
+//! 1. **Axum-like simplicity**: Build a `Router`, chain `.route()` calls, and use type-safe
+//!    extractors (`Path`, `Query`, `Json`, `State`) in handler functions — the same ergonomic
+//!    patterns you already know.
 //!
-//! ## Example Usage
+//! 2. **Drop-in replacement for 90% of Axum workloads**: Most `axum` handlers compile against
+//!    `tachyon-web` without modification. The main incompatibility is Tower middleware layers,
+//!    which Tachyon does not use — by design, to eliminate the overhead Tower introduces.
+//!
+//! 3. **Effortless TLS, HTTP/2, and HTTP/3**: Starting a TLS server is a single call.
+//!    Let's Encrypt integration is built-in — no CLI tools, no shell scripts, no cron jobs.
+//!    Certificates are automatically issued, cached to disk, and hot-reloaded on renewal.
+//!
+//! 4. **High Performance**: Built natively on `hyper` and `s2n-quic`, `tachyon-web` prioritizes
+//!    minimal allocations, lock-free hot paths, and direct socket handling.
+//!
+//! ## Quick start: Plain HTTP
 //!
 //! ```rust,no_run
 //! use tachyon_web::{Router, Server, get};
@@ -25,28 +33,80 @@
 //! use tokio::net::TcpListener;
 //!
 //! async fn hello_world() -> Html<&'static str> {
-//!     Html("<h1>Hello World from Tachyon-Web!</h1>")
+//!     Html("<h1>Hello from Tachyon-Web!</h1>")
 //! }
 //!
 //! #[tokio::main]
-//! async fn main() {
-//!     // 1. Build an optimized router with Axum-like syntax
-//!     let app = Router::new()
+//! async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+//!     let app = Router::<()>::new()
 //!         .route("/", get(hello_world))
-//!         .with_state(()); // App state support
+//!         .compile()?;
 //!
-//!     // 2. Compile into a zero-allocation routing tree
-//!     let compiled = app.compile().unwrap();
-//!
-//!     // 3. Serve requests efficiently
-//!     let server = Server::new(compiled);
-//!     let listener = TcpListener::bind("0.0.0.0:8080").await.unwrap();
-//!     server.serve_http(listener).await.unwrap();
+//!     let listener = TcpListener::bind("0.0.0.0:8080").await?;
+//!     Server::new(app).serve_http(listener).await?;
+//!     Ok(())
 //! }
 //! ```
 //!
-//! With exactly the same `CompiledRouter`, you can also call `serve_https(listener, acceptor)`
-//! or `serve_h3(quic_server)` to host HTTP/2 TLS and HTTP/3 QUIC services natively!
+//! ## HTTPS with automatic Let's Encrypt certificates
+//!
+//! Call [`Server::serve_all_acme`] to get fully automatic certificate management:
+//! - Issues a certificate from Let's Encrypt on first startup.
+//! - Serves ACME HTTP-01 challenges in-process (no separate server or Certbot required).
+//! - Saves credentials and the certificate to disk — safe across restarts.
+//! - Renews automatically 30 days before expiry with exponential-backoff retries.
+//! - Hot-swaps the certificate in the TLS stack with **zero downtime**.
+//!
+//! ```rust,no_run
+//! use tachyon_web::{Router, Server, get};
+//!
+//! async fn hello() -> &'static str { "Hello, secure world!" }
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+//!     let app = Router::<()>::new().route("/", get(hello)).compile()?;
+//!
+//!     Server::new(app)
+//!         .serve_all_acme(
+//!             "0.0.0.0:443",                          // HTTPS / HTTP/2 / HTTP/3
+//!             "0.0.0.0:80",                           // HTTP redirect + ACME challenges
+//!             vec!["example.com".to_string()],        // domains (must resolve to this server)
+//!             "admin@example.com".to_string(),        // Let's Encrypt contact email
+//!             "/var/cache/tachyon/certs",             // persistent cert cache (survives restarts)
+//!             false,                                  // false = production LE, true = staging
+//!         )
+//!         .await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! ## HTTPS with a pre-loaded certificate (self-signed or CA-issued)
+//!
+//! For development or when you manage certificates externally:
+//!
+//! ```rust,no_run
+//! use tachyon_web::{Router, Server, get, tls};
+//!
+//! async fn hello() -> &'static str { "secure hello" }
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+//!     let app = Router::<()>::new().route("/", get(hello)).compile()?;
+//!
+//!     // Generate an ephemeral self-signed cert (for development only).
+//!     let cert = tls::generate_self_signed_cert(vec!["localhost".to_string()]);
+//!
+//!     Server::new(app)
+//!         .start_all(
+//!             "0.0.0.0:443",
+//!             Some("0.0.0.0:80"),  // optional HTTP → HTTPS redirect
+//!             cert.cert_pem,
+//!             cert.key_pem,
+//!         )
+//!         .await?;
+//!     Ok(())
+//! }
+//! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations, missing_docs)]
@@ -54,14 +114,16 @@
 
 pub mod http;
 pub mod routing;
-/// Provides advanced, high-performance security primitives like auto-CSP generation.
+/// Advanced, high-performance security primitives like automatic CSP nonce generation.
 #[cfg(feature = "csp")]
 pub mod security;
 pub mod server;
+/// TLS utilities: self-signed certificate generation and Let's Encrypt automation.
 #[cfg(feature = "tls")]
 pub mod tls;
 
-// Public re-exports
+// ─── Public re-exports ────────────────────────────────────────────────────────
+
 pub use http::error::{Error, Result};
 pub use http::response::{IntoResponse, Redirect};
 pub use routing::extract::{

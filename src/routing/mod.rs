@@ -34,7 +34,7 @@ const IDX_PATCH: usize = 6;
 const IDX_TRACE: usize = 7;
 const METHOD_COUNT: usize = 8;
 
-#[inline]
+#[inline(always)]
 fn method_index(m: &Method) -> Option<usize> {
     match *m {
         Method::GET => Some(IDX_GET),
@@ -165,18 +165,23 @@ where
         self.set(IDX_TRACE, handler)
     }
 
-    /// Returns the `Allow` header value listing registered methods.
+    /// Returns the `Allow` header value listing all registered HTTP methods.
+    ///
+    /// Builds the string with a single pre-sized allocation and avoids
+    /// an intermediate `Vec` — called only on 405 responses.
     fn allow_header(&self) -> String {
-        let names = [
-            "GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE",
-        ];
-        names
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| self.handlers[*i].is_some())
-            .map(|(_, n)| *n)
-            .collect::<Vec<_>>()
-            .join(", ")
+        const NAMES: [&str; METHOD_COUNT] =
+            ["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE"];
+        let mut out = String::with_capacity(48);
+        for (i, name) in NAMES.iter().enumerate() {
+            if self.handlers[i].is_some() {
+                if !out.is_empty() {
+                    out.push_str(", ");
+                }
+                out.push_str(name);
+            }
+        }
+        out
     }
 }
 
@@ -563,6 +568,12 @@ where
     /// (add or strip one `/`) **without redirecting** — we just try the other variant
     /// in-process. We do **not** perform case-folding, which would silently obscure
     /// bugs and change observable behavior.
+    /// Route an incoming request, returning the resulting HTTP response.
+    ///
+    /// This is the hot path: the `matchit` radix-tree lookup is O(path_len),
+    /// challenge interception is a single prefix check, and method dispatch
+    /// is an array index — all zero-allocation on the happy path.
+    #[inline]
     pub async fn handle_request(&self, req: Request<Bytes>) -> Response<Body> {
         let mut req = req;
         let path = req.uri().path();
@@ -630,6 +641,7 @@ where
     }
 
     /// Internal: attempt to match `path`, returning `RouteResolution`.
+    #[inline]
     fn resolve(&self, path: &str) -> Option<RouteResolution<'_, S>> {
         let m = self.matcher.at(path).ok()?;
         let params = if m.params.is_empty() {

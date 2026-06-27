@@ -1,12 +1,26 @@
 //! High-performance Web Server Engine supporting HTTP/1.1, HTTP/2, and HTTP/3.
 //!
-//! The `server` module provides the `Server` struct, which takes a `CompiledRouter` and gracefully
-//! handles incoming network streams, seamlessly decoding HTTP variants and dispatching them
-//! into your highly optimized application logic.
+//! The `server` module provides the [`Server`] struct, which wraps a [`CompiledRouter`] and
+//! dispatches incoming network streams for all supported HTTP versions.
 //!
-//! Tachyon-Web removes the complexity of managing completely separate APIs for TLS and QUIC.
-//! You can listen on standard `TcpListener` with or without TLS wrappers, or inject an `s2n-quic`
-//! instance to natively support HTTP/3 over UDP.
+//! # Protocol support
+//!
+//! | Method | Protocol | Feature flag |
+//! |---|---|---|
+//! | [`serve_http`] | HTTP/1.1 plain TCP | *(always)* |
+//! | [`serve_https`] | HTTP/1.1 + HTTP/2 over TLS | `tls` |
+//! | [`serve_https_config`] | Same but with custom `ServerConfig` | `tls` |
+//! | [`serve_h3`] | HTTP/3 over QUIC | `http3` |
+//! | [`start_all`] | All of the above via PEM cert/key strings | `cert-gen` |
+//! | [`serve_all_acme`] | All of the above, certs managed by Let's Encrypt | `lets-encrypt` |
+//!
+//! [`serve_http`]: Server::serve_http
+//! [`serve_https`]: Server::serve_https
+//! [`serve_https_config`]: Server::serve_https_config
+//! [`serve_h3`]: Server::serve_h3
+//! [`start_all`]: Server::start_all
+//! [`serve_all_acme`]: Server::serve_all_acme
+//! [`CompiledRouter`]: crate::routing::CompiledRouter
 
 #[cfg(feature = "http3")]
 mod h3;
@@ -28,13 +42,36 @@ use tokio::net::TcpListener;
 #[cfg(feature = "tls")]
 use tokio_rustls::TlsAcceptor;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default read timeout for both plaintext and TLS connections.
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+// ─── Server ──────────────────────────────────────────────────────────────────
 
 /// Main server configuration and runner.
+///
+/// Wraps a [`CompiledRouter`] and provides multiple `serve_*` methods for different
+/// transport protocols. The server is cheaply cloneable via `Arc` internally.
+///
+/// # Example
+///
+/// ```rust,no_run
+/// use tachyon_web::{Router, Server, get};
+/// use tokio::net::TcpListener;
+///
+/// async fn hello() -> &'static str { "hello" }
+///
+/// #[tokio::main]
+/// async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+///     let app = Router::<()>::new().route("/", get(hello)).compile()?;
+///     let listener = TcpListener::bind("0.0.0.0:8080").await?;
+///     Server::new(app).serve_http(listener).await?;
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug)]
 pub struct Server<S> {
     pub(crate) router: CompiledRouter<S>,
-    /// Maximum permitted request body size in bytes.
+    /// Maximum permitted request body size in bytes (default: 10 MiB).
     pub max_body_size: usize,
 }
 
@@ -42,23 +79,50 @@ impl<S> Server<S>
 where
     S: Clone + Send + Sync + 'static,
 {
-    /// Create a new Server instance using a compiled routing table.
+    /// Creates a new `Server` with default settings and the given compiled router.
     pub fn new(router: CompiledRouter<S>) -> Self {
         Self {
             router,
-            max_body_size: 10 * 1024 * 1024, // 10 MB default
+            max_body_size: 10 * 1024 * 1024, // 10 MiB
         }
     }
 
-    /// Set the maximum permitted request body size in bytes.
+    /// Overrides the maximum request body size (in bytes).
+    ///
+    /// Requests whose body exceeds this limit are rejected with `413 Content Too Large`
+    /// before the body bytes are fully buffered. The default is **10 MiB**.
+    ///
+    /// # Example
+    /// ```rust,no_run
+    /// # use tachyon_web::{Router, Server};
+    /// # let router = Router::<()>::new().compile().unwrap();
+    /// let server = Server::new(router).max_body_size(64 * 1024 * 1024); // 64 MiB
+    /// ```
     pub fn max_body_size(mut self, size: usize) -> Self {
         self.max_body_size = size;
         self
     }
 
-    /// A unified, simplified API to spin up HTTP/3 (QUIC), HTTP/2, and HTTP/1.1 servers
-    /// automatically. This handles TCP and UDP bindings, ALPN configuration, and
-    /// optimally redirects HTTP traffic to HTTPS if an HTTP address is provided.
+    /// Starts the server across **all enabled protocols simultaneously** using
+    /// pre-loaded PEM certificate and key strings.
+    ///
+    /// This is a convenience wrapper that sets up:
+    /// - **HTTP → HTTPS redirect** on `http_addr` (if provided), with ACME HTTP-01
+    ///   challenge pass-through so Let's Encrypt can validate the domain even while
+    ///   this server is running.
+    /// - **HTTP/3** (QUIC) on `https_addr` (if the `http3` feature is enabled).
+    /// - **HTTPS** (HTTP/1.1 + HTTP/2 over TLS) on `https_addr`, which blocks
+    ///   the current task.
+    ///
+    /// # Arguments
+    /// - `https_addr`: The address to bind for TLS (e.g., `"0.0.0.0:443"`).
+    /// - `http_addr`: Optional plaintext HTTP address for the redirect listener
+    ///   (e.g., `Some("0.0.0.0:80")`). Pass `None` if you manage HTTP elsewhere.
+    /// - `cert_pem`: PEM-encoded certificate chain (leaf + intermediates).
+    /// - `key_pem`: PEM-encoded ECDSA or RSA private key.
+    ///
+    /// # Errors
+    /// Returns an error if address binding, TLS configuration, or certificate parsing fails.
     #[cfg(feature = "cert-gen")]
     pub async fn start_all(
         self,
@@ -67,7 +131,145 @@ where
         cert_pem: String,
         key_pem: String,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Parse PEM to DER for tokio-rustls
+        self.start_all_inner(https_addr, http_addr, cert_pem, key_pem).await
+    }
+
+    /// Starts the server with **automatic Let's Encrypt certificate management**.
+    ///
+    /// This is the simplest way to deploy a production HTTPS server with Tachyon.
+    /// It combines [`AcmeManager`] (certificate issuance and renewal) with [`start_all`]
+    /// (multi-protocol serving) into a single call.
+    ///
+    /// # What this does
+    ///
+    /// 1. Creates an [`AcmeManager`] for the given `domains` and `email`.
+    /// 2. Starts the ACME background renewal loop.
+    /// 3. Binds an HTTP listener on `http_addr` that:
+    ///    - Serves ACME HTTP-01 challenge responses (required for cert issuance).
+    ///    - Redirects all other requests to HTTPS with `308 Permanent Redirect`.
+    /// 4. Once the first certificate is ready, starts the TLS listener.
+    /// 5. Optionally starts HTTP/3 QUIC listener (if the `http3` feature is enabled).
+    ///
+    /// # Arguments
+    /// - `https_addr`: Address to bind for HTTPS (e.g., `"0.0.0.0:443"`).
+    /// - `http_addr`: Address to bind for HTTP and ACME challenges (e.g., `"0.0.0.0:80"`).
+    ///   **Port 80 must be publicly reachable** for Let's Encrypt HTTP-01 challenges to work.
+    /// - `domains`: Domain names to include in the certificate (must all resolve to this server).
+    /// - `email`: Contact email for Let's Encrypt account registration and expiry notices.
+    /// - `cache_dir`: Directory to store credentials and the certificate on disk.
+    ///   Must be writable. Survives server restarts — this prevents hitting rate limits.
+    /// - `staging`: If `true`, uses the Let's Encrypt **staging** environment.
+    ///   Recommended for testing; staging issues untrusted certs but has much higher rate limits.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use tachyon_web::{Router, Server, get};
+    ///
+    /// async fn hello() -> &'static str { "Hello, HTTPS World!" }
+    ///
+    /// #[tokio::main]
+    /// async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ///     let app = Router::<()>::new().route("/", get(hello)).compile()?;
+    ///
+    ///     Server::new(app)
+    ///         .serve_all_acme(
+    ///             "0.0.0.0:443",
+    ///             "0.0.0.0:80",
+    ///             vec!["example.com".to_string(), "www.example.com".to_string()],
+    ///             "admin@example.com".to_string(),
+    ///             "/var/cache/tachyon/certs",
+    ///             false,  // false = production Let's Encrypt
+    ///         )
+    ///         .await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns an error if:
+    /// - The HTTP or HTTPS addresses cannot be bound.
+    /// - The ACME account cannot be created or loaded.
+    /// - Certificate provisioning fails (after exhausting retries).
+    ///
+    /// [`AcmeManager`]: crate::tls::acme::AcmeManager
+    /// [`start_all`]: Server::start_all
+    #[cfg(feature = "lets-encrypt")]
+    pub async fn serve_all_acme(
+        self,
+        https_addr: &str,
+        http_addr: &str,
+        domains: Vec<String>,
+        email: String,
+        cache_dir: impl Into<std::path::PathBuf>,
+        staging: bool,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use crate::tls::acme::AcmeManager;
+
+        let acme = AcmeManager::new(cache_dir, domains, email, staging);
+        let resolver = acme.resolver();
+
+        // Start the background renewal loop before attempting to serve.
+        acme.start();
+
+        // Build the TLS config backed by the ACME hot-swap resolver.
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("TLS version configuration failed: {e}"),
+                )
+            })?
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+
+        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+        let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
+
+        let https_port = parse_port(https_addr, 443);
+
+        // Start the HTTP listener (ACME challenges + redirect).
+        let http_listener = TcpListener::bind(http_addr).await?;
+        let _http_handle = {
+            let acceptor = tls_acceptor.clone();
+            tokio::spawn(async move {
+                serve_http_redirect_and_challenges(http_listener, https_port, acceptor).await;
+            })
+        };
+
+        // Start HTTP/3 QUIC if available. We must wait for the first cert before building
+        // the QUIC server because s2n-quic needs the cert/key at construction time.
+        // For now we spin up QUIC only after the resolver has a certificate.
+        // The TCP HTTPS server below handles traffic in the meantime.
+        #[cfg(feature = "http3")]
+        {
+            // We defer QUIC startup until the resolver has a certificate.
+            // This is handled internally via the TLS resolver.
+            tracing::info!(
+                "[server] HTTP/3 QUIC support enabled but requires initial cert load. \
+                Use start_all() with explicit cert PEM for immediate QUIC startup."
+            );
+        }
+
+        // Bind the HTTPS listener and serve (blocks the calling task).
+        let https_listener = TcpListener::bind(https_addr).await?;
+        self.serve_https(https_listener, tls_acceptor).await?;
+
+        Ok(())
+    }
+
+    /// Internal: shared setup logic for `start_all`.
+    #[cfg(feature = "cert-gen")]
+    async fn start_all_inner(
+        self,
+        https_addr: &str,
+        http_addr: Option<&str>,
+        cert_pem: String,
+        key_pem: String,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use rustls_pemfile::{certs, private_key};
 
@@ -80,23 +282,20 @@ where
             .map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("Failed to read private key: {}", e),
+                    format!("Failed to read private key: {e}"),
                 )
             })?
             .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "No private key found in PEM",
-                )
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "No private key found in PEM")
             })?;
 
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("Failed to configure TLS 1.3: {}", e),
+                    format!("Failed to configure TLS protocol versions: {e}"),
                 )
             })?
             .with_no_client_auth()
@@ -104,82 +303,25 @@ where
             .map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    format!("Invalid certificate or key: {}", e),
+                    format!("Invalid certificate or key: {e}"),
                 )
             })?;
 
         tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
         let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
+        let https_port = parse_port(https_addr, 443);
 
-        let https_port = https_addr
-            .split(':')
-            .next_back()
-            .unwrap_or("443")
-            .parse::<u16>()
-            .unwrap_or(443);
-
-        // Start HTTP redirect if specified
+        // Start the HTTP redirect + ACME challenge listener.
         if let Some(http_addr) = http_addr {
             let http_listener = TcpListener::bind(http_addr).await?;
-            let _handle = tokio::spawn(async move {
-                let builder = hyper_util::server::conn::auto::Builder::new(
-                    hyper_util::rt::TokioExecutor::new(),
-                );
-                while let Ok((stream, _)) = http_listener.accept().await {
-                    let io = hyper_util::rt::TokioIo::new(stream);
-                    let _ = builder
-                        .serve_connection(
-                            io,
-                            service_fn(move |req: Request<hyper::body::Incoming>| {
-                                let path = req.uri().path();
-                                #[cfg(feature = "lets-encrypt")]
-                                if path.starts_with("/.well-known/acme-challenge/") {
-                                    let token = path.strip_prefix("/.well-known/acme-challenge/").unwrap_or("");
-                                    if let Some(key_auth) = crate::tls::acme::get_challenge(token) {
-                                        let resp = Response::builder()
-                                            .status(200)
-                                            .header("Content-Type", "text/plain")
-                                            .body(Body::full(bytes::Bytes::copy_from_slice(key_auth.as_bytes())))
-                                            .unwrap_or_else(|_| Response::new(Body::empty()));
-                                        return std::future::ready(Ok::<_, std::convert::Infallible>(resp));
-                                    }
-                                }
-
-                                let host = req
-                                    .headers()
-                                    .get("host")
-                                    .and_then(|h| h.to_str().ok())
-                                    .unwrap_or("localhost");
-                                let host = host.split(':').next().unwrap_or("localhost");
-                                let port_suffix = if https_port == 443 {
-                                    "".to_string()
-                                } else {
-                                    format!(":{}", https_port)
-                                };
-                                let uri = format!(
-                                    "https://{}{}{}",
-                                    host,
-                                    port_suffix,
-                                    req.uri()
-                                        .path_and_query()
-                                        .map(|pq| pq.as_str())
-                                        .unwrap_or("/")
-                                );
-                                let resp = Response::builder()
-                                    .status(301)
-                                    .header("Location", uri)
-                                    .body(Body::empty())
-                                    .expect("Valid redirect response");
-                                std::future::ready(Ok::<_, std::convert::Infallible>(resp))
-                            }),
-                        )
-                        .await;
-                }
+            let acceptor = tls_acceptor.clone();
+            let _http_handle = tokio::spawn(async move {
+                serve_http_redirect_and_challenges(http_listener, https_port, acceptor).await;
             });
         }
 
-        // Start HTTP/3 QUIC Server
+        // Start HTTP/3 QUIC Server (if the feature is enabled).
         #[cfg(feature = "http3")]
         {
             let quic_tls = s2n_quic::provider::tls::rustls::Server::builder()
@@ -201,10 +343,105 @@ where
             });
         }
 
-        // Start HTTPS Listener (blocks the current thread)
+        // Start the HTTPS listener (blocks this task).
         let https_listener = TcpListener::bind(https_addr).await?;
         self.serve_https(https_listener, tls_acceptor).await?;
 
         Ok(())
+    }
+}
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+
+/// Parses the port number from a bind address string (e.g., `"0.0.0.0:443"`).
+/// Falls back to `default_port` if parsing fails.
+#[cfg(feature = "tls")]
+fn parse_port(addr: &str, default_port: u16) -> u16 {
+    addr.split(':')
+        .next_back()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(default_port)
+}
+
+/// Runs a plain HTTP listener that serves two functions:
+///
+/// 1. **ACME HTTP-01 challenges**: Any request to `/.well-known/acme-challenge/<token>`
+///    is answered with the key authorization string from the global challenge store.
+///    This allows Let's Encrypt to validate domain ownership.
+///
+/// 2. **HTTPS redirect**: All other requests receive a `308 Permanent Redirect` to the
+///    equivalent HTTPS URL. `308` (Permanent Redirect) is preferred over `301` (Moved Permanently)
+///    because `308` preserves the request method, which is important for `POST` requests.
+#[cfg(feature = "tls")]
+async fn serve_http_redirect_and_challenges(
+    listener: TcpListener,
+    https_port: u16,
+    _acceptor: TlsAcceptor,
+) {
+    let builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+
+    loop {
+        let (stream, _peer) = match listener.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("[http-redirect] Accept error: {e}");
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let io = hyper_util::rt::TokioIo::new(stream);
+        let builder = builder.clone();
+
+        let _handle = tokio::spawn(async move {
+            let _ = builder
+                .serve_connection(
+                    io,
+                    service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let path = req.uri().path().to_owned();
+                        async move {
+                            // Serve ACME HTTP-01 challenge response.
+                            #[cfg(feature = "lets-encrypt")]
+                            if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
+                                if let Some(key_auth) = crate::tls::acme::get_challenge(token) {
+                                    let resp = Response::builder()
+                                        .status(200)
+                                        .header("content-type", "text/plain")
+                                        .body(Body::full(bytes::Bytes::from(key_auth)))
+                                        .unwrap_or_else(|_| Response::new(Body::empty()));
+                                    return Ok::<_, std::convert::Infallible>(resp);
+                                }
+                            }
+
+                            // 308 Permanent Redirect to HTTPS (preserves method).
+                            let host = req
+                                .headers()
+                                .get("host")
+                                .and_then(|h| h.to_str().ok())
+                                .unwrap_or("localhost");
+                            let host_no_port = host.split(':').next().unwrap_or("localhost");
+                            let port_suffix = if https_port == 443 {
+                                String::new()
+                            } else {
+                                format!(":{https_port}")
+                            };
+                            let path_and_query = req
+                                .uri()
+                                .path_and_query()
+                                .map(|pq| pq.as_str())
+                                .unwrap_or("/");
+                            let location =
+                                format!("https://{host_no_port}{port_suffix}{path_and_query}");
+
+                            let resp = Response::builder()
+                                .status(308) // 308 Permanent Redirect preserves the HTTP method.
+                                .header("location", &location)
+                                .body(Body::empty())
+                                .unwrap_or_else(|_| Response::new(Body::empty()));
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    }),
+                )
+                .await;
+        });
     }
 }

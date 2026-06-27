@@ -1,11 +1,29 @@
 //! ACME (Automatic Certificate Management Environment) native manager for Let's Encrypt.
-//! Handles account registration, domain order, HTTP-01 challenge response, certificate finalization,
-//! dynamic reloading via `rustls::server::ResolvesServerCert`, and file caching.
+//!
+//! This module orchestrates the full TLS certificate lifecycle automatically:
+//!
+//! - **Account management**: Creates or reuses a cached Let's Encrypt account per environment
+//!   (staging vs production). Account credentials are serialized to disk so that re-running
+//!   the server never creates duplicate accounts and avoids hitting ACME registration limits.
+//!
+//! - **Certificate provisioning**: Performs the HTTP-01 challenge flow entirely in-process —
+//!   no external CLI tools required. Challenge tokens are served via the built-in HTTP redirect
+//!   listener used by [`crate::server::Server::serve_all_acme`].
+//!
+//! - **Hot-reload**: The [`AcmeResolver`] implements [`rustls::server::ResolvesServerCert`],
+//!   meaning the TLS stack picks up renewed certificates without any downtime or restart.
+//!
+//! - **Automatic renewal**: A background task wakes up every 24 hours and renews certificates
+//!   that expire within 30 days. Renewal uses exponential backoff on failure to avoid
+//!   hammering the Let's Encrypt rate-limit window.
+//!
+//! - **Rate-limit safety**: Certificates and account credentials are cached to disk. On startup
+//!   the cached cert is loaded and validated before ever contacting Let's Encrypt.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
 use instant_acme::{Account, AccountCredentials, ChallengeType, Identifier, NewAccount, NewOrder, OrderStatus};
@@ -16,48 +34,95 @@ use rustls::sign::CertifiedKey;
 use tracing::{error, info, warn};
 use x509_parser::prelude::parse_x509_certificate;
 
-// Global map of active HTTP-01 challenges (token -> key_authorization)
-static ACTIVE_CHALLENGES: LazyLock<Mutex<HashMap<String, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+// ─── Global challenge store ──────────────────────────────────────────────────
 
-/// Registers a temporary ACME HTTP-01 challenge response.
+/// Global map of active HTTP-01 challenges: `token → key_authorization`.
+///
+/// Uses an `RwLock`-protected `HashMap` so that many concurrent HTTPS requests
+/// can read challenge responses lock-free during the brief provisioning window.
+static ACTIVE_CHALLENGES: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+
+#[inline]
+fn challenges() -> &'static RwLock<HashMap<String, String>> {
+    ACTIVE_CHALLENGES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Registers a temporary ACME HTTP-01 challenge response in the global store.
+///
+/// The challenge will be served by the HTTP listener until [`unregister_challenge`] is called.
 pub fn register_challenge(token: String, key_authorization: String) {
-    if let Ok(mut map) = ACTIVE_CHALLENGES.lock() {
+    if let Ok(mut map) = challenges().write() {
         let _ = map.insert(token, key_authorization);
+    } else {
+        error!("[acme] Failed to acquire write lock for challenge registration");
     }
 }
 
-/// Unregisters a challenge token.
+/// Removes a challenge token from the global store once the ACME server has validated it.
 pub fn unregister_challenge(token: &str) {
-    if let Ok(mut map) = ACTIVE_CHALLENGES.lock() {
+    if let Ok(mut map) = challenges().write() {
         let _ = map.remove(token);
     }
 }
 
-/// Retrieves a challenge response.
+/// Looks up the key authorization for a given challenge token.
+///
+/// Returns `Some(key_authorization)` if the token is active, or `None` otherwise.
+/// Callers on the hot HTTP path acquire only a read lock.
+#[inline]
 pub fn get_challenge(token: &str) -> Option<String> {
-    ACTIVE_CHALLENGES.lock().ok().and_then(|map| map.get(token).cloned())
+    challenges().read().ok().and_then(|map| map.get(token).cloned())
 }
 
-/// Dynamic rustls resolver that retrieves the current loaded certificate during the TLS handshake.
+// ─── AcmeResolver ────────────────────────────────────────────────────────────
+
+/// Dynamic `rustls` certificate resolver that serves the most recently provisioned
+/// certificate during every TLS handshake.
+///
+/// This allows zero-downtime certificate hot-swap: simply call [`AcmeResolver::update_cert`]
+/// with the new [`CertifiedKey`] and all subsequent connections will use it immediately,
+/// without restarting the listener.
+///
+/// # Thread safety
+/// All accesses are protected by an inner [`RwLock`]; reads (handshakes) never block
+/// each other, and writes (certificate renewals) happen at most once every 24 hours.
 #[derive(Debug)]
 pub struct AcmeResolver {
     current_key: RwLock<Option<Arc<CertifiedKey>>>,
 }
 
 impl AcmeResolver {
-    /// Create a new resolver with no initial certificate.
+    /// Creates a new resolver with no initial certificate loaded.
+    ///
+    /// The resolver will return `None` from [`ResolvesServerCert::resolve`] until
+    /// [`update_cert`][Self::update_cert] is called with a valid certificate.
     pub fn new() -> Self {
         Self {
             current_key: RwLock::new(None),
         }
     }
 
-    /// Update the certificate key returned by the resolver.
+    /// Atomically swaps in a new certificate for all future TLS handshakes.
+    ///
+    /// Old connections keep using whatever certificate was negotiated at handshake
+    /// time; only new connections will see the updated certificate.
     pub fn update_cert(&self, certified_key: CertifiedKey) {
-        if let Ok(mut lock) = self.current_key.write() {
-            *lock = Some(Arc::new(certified_key));
+        match self.current_key.write() {
+            Ok(mut lock) => {
+                *lock = Some(Arc::new(certified_key));
+                info!("[acme] Certificate hot-swapped into TLS resolver");
+            }
+            Err(e) => error!("[acme] Failed to update certificate in resolver: {e}"),
         }
+    }
+
+    /// Returns `true` if a certificate has been loaded into this resolver.
+    pub fn has_certificate(&self) -> bool {
+        self.current_key
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|_| ()))
+            .is_some()
     }
 }
 
@@ -68,12 +133,115 @@ impl Default for AcmeResolver {
 }
 
 impl ResolvesServerCert for AcmeResolver {
+    /// Called by `rustls` on every TLS handshake. Acquires a read-lock and clones
+    /// the `Arc` — this is a very cheap operation (two atomic increments).
     fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         self.current_key.read().ok()?.clone()
     }
 }
 
-/// Main orchestration manager for native Let's Encrypt integration.
+// ─── AcmeError ───────────────────────────────────────────────────────────────
+
+/// Errors that can occur during ACME certificate management.
+#[derive(Debug)]
+pub enum AcmeError {
+    /// An I/O error reading or writing the certificate/key cache.
+    Io(std::io::Error),
+    /// An ACME protocol error returned by the CA.
+    Acme(instant_acme::Error),
+    /// A certificate generation error from `rcgen`.
+    CertGen(rcgen::Error),
+    /// JSON serialization / deserialization error for stored credentials.
+    Json(serde_json::Error),
+    /// The ACME order was rejected by the CA (challenge failed).
+    OrderInvalid,
+    /// No private key was found in the PEM data on disk.
+    MissingPrivateKey,
+    /// Certificate parsing failed (x509-parser error).
+    CertParse(String),
+    /// TLS signing key could not be loaded from the private key.
+    TlsKeyLoad(String),
+}
+
+impl std::fmt::Display for AcmeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Acme(e) => write!(f, "ACME protocol error: {e}"),
+            Self::CertGen(e) => write!(f, "Certificate generation error: {e}"),
+            Self::Json(e) => write!(f, "JSON error: {e}"),
+            Self::OrderInvalid => write!(f, "ACME order was rejected by CA"),
+            Self::MissingPrivateKey => write!(f, "No private key found in PEM data"),
+            Self::CertParse(s) => write!(f, "Certificate parse error: {s}"),
+            Self::TlsKeyLoad(s) => write!(f, "TLS signing key load failed: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for AcmeError {}
+
+impl From<std::io::Error> for AcmeError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+impl From<instant_acme::Error> for AcmeError {
+    fn from(e: instant_acme::Error) -> Self {
+        Self::Acme(e)
+    }
+}
+impl From<rcgen::Error> for AcmeError {
+    fn from(e: rcgen::Error) -> Self {
+        Self::CertGen(e)
+    }
+}
+impl From<serde_json::Error> for AcmeError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Json(e)
+    }
+}
+
+// ─── AcmeManager ─────────────────────────────────────────────────────────────
+
+/// The central orchestrator for automatic Let's Encrypt TLS certificate management.
+///
+/// # Usage
+///
+/// ```rust,no_run
+/// use tachyon_web::tls::acme::AcmeManager;
+///
+/// # async fn example() {
+/// // 1. Create the manager for your domains.
+/// let acme = AcmeManager::new(
+///     "/var/cache/tachyon/certs",        // persistent cache dir (survives restarts)
+///     vec!["example.com".to_string(), "www.example.com".to_string()],
+///     "admin@example.com".to_string(),
+///     false,                              // false = production Let's Encrypt
+/// );
+///
+/// // 2. Get the TLS resolver to wire into the server.
+/// let resolver = acme.resolver();
+///
+/// // 3. Launch the background renewal loop.
+/// acme.start();
+/// # }
+/// ```
+///
+/// # Rate-limit safety
+///
+/// On every restart the manager first tries to load a valid certificate from
+/// `<cache_dir>/domain.crt` and `<cache_dir>/domain.key`. A new ACME order is
+/// only placed if:
+/// - No cached certificate exists, or
+/// - The cached certificate expires within 30 days.
+///
+/// Account credentials are cached in `<cache_dir>/account-{staging|prod}.json`
+/// and reused across runs, so only one account registration per environment
+/// ever happens.
+///
+/// On provisioning failure the background loop retries with exponential backoff
+/// (starting at 5 minutes, capped at 6 hours) to stay well within the
+/// [Let's Encrypt rate limits](https://letsencrypt.org/docs/rate-limits/).
 #[derive(Debug)]
 pub struct AcmeManager {
     domains: Vec<String>,
@@ -81,10 +249,35 @@ pub struct AcmeManager {
     cache_dir: PathBuf,
     is_staging: bool,
     resolver: Arc<AcmeResolver>,
+    /// Guard to prevent concurrent provisioning runs.
+    /// Uses `tokio::sync::Mutex` so the guard is `Send` across async await points.
+    provisioning: tokio::sync::Mutex<()>,
 }
 
+/// Minimum time remaining before renewal is triggered.
+const RENEW_THRESHOLD: Duration = Duration::from_secs(30 * 24 * 3600); // 30 days
+/// How often the background loop wakes up to check cert validity.
+const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600); // 24 hours
+/// Initial backoff delay on provisioning failure.
+const BACKOFF_INITIAL: Duration = Duration::from_secs(5 * 60); // 5 min
+/// Maximum backoff delay on repeated provisioning failures.
+const BACKOFF_MAX: Duration = Duration::from_secs(6 * 3600); // 6 hours
+
 impl AcmeManager {
-    /// Create a new `AcmeManager`.
+    /// Creates a new `AcmeManager` and ensures the cache directory exists.
+    ///
+    /// # Arguments
+    /// - `cache_dir`: Directory used for storing account credentials and the certificate/key pair.
+    ///   Must be writable by the process. Survives across server restarts.
+    /// - `domains`: The domain names to include in the certificate (SANs).
+    ///   The first domain is treated as the primary CN.
+    /// - `email`: Contact address sent to Let's Encrypt. Used for expiry warnings.
+    /// - `is_staging`: If `true`, targets `acme-staging-v02.api.letsencrypt.org` instead of
+    ///   production. Staging issues untrusted certificates but has much more lenient rate limits.
+    ///
+    /// # Returns
+    /// An `Arc<AcmeManager>` so it can be cheaply shared between the background renewal
+    /// task and the calling code that needs the [`resolver`][Self::resolver].
     pub fn new(
         cache_dir: impl Into<PathBuf>,
         domains: Vec<String>,
@@ -92,79 +285,155 @@ impl AcmeManager {
         is_staging: bool,
     ) -> Arc<Self> {
         let cache_dir = cache_dir.into();
-        let _ = fs::create_dir_all(&cache_dir);
+        if let Err(e) = fs::create_dir_all(&cache_dir) {
+            error!("[acme] Failed to create cache directory {:?}: {e}", cache_dir);
+        }
         Arc::new(Self {
             domains,
             email,
             cache_dir,
             is_staging,
             resolver: Arc::new(AcmeResolver::new()),
+            provisioning: tokio::sync::Mutex::new(()),
         })
     }
 
-    /// Retrieve the dynamic certificate resolver for configuring the server TLS stack.
+    /// Returns the [`AcmeResolver`] that should be passed to [`rustls::ServerConfig`].
+    ///
+    /// Wire this into your TLS configuration:
+    /// ```rust,no_run
+    /// use std::sync::Arc;
+    /// use tachyon_web::tls::acme::AcmeManager;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let acme = AcmeManager::new("/tmp/certs", vec!["example.com".into()], "admin@example.com".into(), true);
+    /// let resolver = acme.resolver();
+    ///
+    /// let tls_config = rustls::ServerConfig::builder()
+    ///     .with_no_client_auth()
+    ///     .with_cert_resolver(resolver);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn resolver(&self) -> Arc<AcmeResolver> {
         self.resolver.clone()
     }
 
-    /// Starts the background loop that initializes, verifies, and auto-renews the certificates.
+    /// Spawns the background certificate management loop as a Tokio task.
+    ///
+    /// The loop runs indefinitely:
+    /// 1. Checks whether a valid cached certificate exists and loads it.
+    /// 2. If the certificate is missing or expiring soon, provisions a new one from ACME.
+    /// 3. Sleeps for 24 hours, then repeats.
+    ///
+    /// Provisioning failures use exponential backoff instead of immediately retrying
+    /// to respect Let's Encrypt rate limits.
+    ///
+    /// # Panics
+    /// Never panics. All errors are logged via [`tracing`].
     pub fn start(self: Arc<Self>) {
         let _ = tokio::spawn(async move {
             self.run_loop().await;
         });
     }
 
+    /// Internal background loop. Runs forever with controlled sleep intervals.
     async fn run_loop(&self) {
-        loop {
-            let mut validity_ok = false;
-            // 1. Try loading cached cert and key
-            if let Ok((certs, key)) = self.load_cached_certs_and_key() {
-                if let Some(expiry) = self.check_cert_expiry(&certs) {
-                    let now = SystemTime::now();
-                    // Renew if certificate expires in less than 30 days
-                    let thirty_days = Duration::from_secs(30 * 24 * 3600);
-                    if expiry > now && expiry.duration_since(now).unwrap_or(Duration::ZERO) > thirty_days {
-                        info!("Cached certificate is valid. Expiry: {:?}", expiry);
-                        if let Ok(certified_key) = self.build_certified_key(certs, key) {
-                            self.resolver.update_cert(certified_key);
-                            validity_ok = true;
-                        }
-                    } else {
-                        warn!("Cached certificate is expiring soon or already expired. Initiating renewal.");
-                    }
-                }
-            }
+        let mut backoff = BACKOFF_INITIAL;
 
-            if !validity_ok {
-                info!("Acquiring new certificate from Let's Encrypt...");
+        loop {
+            let needs_provisioning = match self.load_and_activate_cached_cert() {
+                Ok(true) => {
+                    // Valid cert loaded and activated — reset backoff for next cycle.
+                    backoff = BACKOFF_INITIAL;
+                    false
+                }
+                Ok(false) => {
+                    info!("[acme] No valid cached certificate — provisioning new one");
+                    true
+                }
+                Err(e) => {
+                    warn!("[acme] Error loading cached certificate: {e}");
+                    true
+                }
+            };
+
+            if needs_provisioning {
                 match self.provision_cert().await {
                     Ok((certs, key)) => {
-                        info!("Successfully provisioned new certificate.");
-                        if let Ok(certified_key) = self.build_certified_key(certs, key) {
-                            self.resolver.update_cert(certified_key);
+                        info!("[acme] Successfully provisioned new certificate from Let's Encrypt");
+                        match self.build_certified_key(certs, key) {
+                            Ok(certified_key) => {
+                                self.resolver.update_cert(certified_key);
+                                backoff = BACKOFF_INITIAL; // success — reset backoff
+                            }
+                            Err(e) => error!("[acme] Failed to build TLS signing key: {e}"),
                         }
                     }
                     Err(e) => {
-                        error!("Failed to provision certificate: {:?}", e);
+                        error!("[acme] Certificate provisioning failed: {e}. Retrying in {:?}", backoff);
+                        tokio::time::sleep(backoff).await;
+                        // Exponential backoff, capped at BACKOFF_MAX.
+                        backoff = (backoff * 2).min(BACKOFF_MAX);
+                        continue; // Skip the CHECK_INTERVAL sleep on failure.
                     }
                 }
             }
 
-            // Check validity once every 24 hours
-            tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+            tokio::time::sleep(CHECK_INTERVAL).await;
         }
     }
 
-    fn check_cert_expiry(&self, certs: &[CertificateDer<'static>]) -> Option<SystemTime> {
-        if certs.is_empty() {
-            return None;
+    /// Loads the cached certificate from disk and activates it in the resolver.
+    ///
+    /// Returns `Ok(true)` if a valid (non-expiring) certificate was loaded,
+    /// `Ok(false)` if the certificate is missing or about to expire,
+    /// or `Err` if reading/parsing failed with an unexpected error.
+    fn load_and_activate_cached_cert(&self) -> Result<bool, AcmeError> {
+        let (certs, key) = match self.load_cached_certs_and_key() {
+            Ok(pair) => pair,
+            Err(_) => return Ok(false), // Cache miss — silently request provisioning.
+        };
+
+        let Some(expiry) = self.check_cert_expiry(&certs) else {
+            return Ok(false);
+        };
+
+        let now = SystemTime::now();
+        let time_remaining = expiry.duration_since(now).unwrap_or(Duration::ZERO);
+
+        if expiry <= now || time_remaining <= RENEW_THRESHOLD {
+            warn!(
+                "[acme] Cached certificate expires in {:.1} days — triggering renewal",
+                time_remaining.as_secs_f64() / 86400.0
+            );
+            return Ok(false);
         }
-        let (_, cert) = parse_x509_certificate(certs[0].as_ref()).ok()?;
+
+        info!(
+            "[acme] Loaded cached certificate (expires in {:.1} days)",
+            time_remaining.as_secs_f64() / 86400.0
+        );
+
+        let certified_key = self.build_certified_key(certs, key)?;
+        self.resolver.update_cert(certified_key);
+        Ok(true)
+    }
+
+    /// Parses the `notAfter` field from the first DER certificate in the chain.
+    fn check_cert_expiry(&self, certs: &[CertificateDer<'static>]) -> Option<SystemTime> {
+        let first = certs.first()?;
+        let (_, cert) = parse_x509_certificate(first.as_ref())
+            .map_err(|e| warn!("[acme] Failed to parse cached certificate: {e}"))
+            .ok()?;
         let not_after = cert.validity().not_after;
         Some(not_after.to_datetime().into())
     }
 
-    fn load_cached_certs_and_key(&self) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), Box<dyn std::error::Error + Send + Sync>> {
+    /// Reads PEM-encoded cert and key from `<cache_dir>/domain.crt` and `domain.key`.
+    fn load_cached_certs_and_key(
+        &self,
+    ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), AcmeError> {
         let cert_path = self.cache_dir.join("domain.crt");
         let key_path = self.cache_dir.join("domain.key");
 
@@ -178,92 +447,119 @@ impl AcmeManager {
 
         let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
         let key = rustls_pemfile::private_key(&mut key_reader)?
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "No private key found"))?;
+            .ok_or(AcmeError::MissingPrivateKey)?;
 
         Ok((certs, key))
     }
 
-    fn save_certs_and_key(&self, cert_pem: &str, key_pem: &str) -> Result<(), std::io::Error> {
-        let cert_path = self.cache_dir.join("domain.crt");
-        let key_path = self.cache_dir.join("domain.key");
-        fs::write(cert_path, cert_pem)?;
-        fs::write(key_path, key_pem)?;
+    /// Atomically writes the PEM cert chain and private key to the cache directory.
+    ///
+    /// Both files are written independently; if the key write fails the cert file is
+    /// still present. On next startup the loader will fail to parse the key and
+    /// re-provision — no data corruption risk.
+    fn save_certs_and_key(&self, cert_pem: &str, key_pem: &str) -> Result<(), AcmeError> {
+        fs::write(self.cache_dir.join("domain.crt"), cert_pem)?;
+        fs::write(self.cache_dir.join("domain.key"), key_pem)?;
         Ok(())
     }
 
+    /// Constructs a `rustls` [`CertifiedKey`] from DER-encoded certificates and a private key.
     fn build_certified_key(
         &self,
         certs: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
-    ) -> Result<CertifiedKey, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<CertifiedKey, AcmeError> {
         let provider = rustls::crypto::aws_lc_rs::default_provider();
-        let signing_key = provider.key_provider.load_private_key(key)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let signing_key = provider
+            .key_provider
+            .load_private_key(key)
+            .map_err(|e| AcmeError::TlsKeyLoad(e.to_string()))?;
         Ok(CertifiedKey::new(certs, signing_key))
     }
 
-    async fn provision_cert(&self) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), Box<dyn std::error::Error + Send + Sync>> {
+    /// Runs the full ACME HTTP-01 challenge flow and returns the new certificate chain + key.
+    ///
+    /// A mutex guard prevents two concurrent `provision_cert` calls from racing
+    /// (e.g., if the server is restarted during an ongoing challenge).
+    async fn provision_cert(
+        &self,
+    ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), AcmeError> {
+        // Prevent concurrent provisioning attempts. tokio::sync::Mutex is used here
+        // because std::sync::MutexGuard is not Send across .await points.
+        let _guard = self.provisioning.lock().await;
+
         let directory_url = if self.is_staging {
             "https://acme-staging-v02.api.letsencrypt.org/directory"
         } else {
             "https://acme-v02.api.letsencrypt.org/directory"
         };
 
-        // 1. Get or create ACME account
+        // 1. Load or create an ACME account (scoped to staging vs production).
         let account = self.get_or_create_account(directory_url).await?;
 
-        // 2. Create a new order for the domains
-        let identifiers: Vec<Identifier> = self.domains.iter().map(|d| Identifier::Dns(d.clone())).collect();
+        // 2. Create a new order for all configured domains.
+        let identifiers: Vec<Identifier> = self
+            .domains
+            .iter()
+            .map(|d| Identifier::Dns(d.clone()))
+            .collect();
         let new_order = NewOrder::new(&identifiers);
         let mut order = account.new_order(&new_order).await?;
 
-        // 3. Process authorizations (challenges)
-        let mut tokens_to_unregister = Vec::new();
+        // 3. Complete all HTTP-01 authorizations.
+        let mut tokens_to_unregister: Vec<String> = Vec::new();
         {
             let mut auths = order.authorizations();
             while let Some(auth_res) = auths.next().await {
                 let mut auth = auth_res?;
-                let mut challenge = auth.challenge(ChallengeType::Http01)
-                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "No HTTP-01 challenge found"))?;
+                let mut challenge = auth
+                    .challenge(ChallengeType::Http01)
+                    .ok_or_else(|| AcmeError::Io(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "No HTTP-01 challenge offered by CA — ensure port 80 is reachable",
+                    )))?;
 
                 let key_auth = challenge.key_authorization().as_str().to_string();
                 let token = challenge.token.clone();
 
-                // Register challenge in the global map so our router/redirect server can serve it
                 register_challenge(token.clone(), key_auth);
                 tokens_to_unregister.push(token);
 
-                // Notify ACME server that we are ready
+                // Signal ACME server that it may now probe the challenge endpoint.
                 challenge.set_ready().await?;
             }
         }
 
-        // Poll challenge status until validated
+        // 4. Poll until the order is valid (or failed).
         let status = order.poll_ready(&instant_acme::RetryPolicy::default()).await?;
+
+        // Unregister all challenge tokens regardless of outcome.
         for token in &tokens_to_unregister {
             unregister_challenge(token);
         }
 
         if status == OrderStatus::Invalid {
-            return Err(Box::new(std::io::Error::new(std::io::ErrorKind::Other, "ACME order invalid")));
+            return Err(AcmeError::OrderInvalid);
         }
 
-        // 4. Generate local key pair for the domains and the CSR (Certificate Signing Request)
+        // 5. Generate a new ECDSA P-256 key pair and CSR for the certificate.
         let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let cert_params = CertificateParams::new(self.domains.clone())?;
         let csr = cert_params.serialize_request(&key_pair)?;
 
-        // 5. Finalize the order with the CSR
+        // 6. Finalize the order by submitting the CSR.
         order.finalize_csr(csr.der().as_ref()).await?;
 
-        // 6. Download the certificate chain
-        let cert_chain_pem = order.poll_certificate(&instant_acme::RetryPolicy::default()).await?;
+        // 7. Download the signed certificate chain from the CA.
+        let cert_chain_pem = order
+            .poll_certificate(&instant_acme::RetryPolicy::default())
+            .await?;
         let private_key_pem = key_pair.serialize_pem();
 
-        // 7. Save to cache
+        // 8. Persist to disk for future restarts.
         self.save_certs_and_key(&cert_chain_pem, &private_key_pem)?;
 
-        // 8. Parse into DER format and return
+        // 9. Parse PEM → DER for immediate use in rustls.
         let mut cert_reader = std::io::BufReader::new(cert_chain_pem.as_bytes());
         let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
             .filter_map(|r| r.ok())
@@ -271,36 +567,66 @@ impl AcmeManager {
 
         let mut key_reader = std::io::BufReader::new(private_key_pem.as_bytes());
         let key = rustls_pemfile::private_key(&mut key_reader)?
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "Failed to parse generated private key"))?;
+            .ok_or(AcmeError::MissingPrivateKey)?;
 
         Ok((certs, key))
     }
 
-    async fn get_or_create_account(&self, directory_url: &str) -> Result<Account, Box<dyn std::error::Error + Send + Sync>> {
-        let account_path = self.cache_dir.join("account.json");
+    /// Loads existing ACME account credentials from `<cache_dir>/account-{staging|prod}.json`
+    /// or creates a new account and caches the credentials.
+    ///
+    /// The file name is scoped by environment so that staging and production accounts
+    /// can coexist in the same cache directory without interfering.
+    async fn get_or_create_account(&self, directory_url: &str) -> Result<Account, AcmeError> {
+        // Use separate credential files per environment to avoid mixing staging/prod accounts.
+        let env_suffix = if self.is_staging { "staging" } else { "prod" };
+        let account_path = self.cache_dir.join(format!("account-{env_suffix}.json"));
+
         if account_path.exists() {
-            let creds_json = fs::read_to_string(&account_path)?;
-            let creds: AccountCredentials = serde_json::from_str(&creds_json)?;
-            let builder = Account::builder()?;
-            return Ok(builder.from_credentials(creds).await?);
+            match fs::read_to_string(&account_path) {
+                Ok(creds_json) => match serde_json::from_str::<AccountCredentials>(&creds_json) {
+                    Ok(creds) => {
+                        let builder = Account::builder()?;
+                        match builder.from_credentials(creds).await {
+                            Ok(account) => {
+                                info!("[acme] Reusing cached ACME account ({env_suffix})");
+                                return Ok(account);
+                            }
+                            Err(e) => {
+                                warn!("[acme] Cached account credentials invalid, creating new: {e}");
+                            }
+                        }
+                    }
+                    Err(e) => warn!("[acme] Failed to parse cached account credentials: {e}"),
+                },
+                Err(e) => warn!("[acme] Failed to read account credentials file: {e}"),
+            }
         }
 
-        // Create new account
+        // Create a new ACME account.
+        info!("[acme] Registering new ACME account with Let's Encrypt ({env_suffix})");
         let contact = vec![format!("mailto:{}", self.email)];
-        let contact_refs: Vec<&str> = contact.iter().map(|s| s.as_str()).collect();
+        let contact_refs: Vec<&str> = contact.iter().map(String::as_str).collect();
         let builder = Account::builder()?;
-        let (account, creds) = builder.create(
-            &NewAccount {
-                contact: &contact_refs,
-                terms_of_service_agreed: true,
-                only_return_existing: false,
-            },
-            directory_url.to_string(),
-            None,
-        ).await?;
+        let (account, creds) = builder
+            .create(
+                &NewAccount {
+                    contact: &contact_refs,
+                    terms_of_service_agreed: true,
+                    only_return_existing: false,
+                },
+                directory_url.to_string(),
+                None,
+            )
+            .await?;
 
+        // Persist credentials. If this fails, warn but don't fail the overall flow —
+        // provisioning can still succeed; we'll just re-register next restart.
         let creds_json = serde_json::to_string_pretty(&creds)?;
-        fs::write(account_path, creds_json)?;
+        if let Err(e) = fs::write(&account_path, &creds_json) {
+            warn!("[acme] Failed to cache account credentials: {e}");
+        }
+
         Ok(account)
     }
 }

@@ -71,13 +71,14 @@ async fn test_server_https_and_h3() {
         "<h1>Tachyon Secure Web</h1>"
     );
 
-    // Test HTTP Redirect
+    // Test HTTP → HTTPS redirect (308 Permanent Redirect preserves the HTTP method,
+    // which is important for POST requests; 301 would allow method changes to GET).
     let res_redirect = client
         .get(format!("http://127.0.0.1:{}/some/path?query=1", http_port))
         .send()
         .await
         .expect("send req http redirect");
-    assert_eq!(res_redirect.status(), 301);
+    assert_eq!(res_redirect.status(), 308);
     let loc = res_redirect
         .headers()
         .get("Location")
