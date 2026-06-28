@@ -97,7 +97,7 @@
 //!     let app = Router::<()>::new().route("/", get(hello)).compile()?;
 //!
 //!     // Generate an ephemeral self-signed cert (for development only).
-//!     let cert = tls::generate_self_signed_cert(vec!["localhost".to_string()]);
+//!     let cert = tls::generate_self_signed_cert(vec!["localhost".to_string()])?;
 //!
 //!     Server::new(app)
 //!         .start_all(
@@ -112,8 +112,9 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![allow(clippy::multiple_crate_versions)]
 #![warn(missing_debug_implementations, missing_docs)]
-#![cfg_attr(test, allow(clippy::unwrap_used))]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod http;
 pub mod routing;

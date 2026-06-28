@@ -18,10 +18,11 @@ impl<S> std::fmt::Debug for Next<S> {
     }
 }
 
-impl<S> Next<S> {
+impl<S: Send + Sync + 'static> Next<S> {
     /// Executes the next handler in the pipeline.
-    #[inline(always)]
+    #[inline]
     pub async fn run(self, req: Request<bytes::Bytes>) -> Response<Body> {
-        (self.handler)(req, self.state).await
+        let Self { handler, state } = self;
+        handler(req, state).await
     }
 }

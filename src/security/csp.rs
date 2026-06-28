@@ -11,12 +11,14 @@ fn find_next_tag(html: &[u8], start: usize) -> Option<(usize, usize, usize)> {
     let len = html.len();
     while i < len {
         if html[i] == b'<' {
-            if i + 7 <= len && &html[i..i+7] == b"<script" {
-                return Some((i, i + 7, 0));
-            }
-            if i + 6 <= len && &html[i..i+6] == b"<style" {
-                return Some((i, i + 6, 1));
-            }
+            if i + 7 <= len && &html[i..i+7] == b"<script"
+                && (i + 7 == len || matches!(html[i + 7], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
+                    return Some((i, i + 7, 0));
+                }
+            if i + 6 <= len && &html[i..i+6] == b"<style"
+                && (i + 6 == len || matches!(html[i + 6], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
+                    return Some((i, i + 6, 1));
+                }
         }
         i += 1;
     }
@@ -92,121 +94,145 @@ impl Default for CspManager {
 
 impl CspManager {
     /// Creates a new CSP Manager with maximum-strictness defaults.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Appends an allowed script source (e.g., `'self'`, `https://trusted.com`).
+    #[must_use]
     pub fn with_extra_script_src(mut self, src: &str) -> Self {
         self.extra_script_src.push(src.to_string());
         self
     }
     /// Appends an allowed style source.
+    #[must_use]
     pub fn with_extra_style_src(mut self, src: &str) -> Self {
         self.extra_style_src.push(src.to_string());
         self
     }
     /// Appends an allowed image source.
+    #[must_use]
     pub fn with_img_src(mut self, src: &str) -> Self {
         self.img_src.push(src.to_string());
         self
     }
     /// Appends an allowed font source.
+    #[must_use]
     pub fn with_font_src(mut self, src: &str) -> Self {
         self.font_src.push(src.to_string());
         self
     }
     /// Appends an allowed connect source (AJAX/Fetch/WebSockets).
+    #[must_use]
     pub fn with_connect_src(mut self, src: &str) -> Self {
         self.connect_src.push(src.to_string());
         self
     }
     /// Appends an allowed frame ancestor (prevents clickjacking).
+    #[must_use]
     pub fn with_frame_ancestors(mut self, src: &str) -> Self {
         self.frame_ancestors.push(src.to_string());
         self
     }
     /// Appends an allowed form action.
+    #[must_use]
     pub fn with_form_action(mut self, src: &str) -> Self {
         self.form_action.push(src.to_string());
         self
     }
     /// Appends an allowed child-src (Web Workers and nested browsing contexts).
+    #[must_use]
     pub fn with_child_src(mut self, src: &str) -> Self {
         self.child_src.push(src.to_string());
         self
     }
     /// Appends an allowed frame-src.
+    #[must_use]
     pub fn with_frame_src(mut self, src: &str) -> Self {
         self.frame_src.push(src.to_string());
         self
     }
     /// Appends an allowed manifest-src.
+    #[must_use]
     pub fn with_manifest_src(mut self, src: &str) -> Self {
         self.manifest_src.push(src.to_string());
         self
     }
     /// Appends an allowed media-src.
+    #[must_use]
     pub fn with_media_src(mut self, src: &str) -> Self {
         self.media_src.push(src.to_string());
         self
     }
     /// Appends an allowed object-src.
+    #[must_use]
     pub fn with_object_src(mut self, src: &str) -> Self {
         self.object_src.push(src.to_string());
         self
     }
     /// Appends an allowed worker-src.
+    #[must_use]
     pub fn with_worker_src(mut self, src: &str) -> Self {
         self.worker_src.push(src.to_string());
         self
     }
     /// Appends an allowed script-src-elem.
+    #[must_use]
     pub fn with_script_src_elem(mut self, src: &str) -> Self {
         self.script_src_elem.push(src.to_string());
         self
     }
     /// Appends an allowed script-src-attr.
+    #[must_use]
     pub fn with_script_src_attr(mut self, src: &str) -> Self {
         self.script_src_attr.push(src.to_string());
         self
     }
     /// Appends an allowed style-src-elem.
+    #[must_use]
     pub fn with_style_src_elem(mut self, src: &str) -> Self {
         self.style_src_elem.push(src.to_string());
         self
     }
     /// Appends an allowed style-src-attr.
+    #[must_use]
     pub fn with_style_src_attr(mut self, src: &str) -> Self {
         self.style_src_attr.push(src.to_string());
         self
     }
     /// Appends a sandbox directive.
+    #[must_use]
     pub fn with_sandbox(mut self, val: &str) -> Self {
         self.sandbox.push(val.to_string());
         self
     }
     /// Sets the report-uri directive.
+    #[must_use]
     pub fn with_report_uri(mut self, uri: &str) -> Self {
         self.report_uri = Some(uri.to_string());
         self
     }
     /// Sets the report-to directive.
+    #[must_use]
     pub fn with_report_to(mut self, group: &str) -> Self {
         self.report_to = Some(group.to_string());
         self
     }
     /// Enables block-all-mixed-content.
-    pub fn with_block_all_mixed_content(mut self) -> Self {
+    #[must_use]
+    pub const fn with_block_all_mixed_content(mut self) -> Self {
         self.block_all_mixed_content = true;
         self
     }
     /// Sets require-trusted-types-for.
+    #[must_use]
     pub fn with_require_trusted_types_for(mut self, val: &str) -> Self {
         self.require_trusted_types_for = Some(val.to_string());
         self
     }
     /// Appends a trusted-types directive.
+    #[must_use]
     pub fn with_trusted_types(mut self, val: &str) -> Self {
         self.trusted_types.push(val.to_string());
         self
@@ -286,6 +312,7 @@ impl CspManager {
     /// - External scripts (`<script src="..."></script>`) that have no inline content
     ///   are **not** hashed.
     /// - Tags that contain only whitespace are **not** hashed.
+    #[must_use]
     pub fn compute_static_csp_header(&self, html_bytes: &[u8]) -> String {
         let mut script_hashes = Vec::new();
         let mut style_hashes = Vec::new();
@@ -315,19 +342,18 @@ impl CspManager {
 
                 // Only hash if there is non-whitespace content
                 // (ignores `<script src="..."></script>`).
-                if !content.iter().all(|b| b.is_ascii_whitespace()) {
+                if !content.iter().all(u8::is_ascii_whitespace) {
                     let d = digest::digest(&digest::SHA512, content);
                     let mut b64_buf = [0u8; 88];
-                    if let Ok(len) = BASE64_STANDARD.encode_slice(d.as_ref(), &mut b64_buf) {
-                        if let Ok(b64) = std::str::from_utf8(&b64_buf[..len]) {
-                            let hash_str = format!("'sha512-{}'", b64);
+                    if let Ok(len) = BASE64_STANDARD.encode_slice(d.as_ref(), &mut b64_buf)
+                        && let Ok(b64) = std::str::from_utf8(&b64_buf[..len]) {
+                            let hash_str = format!("'sha512-{b64}'");
                             if is_script {
                                 script_hashes.push(hash_str);
                             } else {
                                 style_hashes.push(hash_str);
                             }
                         }
-                    }
                 }
                 cursor = absolute_close + closing_tag.len();
             } else {
@@ -361,13 +387,13 @@ impl CspManager {
     ///
     /// The nonce is 16 bytes of CSPRNG output encoded as base64 (24 chars). Each
     /// call produces a **fresh** nonce — never reuse across requests.
+    #[must_use]
     pub fn inject_dynamic_nonce(&self, html_bytes: &[u8]) -> (Bytes, String) {
         let mut nonce_bytes = [0u8; 16];
         if aws_lc_rs::rand::fill(&mut nonce_bytes).is_err() {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
+                .map_or(0, |d| d.as_nanos());
             for (idx, byte) in nonce_bytes.iter_mut().enumerate() {
                 *byte = ((now >> (idx * 8)) & 0xFF) as u8;
             }
@@ -394,10 +420,10 @@ impl CspManager {
         out.put_slice(&html_bytes[last_match..]);
 
         let mut script_src = self.extra_script_src.clone();
-        script_src.push(format!("'nonce-{}'", nonce));
+        script_src.push(format!("'nonce-{nonce}'"));
 
         let mut style_src = self.extra_style_src.clone();
-        style_src.push(format!("'nonce-{}'", nonce));
+        style_src.push(format!("'nonce-{nonce}'"));
 
         let csp = self.format_directives(&script_src, &style_src);
         (out.freeze(), csp)
@@ -501,7 +527,7 @@ mod tests {
         let nonce_end = mutated_str[nonce_start..].find('"').unwrap() + nonce_start;
         let nonce = &mutated_str[nonce_start..nonce_end];
         assert!(
-            header.contains(&format!("'nonce-{}'", nonce)),
+            header.contains(&format!("'nonce-{nonce}'")),
             "header: {header}"
         );
     }

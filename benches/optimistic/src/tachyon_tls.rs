@@ -30,7 +30,7 @@ async fn main() {
         .compile()
         .unwrap();
 
-    let certs = generate_self_signed_cert(vec!["localhost".to_string(), "127.0.0.1".to_string()]);
+    let certs = generate_self_signed_cert(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
     
     println!("Tachyon TLS server listening on 127.0.0.1:8080");
 

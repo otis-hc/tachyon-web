@@ -78,19 +78,24 @@ members = [
 ]
 
 [lints.rust]
+warnings = "deny"
+future_incompatible = "deny"
+unused = "deny"
 missing_docs = "deny"
 missing_debug_implementations = "deny"
-unused_import_braces = "deny"
-unused_lifetimes = "deny"
-unused_parens = "deny"
-unused_qualifications = "deny"
-unused_results = "deny"
-unused_extern_crates = "deny"
+unreachable_pub = "deny"
+unsafe_code = "deny"
 
 [lints.clippy]
+all = "deny"
+pedantic = "deny"
+nursery = "deny"
+cargo = "deny"
 unwrap_used = "deny"
-panic = "warn"
-panic_in_result_fn = "warn"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
 
 [profile.release]
 opt-level = 3

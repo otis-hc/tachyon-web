@@ -20,16 +20,14 @@ mod cert_gen {
 
     /// Generates an ephemeral self-signed ECDSA P-384 certificate for the given domains.
     /// Useful for bootstrapping development servers or testing TLS connections without a real CA.
-    pub fn generate_self_signed_cert(domains: Vec<String>) -> SelfSignedCert {
-        let params =
-            CertificateParams::new(domains).expect("Failed to initialize certificate parameters");
-
-        let key_pair =
-            KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).expect("Failed to generate P-384 key pair");
-
-        let cert = params
-            .self_signed(&key_pair)
-            .expect("Failed to sign the certificate");
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if generating the key pair or signing the certificate fails.
+    pub fn generate_self_signed_cert(domains: Vec<String>) -> Result<SelfSignedCert, rcgen::Error> {
+        let params = CertificateParams::new(domains)?;
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)?;
+        let cert = params.self_signed(&key_pair)?;
 
         let cert_pem = cert.pem();
         let key_pem = key_pair.serialize_pem();
@@ -37,12 +35,12 @@ mod cert_gen {
         let cert_der = CertificateDer::from(cert.der().to_vec());
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
 
-        SelfSignedCert {
+        Ok(SelfSignedCert {
             cert_pem,
             key_pem,
             cert_der,
             key_der,
-        }
+        })
     }
 }
 

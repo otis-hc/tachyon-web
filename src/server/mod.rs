@@ -74,8 +74,7 @@ where
     Fut: Future<Output = Result<(), std::io::Error>> + Send + 'static,
 {
     let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+        .map_or(1, std::num::NonZero::get);
     let core_ids = core_affinity::get_core_ids().unwrap_or_default();
     let mut handles = Vec::new();
     let server = Arc::new(server);
@@ -86,24 +85,27 @@ where
         let serve_fn = serve_fn.clone();
         let core_id = core_ids.get(i).copied();
         let handle = std::thread::Builder::new()
-            .name(format!("tachyon-worker-{}", i))
+            .name(format!("tachyon-worker-{i}"))
             .stack_size(512 * 1024)
             .spawn(move || {
             if let Some(id) = core_id {
                 let _ = core_affinity::set_for_current(id);
             }
 
-            let rt = tokio::runtime::Builder::new_current_thread()
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .unwrap();
+            else {
+                tracing::error!("Failed to build Tokio runtime for worker thread");
+                return;
+            };
 
             let local = tokio::task::LocalSet::new();
             local.block_on(&rt, async move {
                 IS_LOCAL_WORKER.with(|flag| flag.set(true));
                 
                 let listener_res = bind_reuseport(addr)
-                    .and_then(|std_l| TcpListener::from_std(std_l));
+                    .and_then(TcpListener::from_std);
                 let listener = match listener_res {
                     Ok(l) => l,
                     Err(e) => {
@@ -121,7 +123,7 @@ where
                 
                 let _ = serve_fn(server_clone, listener).await;
             });
-        }).unwrap();
+        })?;
         handles.push(handle);
     }
 
@@ -181,7 +183,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     /// Creates a new `Server` with default settings and the given compiled router.
-    pub fn new(router: CompiledRouter<S>) -> Self {
+    pub const fn new(router: CompiledRouter<S>) -> Self {
         Self {
             router,
             max_body_size: 10 * 1024 * 1024, // 10 MiB
@@ -201,7 +203,8 @@ where
     /// # let router = Router::<()>::new().compile().unwrap();
     /// let server = Server::new(router).max_body_size(64 * 1024 * 1024); // 64 MiB
     /// ```
-    pub fn max_body_size(mut self, size: usize) -> Self {
+    #[must_use]
+    pub const fn max_body_size(mut self, size: usize) -> Self {
         self.max_body_size = size;
         self
     }
@@ -210,6 +213,7 @@ where
     ///
     /// This overrides the default provider (which uses `aws-lc-rs` with customized Kex and AEAD).
     #[cfg(feature = "tls")]
+    #[must_use]
     pub fn crypto_provider(mut self, provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
         self.custom_crypto_provider = Some(provider);
         self
@@ -219,6 +223,10 @@ where
     ///
     /// # Arguments
     /// - `http_addr`: The address to bind (e.g., `"0.0.0.0:80"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if parsing the bind address fails or the server fails to run.
     pub async fn start_http(self, http_addr: &str) -> Result<(), std::io::Error> {
         let addr: std::net::SocketAddr = http_addr
             .parse()
@@ -234,15 +242,19 @@ where
     /// without relying on `cert-gen` or Let's Encrypt automation.
     ///
     /// # Arguments
-    /// - `https_addr`: The address to bind for TLS (e.g., `"0.0.0.0:443"`).
+    /// - `tls_addr`: The address to bind for TLS (e.g., `"0.0.0.0:443"`).
     /// - `config`: A configured `rustls::ServerConfig`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if parsing the bind address fails or the server fails to run.
     #[cfg(feature = "tls")]
     pub async fn start_https_with_config(
         self,
-        https_addr: &str,
+        tls_addr: &str,
         config: rustls::ServerConfig,
     ) -> Result<(), std::io::Error> {
-        let addr: std::net::SocketAddr = https_addr
+        let addr: std::net::SocketAddr = tls_addr
             .parse()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let config = Arc::new(config);
@@ -258,15 +270,19 @@ where
     ///
     /// This provides advanced control for users who want to configure TLS themselves,
     /// without relying on `cert-gen` or Let's Encrypt automation. Both listeners will bind
-    /// to the provided `https_addr` (TCP for HTTPS and UDP for HTTP/3).
+    /// to the provided `tls_addr` (TCP for HTTPS and UDP for HTTP/3).
     ///
     /// # Arguments
-    /// - `https_addr`: The address to bind for TCP and UDP (e.g., `"0.0.0.0:443"`).
+    /// - `tls_addr`: The address to bind for TCP and UDP (e.g., `"0.0.0.0:443"`).
     /// - `config`: A configured `rustls::ServerConfig`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if FIPS compliance enforcement, binding, or server initialization fails.
     #[cfg(all(feature = "tls", feature = "http3"))]
     pub async fn start_https_and_h3_with_config(
         self,
-        https_addr: &str,
+        tls_addr: &str,
         mut config: rustls::ServerConfig,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         enforce_fips_compliance()?;
@@ -277,9 +293,27 @@ where
 
         // Start HTTP/3 QUIC Server
         let quic_tls = s2n_quic::provider::tls::rustls::Server::from(config.clone());
+        let quic_limits = s2n_quic::provider::limits::Limits::new()
+            // 1 MB flow-control windows match H/2 settings and saturate LAN pipes.
+            .with_data_window(1_048_576)?
+            .with_bidirectional_local_data_window(1_048_576)?
+            .with_bidirectional_remote_data_window(1_048_576)?
+            // Hint: loopback RTT is ~0.05 ms; default (333 ms) causes over-cautious slow-start.
+            .with_initial_round_trip_time(Duration::from_micros(500))?
+            // More simultaneous streams per connection.
+            .with_max_open_remote_bidirectional_streams(4096)?
+            // Keep ACK overhead low: ACK every 4th packet (default is every 2nd).
+            .with_ack_elicitation_interval(4)?
+            // Disable active migration for server-side benchmarks (saves state tracking).
+            .with_active_connection_migration(false)?
+            // Reduce connection-ID slots (fewer is fine for 0-RTT / stationary peers).
+            .with_max_active_connection_ids(2)?
+            // Aggressive handshake timeout: reject slow clients quickly.
+            .with_max_handshake_duration(Duration::from_secs(5))?;
         let quic_server = s2n_quic::Server::builder()
             .with_tls(quic_tls)?
-            .with_io(https_addr)?
+            .with_limits(quic_limits)?
+            .with_io(tls_addr)?
             .start()?;
 
         let server_h3 = Self {
@@ -288,12 +322,12 @@ where
             #[cfg(feature = "tls")]
             custom_crypto_provider: self.custom_crypto_provider.clone(),
         };
-        let _h3_handle = tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             let _ = server_h3.serve_h3(quic_server).await;
-        });
+        }));
 
         // Start HTTPS Server
-        let addr: std::net::SocketAddr = https_addr
+        let addr: std::net::SocketAddr = tls_addr
             .parse()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let tls_acceptor = TlsAcceptor::from(config);
@@ -312,16 +346,16 @@ where
     /// pre-loaded PEM certificate and key strings.
     ///
     /// This is a convenience wrapper that sets up:
-    /// - **HTTP → HTTPS redirect** on `http_addr` (if provided), with ACME HTTP-01
+    /// - **HTTP → HTTPS redirect** on `cleartext_addr` (if provided), with ACME HTTP-01
     ///   challenge pass-through so Let's Encrypt can validate the domain even while
     ///   this server is running.
-    /// - **HTTP/3** (QUIC) on `https_addr` (if the `http3` feature is enabled).
-    /// - **HTTPS** (HTTP/1.1 + HTTP/2 over TLS) on `https_addr`, which blocks
+    /// - **HTTP/3** (QUIC) on `tls_addr` (if the `http3` feature is enabled).
+    /// - **HTTPS** (HTTP/1.1 + HTTP/2 over TLS) on `tls_addr`, which blocks
     ///   the current task.
     ///
     /// # Arguments
-    /// - `https_addr`: The address to bind for TLS (e.g., `"0.0.0.0:443"`).
-    /// - `http_addr`: Optional plaintext HTTP address for the redirect listener
+    /// - `tls_addr`: The address to bind for TLS (e.g., `"0.0.0.0:443"`).
+    /// - `cleartext_addr`: Optional plaintext HTTP address for the redirect listener
     ///   (e.g., `Some("0.0.0.0:80")`). Pass `None` if you manage HTTP elsewhere.
     /// - `cert_pem`: PEM-encoded certificate chain (leaf + intermediates).
     /// - `key_pem`: PEM-encoded ECDSA or RSA private key.
@@ -331,12 +365,12 @@ where
     #[cfg(feature = "cert-gen")]
     pub async fn start_all(
         self,
-        https_addr: &str,
-        http_addr: Option<&str>,
+        tls_addr: &str,
+        cleartext_addr: Option<&str>,
         cert_pem: String,
         key_pem: String,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.start_all_inner(https_addr, http_addr, cert_pem, key_pem).await
+        self.start_all_inner(tls_addr, cleartext_addr, cert_pem, key_pem).await
     }
 
     /// Starts the server with **automatic Let's Encrypt certificate management**.
@@ -390,9 +424,32 @@ where
     ///             )
     ///             .await?;
     ///     }
-    ///     Ok(())
-    /// }
-    /// ```
+    /// Starts the server with **automatic Let's Encrypt certificate management**.
+    ///
+    /// This is the simplest way to deploy a production HTTPS server with Tachyon.
+    /// It combines [`AcmeManager`] (certificate issuance and renewal) with [`start_all`]
+    /// (multi-protocol serving) into a single call.
+    ///
+    /// # What this does
+    ///
+    /// 1. Creates an [`AcmeManager`] for the given `domains` and `email`.
+    /// 2. Starts the ACME background renewal loop.
+    /// 3. Binds an HTTP listener on `cleartext_addr` that:
+    ///    - Serves ACME HTTP-01 challenge responses (required for cert issuance).
+    ///    - Redirects all other requests to HTTPS with `308 Permanent Redirect`.
+    /// 4. Once the first certificate is ready, starts the TLS listener.
+    /// 5. Optionally starts HTTP/3 QUIC listener (if the `http3` feature is enabled).
+    ///
+    /// # Arguments
+    /// - `tls_addr`: Address to bind for HTTPS (e.g., `"0.0.0.0:443"`).
+    /// - `cleartext_addr`: Address to bind for HTTP and ACME challenges (e.g., `"0.0.0.0:80"`).
+    ///   **Port 80 must be publicly reachable** for Let's Encrypt HTTP-01 challenges to work.
+    /// - `domains`: Domain names to include in the certificate (must all resolve to this server).
+    /// - `email`: Contact email for Let's Encrypt account registration and expiry notices.
+    /// - `cache_dir`: Directory to store credentials and the certificate on disk.
+    ///   Must be writable. Survives server restarts — this prevents hitting rate limits.
+    /// - `staging`: If `true`, uses the Let's Encrypt **staging** environment.
+    ///   Recommended for testing; staging issues untrusted certs but has much higher rate limits.
     ///
     /// # Errors
     /// Returns an error if:
@@ -405,15 +462,15 @@ where
     #[cfg(feature = "lets-encrypt")]
     pub async fn serve_all_acme(
         self,
-        https_addr: &str,
-        http_addr: &str,
+        tls_addr: &str,
+        cleartext_addr: &str,
         domains: Vec<String>,
         email: String,
         cache_dir: impl Into<std::path::PathBuf>,
         staging: bool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        enforce_fips_compliance()?;
         use crate::tls::acme::AcmeManager;
+        enforce_fips_compliance()?;
 
         let acme = AcmeManager::new(cache_dir, domains, email, staging);
         let resolver = acme.resolver();
@@ -451,24 +508,33 @@ where
         let tls_config = Arc::new(tls_config);
         let tls_acceptor = TlsAcceptor::from(tls_config.clone());
 
-        let https_port = parse_port(https_addr, 443);
+        let https_port = parse_port(tls_addr, 443);
 
         // Start the HTTP listener (ACME challenges + redirect).
-        let http_listener = TcpListener::bind(http_addr).await?;
-        let _http_handle = {
-            let acceptor = tls_acceptor.clone();
-            tokio::spawn(async move {
-                serve_http_redirect_and_challenges(http_listener, https_port, acceptor).await;
-            })
-        };
+        let http_listener = TcpListener::bind(cleartext_addr).await?;
+        let acceptor = tls_acceptor.clone();
+        drop(tokio::spawn(async move {
+            serve_http_redirect_and_challenges(http_listener, https_port, acceptor).await;
+        }));
 
         // Start HTTP/3 QUIC Server (if the feature is enabled).
         #[cfg(feature = "http3")]
         {
             let quic_tls = s2n_quic::provider::tls::rustls::Server::from(tls_config);
+            let quic_limits = s2n_quic::provider::limits::Limits::new()
+                .with_data_window(1_048_576)?
+                .with_bidirectional_local_data_window(1_048_576)?
+                .with_bidirectional_remote_data_window(1_048_576)?
+                .with_initial_round_trip_time(Duration::from_micros(500))?
+                .with_max_open_remote_bidirectional_streams(4096)?
+                .with_ack_elicitation_interval(4)?
+                .with_active_connection_migration(false)?
+                .with_max_active_connection_ids(2)?
+                .with_max_handshake_duration(Duration::from_secs(5))?;
             let quic_server = s2n_quic::Server::builder()
                 .with_tls(quic_tls)?
-                .with_io(https_addr)?
+                .with_limits(quic_limits)?
+                .with_io(tls_addr)?
                 .start()?;
 
             let server_h3 = Self {
@@ -476,13 +542,13 @@ where
                 max_body_size: self.max_body_size,
                 custom_crypto_provider: self.custom_crypto_provider.clone(),
             };
-            let _h3_handle = tokio::spawn(async move {
+            drop(tokio::spawn(async move {
                 let _ = server_h3.serve_h3(quic_server).await;
-            });
+            }));
         }
 
         // Bind the HTTPS listener and serve (blocks the calling task).
-        let addr: std::net::SocketAddr = https_addr
+        let addr: std::net::SocketAddr = tls_addr
             .parse()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let tls_acceptor = Arc::new(tls_acceptor);
@@ -497,21 +563,24 @@ where
     }
 
     /// Internal: shared setup logic for `start_all`.
+    ///
+    /// # Errors
+    /// Returns an error if address binding, TLS configuration, or certificate parsing fails.
     #[cfg(feature = "cert-gen")]
     async fn start_all_inner(
         self,
-        https_addr: &str,
-        http_addr: Option<&str>,
+        tls_addr: &str,
+        cleartext_addr: Option<&str>,
         cert_pem: String,
         key_pem: String,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        enforce_fips_compliance()?;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use rustls_pemfile::{certs, private_key};
+        enforce_fips_compliance()?;
 
         let mut cert_reader = std::io::BufReader::new(cert_pem.as_bytes());
         let cert_chain: Vec<CertificateDer<'static>> =
-            certs(&mut cert_reader).filter_map(|r| r.ok()).collect();
+            certs(&mut cert_reader).filter_map(std::result::Result::ok).collect();
 
         let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
         let key_der: PrivateKeyDer<'static> = private_key(&mut key_reader)
@@ -559,25 +628,35 @@ where
 
         let tls_config = Arc::new(tls_config);
         let tls_acceptor = TlsAcceptor::from(tls_config.clone());
-        let https_port = parse_port(https_addr, 443);
+        let https_port = parse_port(tls_addr, 443);
 
         // Start the HTTP redirect + ACME challenge listener.
-        if let Some(http_addr) = http_addr {
-            let http_listener = TcpListener::bind(http_addr).await?;
+        if let Some(cleartext_addr) = cleartext_addr {
+            let http_listener = TcpListener::bind(cleartext_addr).await?;
             let acceptor = tls_acceptor.clone();
-            let _http_handle = tokio::spawn(async move {
+            drop(tokio::spawn(async move {
                 serve_http_redirect_and_challenges(http_listener, https_port, acceptor).await;
-            });
+            }));
         }
 
         // Start HTTP/3 QUIC Server (if the feature is enabled).
         #[cfg(feature = "http3")]
         {
             let quic_tls = s2n_quic::provider::tls::rustls::Server::from(tls_config);
-
+            let quic_limits = s2n_quic::provider::limits::Limits::new()
+                .with_data_window(1_048_576)?
+                .with_bidirectional_local_data_window(1_048_576)?
+                .with_bidirectional_remote_data_window(1_048_576)?
+                .with_initial_round_trip_time(Duration::from_micros(500))?
+                .with_max_open_remote_bidirectional_streams(4096)?
+                .with_ack_elicitation_interval(4)?
+                .with_active_connection_migration(false)?
+                .with_max_active_connection_ids(2)?
+                .with_max_handshake_duration(Duration::from_secs(5))?;
             let quic_server = s2n_quic::Server::builder()
                 .with_tls(quic_tls)?
-                .with_io(https_addr)?
+                .with_limits(quic_limits)?
+                .with_io(tls_addr)?
                 .start()?;
 
             let server_h3 = Self {
@@ -585,13 +664,13 @@ where
                 max_body_size: self.max_body_size,
                 custom_crypto_provider: self.custom_crypto_provider.clone(),
             };
-            let _h3_handle = tokio::spawn(async move {
+            drop(tokio::spawn(async move {
                 let _ = server_h3.serve_h3(quic_server).await;
-            });
+            }));
         }
 
         // Start the HTTPS listener (blocks this task).
-        let addr: std::net::SocketAddr = https_addr
+        let addr: std::net::SocketAddr = tls_addr
             .parse()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let tls_acceptor = Arc::new(tls_acceptor);
@@ -607,64 +686,64 @@ where
 
     #[cfg(feature = "tls")]
     fn get_crypto_provider(&self) -> Arc<rustls::crypto::CryptoProvider> {
-        if let Some(ref custom) = self.custom_crypto_provider {
-            custom.clone()
-        } else {
-            // Construct our specialized default provider with custom kx_groups and cipher suites order
-            static DEFAULT_PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> = std::sync::OnceLock::new();
-            DEFAULT_PROVIDER.get_or_init(|| {
-                let kx_groups = vec![
-                    rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
-                    rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768,
-                    rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
-                    rustls::crypto::aws_lc_rs::kx_group::MLKEM768,
-                    rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
-                    rustls::crypto::aws_lc_rs::kx_group::X25519,
-                    rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
-                ];
+        self.custom_crypto_provider.as_ref().map_or_else(
+            || {
+                // Construct our specialized default provider with custom kx_groups and cipher suites order
+                static DEFAULT_PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> = std::sync::OnceLock::new();
+                DEFAULT_PROVIDER.get_or_init(|| {
+                    let kx_groups = vec![
+                        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+                        rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768,
+                        rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
+                        rustls::crypto::aws_lc_rs::kx_group::MLKEM768,
+                        rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+                        rustls::crypto::aws_lc_rs::kx_group::X25519,
+                        rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+                    ];
 
-                let cipher_suites = if cfg!(feature = "tls1.3-only") {
-                    vec![
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
-                    ]
-                } else {
-                    vec![
-                        // TLS 1.3
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
-                        // TLS 1.2
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-                    ]
-                };
+                    let cipher_suites = if cfg!(feature = "tls1.3-only") {
+                        vec![
+                            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+                            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+                            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                        ]
+                    } else {
+                        vec![
+                            // TLS 1.3
+                            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+                            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+                            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                            // TLS 1.2
+                            rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                            rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                            rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                            rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+                            rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                            rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                        ]
+                    };
 
-                Arc::new(rustls::crypto::CryptoProvider {
-                    cipher_suites,
-                    kx_groups,
-                    ..rustls::crypto::aws_lc_rs::default_provider()
-                })
-            }).clone()
-        }
+                    Arc::new(rustls::crypto::CryptoProvider {
+                        cipher_suites,
+                        kx_groups,
+                        ..rustls::crypto::aws_lc_rs::default_provider()
+                    })
+                }).clone()
+            },
+            Clone::clone,
+        )
     }
 }
 
 /// Enforces FIPS compliance on the cryptographic module.
 /// If the `fips` feature is enabled and `aws-lc-rs` is not running in FIPS mode,
 /// returns an error to prevent server startup.
-#[allow(dead_code)]
+#[allow(dead_code, clippy::unnecessary_wraps, clippy::missing_const_for_fn)]
 pub(crate) fn enforce_fips_compliance() -> Result<(), std::io::Error> {
     #[cfg(feature = "fips")]
     {
         if let Err(e) = aws_lc_rs::try_fips_mode() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            return Err(std::io::Error::other(
                 format!("FIPS compliance check failed: {e}. Cryptographic backend is not in FIPS mode!"),
             ));
         }
@@ -713,7 +792,7 @@ pub async fn serve_http_redirect_and_challenges(
         let io = hyper_util::rt::TokioIo::new(stream);
         let builder = builder.clone();
 
-        let _handle = tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             let _ = builder
                 .serve_connection(
                     io,
@@ -723,8 +802,8 @@ pub async fn serve_http_redirect_and_challenges(
                         async move {
                             // Serve ACME HTTP-01 challenge response.
                             #[cfg(feature = "lets-encrypt")]
-                            if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
-                                if let Some(key_auth) = crate::tls::acme::get_challenge(token) {
+                            if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/")
+                                && let Some(key_auth) = crate::tls::acme::get_challenge(token) {
                                     let resp = Response::builder()
                                         .status(200)
                                         .header("content-type", "text/plain")
@@ -732,7 +811,6 @@ pub async fn serve_http_redirect_and_challenges(
                                         .unwrap_or_else(|_| Response::new(Body::empty()));
                                     return Ok::<_, std::convert::Infallible>(resp);
                                 }
-                            }
 
                             // 308 Permanent Redirect to HTTPS (preserves method).
                             let host = req
@@ -749,8 +827,7 @@ pub async fn serve_http_redirect_and_challenges(
                             let path_and_query = req
                                 .uri()
                                 .path_and_query()
-                                .map(|pq| pq.as_str())
-                                .unwrap_or("/");
+                                .map_or("/", hyper::http::uri::PathAndQuery::as_str);
                             let location =
                                 format!("https://{host_no_port}{port_suffix}{path_and_query}");
 
@@ -764,6 +841,6 @@ pub async fn serve_http_redirect_and_challenges(
                     }),
                 )
                 .await;
-        });
+        }));
     }
 }

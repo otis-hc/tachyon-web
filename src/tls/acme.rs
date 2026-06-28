@@ -70,6 +70,7 @@ pub fn unregister_challenge(token: &str) {
 /// Returns `Some(key_authorization)` if the token is active, or `None` otherwise.
 /// Callers on the hot HTTP path acquire only a read lock.
 #[inline]
+#[must_use]
 pub fn get_challenge(token: &str) -> Option<String> {
     challenges().read().ok().and_then(|map| map.get(token).cloned())
 }
@@ -96,7 +97,8 @@ impl AcmeResolver {
     ///
     /// The resolver will return `None` from [`ResolvesServerCert::resolve`] until
     /// [`update_cert`][Self::update_cert] is called with a valid certificate.
-    pub fn new() -> Self {
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             current_key: RwLock::new(None),
         }
@@ -332,9 +334,9 @@ impl AcmeManager {
     /// # Panics
     /// Never panics. All errors are logged via [`tracing`].
     pub fn start(self: Arc<Self>) {
-        let _ = tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             self.run_loop().await;
-        });
+        }));
     }
 
     /// Internal background loop. Runs forever with controlled sleep intervals.
@@ -362,7 +364,7 @@ impl AcmeManager {
                 match self.provision_cert().await {
                     Ok((certs, key)) => {
                         info!("[acme] Successfully provisioned new certificate from Let's Encrypt");
-                        match self.build_certified_key(certs, key) {
+                        match Self::build_certified_key(certs, key) {
                             Ok(certified_key) => {
                                 self.resolver.update_cert(certified_key);
                                 backoff = BACKOFF_INITIAL; // success — reset backoff
@@ -390,12 +392,11 @@ impl AcmeManager {
     /// `Ok(false)` if the certificate is missing or about to expire,
     /// or `Err` if reading/parsing failed with an unexpected error.
     fn load_and_activate_cached_cert(&self) -> Result<bool, AcmeError> {
-        let (certs, key) = match self.load_cached_certs_and_key() {
-            Ok(pair) => pair,
-            Err(_) => return Ok(false), // Cache miss — silently request provisioning.
+        let Ok((certs, key)) = self.load_cached_certs_and_key() else {
+            return Ok(false); // Cache miss — silently request provisioning.
         };
 
-        let Some(expiry) = self.check_cert_expiry(&certs) else {
+        let Some(expiry) = Self::check_cert_expiry(&certs) else {
             return Ok(false);
         };
 
@@ -415,13 +416,13 @@ impl AcmeManager {
             time_remaining.as_secs_f64() / 86400.0
         );
 
-        let certified_key = self.build_certified_key(certs, key)?;
+        let certified_key = Self::build_certified_key(certs, key)?;
         self.resolver.update_cert(certified_key);
         Ok(true)
     }
 
     /// Parses the `notAfter` field from the first DER certificate in the chain.
-    fn check_cert_expiry(&self, certs: &[CertificateDer<'static>]) -> Option<SystemTime> {
+    fn check_cert_expiry(certs: &[CertificateDer<'static>]) -> Option<SystemTime> {
         let first = certs.first()?;
         let (_, cert) = parse_x509_certificate(first.as_ref())
             .map_err(|e| warn!("[acme] Failed to parse cached certificate: {e}"))
@@ -442,7 +443,7 @@ impl AcmeManager {
 
         let mut cert_reader = std::io::BufReader::new(cert_pem.as_bytes());
         let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-            .filter_map(|r| r.ok())
+            .filter_map(std::result::Result::ok)
             .collect();
 
         let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
@@ -465,7 +466,6 @@ impl AcmeManager {
 
     /// Constructs a `rustls` [`CertifiedKey`] from DER-encoded certificates and a private key.
     fn build_certified_key(
-        &self,
         certs: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<CertifiedKey, AcmeError> {
@@ -514,8 +514,7 @@ impl AcmeManager {
                 let mut auth = auth_res?;
                 let mut challenge = auth
                     .challenge(ChallengeType::Http01)
-                    .ok_or_else(|| AcmeError::Io(std::io::Error::new(
-                        std::io::ErrorKind::Other,
+                    .ok_or_else(|| AcmeError::Io(std::io::Error::other(
                         "No HTTP-01 challenge offered by CA — ensure port 80 is reachable",
                     )))?;
 
@@ -562,7 +561,7 @@ impl AcmeManager {
         // 9. Parse PEM → DER for immediate use in rustls.
         let mut cert_reader = std::io::BufReader::new(cert_chain_pem.as_bytes());
         let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-            .filter_map(|r| r.ok())
+            .filter_map(std::result::Result::ok)
             .collect();
 
         let mut key_reader = std::io::BufReader::new(private_key_pem.as_bytes());
@@ -605,7 +604,7 @@ impl AcmeManager {
 
         // Create a new ACME account.
         info!("[acme] Registering new ACME account with Let's Encrypt ({env_suffix})");
-        let contact = vec![format!("mailto:{}", self.email)];
+        let contact = [format!("mailto:{}", self.email)];
         let contact_refs: Vec<&str> = contact.iter().map(String::as_str).collect();
         let builder = Account::builder()?;
         let (account, creds) = builder

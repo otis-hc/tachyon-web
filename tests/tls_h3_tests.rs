@@ -1,5 +1,13 @@
-#![allow(missing_docs)]
-#![allow(clippy::unwrap_used)]
+#![allow(
+    missing_docs,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::uninlined_format_args,
+    clippy::items_after_statements,
+    clippy::use_self,
+    clippy::semicolon_if_nothing_returned,
+    clippy::similar_names
+)]
 #![cfg(all(feature = "tls", feature = "http3"))]
 
 use reqwest::{Client, Version};
@@ -25,7 +33,7 @@ async fn test_server_https_and_h3() {
     let compiled = app.compile().expect("compile router");
 
     // Generate self signed cert
-    let certs = generate_self_signed_cert(vec!["localhost".to_string(), "127.0.0.1".to_string()]);
+    let certs = generate_self_signed_cert(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
 
     // Find a free port before starting the unified server
     let https_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind https");

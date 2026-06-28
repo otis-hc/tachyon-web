@@ -3,8 +3,16 @@
 //! These tests spin up real in-process HTTP servers and exercise the framework
 //! through a full network stack using `reqwest`.
 
-#![allow(missing_docs)]
-#![allow(clippy::unwrap_used)]
+#![allow(
+    missing_docs,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::uninlined_format_args,
+    clippy::items_after_statements,
+    clippy::use_self,
+    clippy::semicolon_if_nothing_returned,
+    clippy::similar_names
+)]
 
 use bytes::Bytes;
 use hyper::{Request, StatusCode};

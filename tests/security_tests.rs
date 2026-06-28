@@ -1,5 +1,13 @@
-#![allow(missing_docs)]
-#![allow(clippy::unwrap_used)]
+#![allow(
+    missing_docs,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::uninlined_format_args,
+    clippy::items_after_statements,
+    clippy::use_self,
+    clippy::semicolon_if_nothing_returned,
+    clippy::similar_names
+)]
 #![cfg(feature = "csp")]
 
 use bytes::Bytes;
@@ -113,4 +121,15 @@ async fn test_csp_static_dir_e2e() {
 
     assert_eq!(resp_css.status(), hyper::StatusCode::OK);
     assert!(resp_css.headers().get("Content-Security-Policy").is_none());
+}
+
+#[tokio::test]
+async fn test_csp_does_not_match_custom_tags() {
+    let csp = CspManager::new();
+    let raw_html = b"<html><head><script-custom>alert(1)</script-custom><style-custom>body{}</style-custom></head><body></body></html>";
+    let (mutated_bytes, _header) = csp.inject_dynamic_nonce(raw_html);
+    let mutated_html = String::from_utf8(mutated_bytes.to_vec()).unwrap();
+
+    // Custom tags should NOT have nonce injected
+    assert!(!mutated_html.contains("nonce="));
 }

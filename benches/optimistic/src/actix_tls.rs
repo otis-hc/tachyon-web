@@ -24,7 +24,7 @@ async fn main() -> std::io::Result<()> {
     // Install default crypto provider for rustls
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let certs = tachyon_web::tls::generate_self_signed_cert(vec!["localhost".to_string(), "127.0.0.1".to_string()]);
+    let certs = tachyon_web::tls::generate_self_signed_cert(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
     
     let mut config = rustls::ServerConfig::builder()
         .with_no_client_auth()

@@ -53,7 +53,7 @@ tachyon-web = { path = "../..", features = ["tls", "cert-gen", "http3"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 serde = { version = "1", features = ["derive"] }
 axum = "0.8"
-axum-server = { version = "0.7", features = ["tls-rustls"] }
+axum-server = { version = "0.8", features = ["tls-rustls"] }
 actix-web = { version = "4", features = ["rustls-0_23"] }
 rocket = { version = "0.5", features = ["json"] }
 salvo = { version = "0.93", features = ["rustls", "quinn"] }

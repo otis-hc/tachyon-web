@@ -1,5 +1,13 @@
-#![allow(missing_docs)]
-#![allow(clippy::unwrap_used)]
+#![allow(
+    missing_docs,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::uninlined_format_args,
+    clippy::items_after_statements,
+    clippy::use_self,
+    clippy::semicolon_if_nothing_returned,
+    clippy::similar_names
+)]
 
 use reqwest::Client;
 use std::fs;

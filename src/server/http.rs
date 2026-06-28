@@ -21,9 +21,9 @@ where
     fn execute(&self, fut: F) {
         IS_LOCAL_WORKER.with(|flag| {
             if flag.get() {
-                let _ = tokio::task::spawn_local(fut);
+                drop(tokio::task::spawn_local(fut));
             } else {
-                let _ = tokio::spawn(fut);
+                drop(tokio::spawn(fut));
             }
         });
     }
@@ -38,6 +38,10 @@ where
     /// Uses `hyper::server::conn::http1::Builder` directly — no ALPN negotiation,
     /// no `auto` dispatch overhead. The `Builder` is constructed once and cloned
     /// per connection (cheap: only pointer-sized fields).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if FIPS compliance enforcement fails or the listener encounters an I/O error.
     pub async fn serve_http(self, listener: TcpListener) -> Result<(), std::io::Error> {
         crate::server::enforce_fips_compliance()?;
         let state = Arc::new(self);
@@ -80,15 +84,19 @@ where
 
             IS_LOCAL_WORKER.with(|flag| {
                 if flag.get() {
-                    let _ = tokio::task::spawn_local(serve_fut);
+                    drop(tokio::task::spawn_local(serve_fut));
                 } else {
-                    let _ = tokio::spawn(serve_fut);
+                    drop(tokio::spawn(serve_fut));
                 }
             });
         }
     }
 
     /// Serve HTTP/1.1 and HTTP/2 over TLS (HTTPS) on the given listener and acceptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if FIPS compliance enforcement fails or the listener encounters an I/O error.
     #[cfg(feature = "tls")]
     pub async fn serve_https(
         self,
@@ -116,12 +124,9 @@ where
             let state = state.clone();
 
             let serve_fut = async move {
-                let tls_stream =
-                    match tokio::time::timeout(REQUEST_TIMEOUT, acceptor.accept(tcp_stream))
-                        .await
-                    {
-                        Ok(Ok(s)) => s,
-                        _ => return,
+                let Ok(Ok(tls_stream)) = tokio::time::timeout(REQUEST_TIMEOUT, acceptor.accept(tcp_stream))
+                    .await else {
+                        return;
                     };
 
                 // Inspect TLS connection ALPN before consuming the stream.
@@ -166,15 +171,19 @@ where
 
             IS_LOCAL_WORKER.with(|flag| {
                 if flag.get() {
-                    let _ = tokio::task::spawn_local(serve_fut);
+                    drop(tokio::task::spawn_local(serve_fut));
                 } else {
-                    let _ = tokio::spawn(serve_fut);
+                    drop(tokio::spawn(serve_fut));
                 }
             });
         }
     }
 
     /// Serve HTTP/1.1 and HTTP/2 over TLS (HTTPS) on the given listener with a custom `rustls::ServerConfig`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if FIPS compliance enforcement fails or the listener encounters an I/O error.
     #[cfg(feature = "tls")]
     pub async fn serve_https_config(
         self,

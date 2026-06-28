@@ -35,9 +35,8 @@ impl Default for CacheConfig {
 }
 
 pub(crate) fn guess_mime_type(path: &Path) -> &'static str {
-    let ext = match path.extension().and_then(|s| s.to_str()) {
-        Some(e) => e,
-        None => return "application/octet-stream",
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return "application/octet-stream";
     };
 
     if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
@@ -114,7 +113,7 @@ struct StaticAsset {
     content_gz: Option<Bytes>,
     /// Pre-compressed brotli variant, if available alongside the original file.
     content_br: Option<Bytes>,
-    /// ETag value (hex of xxhash of raw content).
+    /// `ETag` value (hex of xxhash of raw content).
     etag: String,
     headers: hyper::HeaderMap,
 }
@@ -157,7 +156,9 @@ impl ServeDir {
     /// Create a `ServeDir` that reads files from disk on every request.
     pub fn new(path: impl AsRef<Path>) -> Self {
         let base = path.as_ref().to_path_buf();
-        let base = std::fs::canonicalize(&base).unwrap_or(base);
+        let base = std::fs::canonicalize(&base)
+            .or_else(|_| std::env::current_dir().map(|cd| cd.join(&base)))
+            .unwrap_or(base);
         Self {
             base_path: base,
             memory_cache: None,
@@ -171,13 +172,15 @@ impl ServeDir {
     /// Configure in-memory caching behaviour.
     ///
     /// Use this to disable caching entirely (e.g. for development) or to tune RAM limits.
-    pub fn cache(mut self, config: CacheConfig) -> Self {
+    #[must_use]
+    pub const fn cache(mut self, config: CacheConfig) -> Self {
         self.cache_config = config;
         self
     }
 
     /// Serve `index_file` (e.g. `"index.html"`) when a directory or root is requested.
     /// This is equivalent to Nginx's `index` directive.
+    #[must_use]
     pub fn index(mut self, file: impl Into<String>) -> Self {
         self.index_file = Some(file.into());
         self
@@ -185,6 +188,7 @@ impl ServeDir {
 
     /// Auto-compute and attach CSP headers to HTML files.
     #[cfg(feature = "csp")]
+    #[must_use]
     pub fn with_csp(mut self, csp_manager: crate::security::csp::CspManager) -> Self {
         self.csp_manager = Some(csp_manager);
         self
@@ -194,6 +198,10 @@ impl ServeDir {
     ///
     /// After this call, every request is served from `Arc<Bytes>` with **zero disk I/O**.
     /// Set `cache_config.enabled = false` to skip preloading and serve directly from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `std::io::Error` if reading files or directories from disk fails.
     pub async fn preload(mut self) -> std::io::Result<Self> {
         if !self.cache_config.enabled {
             return Ok(self);
@@ -249,7 +257,7 @@ impl ServeDir {
             }
 
             let meta = fs::metadata(&path).await?;
-            if meta.len() as usize > max_file_bytes {
+            if usize::try_from(meta.len()).unwrap_or(usize::MAX) > max_file_bytes {
                 tracing::debug!(
                     "Skipping cache for large file: {} ({} bytes)",
                     path.display(), meta.len()
@@ -314,7 +322,7 @@ impl ServeDir {
     }
 }
 
-/// Produce a lightweight ETag string from content: `"<len>-<first8hex>"`.
+/// Produce a lightweight `ETag` string from content: `"<len>-<first8hex>"`.
 /// No crypto, no allocation-heavy hashing — pure arithmetic on existing bytes.
 #[inline]
 fn make_etag(content: &[u8]) -> String {
@@ -332,23 +340,31 @@ fn make_etag(content: &[u8]) -> String {
 }
 
 impl ServeDir {
-    /// Serve a request; convenience wrapper with no encoding negotiation or ETag checking.
+    /// Serve a request; convenience wrapper with no encoding negotiation or `ETag` checking.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `StatusCode` (like `404 Not Found` or `403 Forbidden`) if serving fails.
     pub async fn handle_request(&self, req_path: &str) -> Result<Response<Body>, StatusCode> {
         self.handle_request_with_encoding(req_path, "", "").await
     }
 
-    /// Full request handler with content-encoding negotiation and ETag 304 support.
+    /// Full request handler with content-encoding negotiation and `ETag` 304 support.
     ///
-    /// `accept_encoding` — value of the request's `Accept-Encoding` header (empty if absent).\n    /// `if_none_match` — value of `If-None-Match` for ETag 304 short-circuit.
+    /// `accept_encoding` — value of the request's `Accept-Encoding` header (empty if absent).
+    /// `if_none_match` — value of `If-None-Match` for `ETag` 304 short-circuit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `StatusCode` if percent decoding fails, traversal is detected, or the file cannot be served.
     pub async fn handle_request_with_encoding(
         &self,
         req_path: &str,
         accept_encoding: &str,
         if_none_match: &str,
     ) -> Result<Response<Body>, StatusCode> {
-        let decoded = match crate::routing::percent_decode(req_path) {
-            Some(d) => d,
-            None => return Err(StatusCode::BAD_REQUEST),
+        let Some(decoded) = crate::routing::percent_decode(req_path) else {
+            return Err(StatusCode::BAD_REQUEST);
         };
         let req_clean = decoded.trim_start_matches('/');
 
@@ -383,11 +399,9 @@ impl ServeDir {
             // Content-negotiation: prefer br > gz > identity.
             let (body_bytes, encoding) =
                 if !accept_encoding.is_empty() && accept_encoding.contains("br") {
-                    asset.content_br.as_ref().map(|b| (b.clone(), Some("br")))
-                        .unwrap_or_else(|| (asset.content.clone(), None))
+                    asset.content_br.as_ref().map_or_else(|| (asset.content.clone(), None), |b| (b.clone(), Some("br")))
                 } else if !accept_encoding.is_empty() && accept_encoding.contains("gzip") {
-                    asset.content_gz.as_ref().map(|b| (b.clone(), Some("gzip")))
-                        .unwrap_or_else(|| (asset.content.clone(), None))
+                    asset.content_gz.as_ref().map_or_else(|| (asset.content.clone(), None), |b| (b.clone(), Some("gzip")))
                 } else {
                     (asset.content.clone(), None)
                 };
@@ -408,9 +422,8 @@ impl ServeDir {
 
         // ── 2. Dynamic disk mode with path-traversal hardening ───────────────
         let candidate = self.base_path.join(resolved);
-        let canonical = match fs::canonicalize(&candidate).await {
-            Ok(c) => c,
-            Err(_) => return Err(StatusCode::NOT_FOUND),
+        let Ok(canonical) = fs::canonicalize(&candidate).await else {
+            return Err(StatusCode::NOT_FOUND);
         };
 
         if !is_safe_path(&self.base_path, &canonical) {
@@ -422,9 +435,8 @@ impl ServeDir {
             return Err(StatusCode::FORBIDDEN);
         }
 
-        let meta = match fs::metadata(&canonical).await {
-            Ok(m) => m,
-            Err(_) => return Err(StatusCode::NOT_FOUND),
+        let Ok(meta) = fs::metadata(&canonical).await else {
+            return Err(StatusCode::NOT_FOUND);
         };
 
         if !meta.is_file() {
@@ -472,6 +484,7 @@ impl ServeDir {
     ///
     /// The path to serve is taken from the `{path}` or `{*path}` matchit capture.
     /// This is used internally by `Router::serve_static` — you rarely need this directly.
+    #[must_use]
     pub fn into_method_router<S>(self) -> crate::routing::MethodRouter<S>
     where
         S: Clone + Send + Sync + 'static,
@@ -486,15 +499,13 @@ impl ServeDir {
                     .extensions()
                     .get::<crate::routing::extract::PathParams>();
 
-                let file_path = if let Some(p) = path_ext {
-                    if let Some((_, v)) = p.0.iter().find(|(k, _)| k == "path" || k == "*path") {
-                        v.as_str()
-                    } else {
-                        req.uri().path()
-                    }
-                } else {
-                    req.uri().path()
-                };
+                let file_path = path_ext
+                    .and_then(|p| {
+                        p.0.iter()
+                            .find(|(k, _)| *k == "path" || *k == "*path")
+                            .map(|(_, v)| v.as_str())
+                    })
+                    .unwrap_or_else(|| req.uri().path());
 
                 // Extract encoding negotiation headers before calling the handler.
                 let accept_enc = req
@@ -657,7 +668,7 @@ mod tests {
 
         for (filename, expected) in cases {
             let path = Path::new(filename);
-            assert_eq!(guess_mime_type(path), expected, "failed on {}", filename);
+            assert_eq!(guess_mime_type(path), expected, "failed on {filename}");
         }
     }
 

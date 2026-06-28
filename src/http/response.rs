@@ -26,22 +26,23 @@ pub enum Body {
 impl std::fmt::Debug for Body {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Body::Full(full) => f.debug_tuple("Full").field(full).finish(),
-            Body::Empty => f.write_str("Empty"),
-            Body::Stream(_) => f.debug_tuple("Stream").field(&"<stream>").finish(),
+            Self::Full(full) => f.debug_tuple("Full").field(full).finish(),
+            Self::Empty => f.write_str("Empty"),
+            Self::Stream(_) => f.debug_tuple("Stream").field(&"<stream>").finish(),
         }
     }
 }
 
 impl Body {
     /// Create a new empty body.
-    pub fn empty() -> Self {
-        Body::Empty
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self::Empty
     }
 
     /// Create a new body from a single chunk of bytes.
     pub fn full(bytes: Bytes) -> Self {
-        Body::Full(Full::new(bytes))
+        Self::Full(Full::new(bytes))
     }
 
     /// Create a streaming body from an implementation.
@@ -50,7 +51,7 @@ impl Body {
         B: HyperBody<Data = Bytes> + Send + Sync + 'static,
         B::Error: Into<crate::http::error::Error>,
     {
-        Body::Stream(BoxBody::new(body.map_err(|e| e.into())))
+        Self::Stream(BoxBody::new(body.map_err(std::convert::Into::into)))
     }
 }
 
@@ -63,7 +64,7 @@ impl HyperBody for Body {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         match self.get_mut() {
-            Body::Full(full) => match Pin::new(full).poll_frame(cx) {
+            Self::Full(full) => match Pin::new(full).poll_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
                 Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(
                     crate::http::error::Error::Internal(e.to_string()),
@@ -71,24 +72,24 @@ impl HyperBody for Body {
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             },
-            Body::Empty => Poll::Ready(None),
-            Body::Stream(stream) => Pin::new(stream).poll_frame(cx),
+            Self::Empty => Poll::Ready(None),
+            Self::Stream(stream) => Pin::new(stream).poll_frame(cx),
         }
     }
 
     fn is_end_stream(&self) -> bool {
         match self {
-            Body::Full(full) => full.is_end_stream(),
-            Body::Empty => true,
-            Body::Stream(stream) => stream.is_end_stream(),
+            Self::Full(full) => full.is_end_stream(),
+            Self::Empty => true,
+            Self::Stream(stream) => stream.is_end_stream(),
         }
     }
 
     fn size_hint(&self) -> SizeHint {
         match self {
-            Body::Full(full) => full.size_hint(),
-            Body::Empty => SizeHint::with_exact(0),
-            Body::Stream(stream) => stream.size_hint(),
+            Self::Full(full) => full.size_hint(),
+            Self::Empty => SizeHint::with_exact(0),
+            Self::Stream(stream) => stream.size_hint(),
         }
     }
 }
@@ -342,6 +343,7 @@ pub struct Redirect {
 
 impl Redirect {
     /// Create a `303 See Other` redirect to the given URI.
+    #[must_use]
     pub fn to(uri: &str) -> Self {
         Self {
             status_code: StatusCode::SEE_OTHER,
@@ -350,6 +352,7 @@ impl Redirect {
     }
 
     /// Create a `307 Temporary Redirect` redirect to the given URI.
+    #[must_use]
     pub fn temporary(uri: &str) -> Self {
         Self {
             status_code: StatusCode::TEMPORARY_REDIRECT,
@@ -358,6 +361,7 @@ impl Redirect {
     }
 
     /// Create a `308 Permanent Redirect` redirect to the given URI.
+    #[must_use]
     pub fn permanent(uri: &str) -> Self {
         Self {
             status_code: StatusCode::PERMANENT_REDIRECT,
@@ -386,12 +390,12 @@ mod tests {
     #[test]
     fn test_body_debug_and_size_hint() {
         let b1 = Body::empty();
-        assert!(format!("{:?}", b1).contains("Empty"));
+        assert!(format!("{b1:?}").contains("Empty"));
         assert!(b1.is_end_stream());
         assert_eq!(b1.size_hint().exact(), Some(0));
 
         let b2 = Body::full(Bytes::from("test"));
-        assert!(format!("{:?}", b2).contains("Full"));
+        assert!(format!("{b2:?}").contains("Full"));
         assert!(!b2.is_end_stream());
         assert_eq!(b2.size_hint().exact(), Some(4));
 
@@ -400,7 +404,7 @@ mod tests {
                 .map_err(|e| crate::http::error::Error::Internal(e.to_string())),
         );
         let b3 = Body::Stream(stream_body);
-        assert!(format!("{:?}", b3).contains("Stream"));
+        assert!(format!("{b3:?}").contains("Stream"));
         assert!(b3.is_end_stream());
         assert_eq!(b3.size_hint().exact(), Some(0));
     }

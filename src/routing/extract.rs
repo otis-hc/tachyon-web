@@ -25,6 +25,10 @@ pub trait FromRequestParts<S>: Sized + Send {
     type Rejection: crate::http::response::IntoResponse + Send + 'static;
 
     /// Extract this type from the request parts and state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if the extraction from the request parts fails.
     fn from_request_parts(
         parts: &mut hyper::http::request::Parts,
         state: &S,
@@ -37,6 +41,10 @@ pub trait FromRequest<S>: Sized + Send {
     type Rejection: crate::http::response::IntoResponse + Send + 'static;
 
     /// Extract this type from the request and state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if the extraction from the request body/parts fails.
     fn from_request(req: hyper::Request<Bytes>, state: &S) -> Result<Self, Self::Rejection>;
 }
 
@@ -66,7 +74,7 @@ where
         _parts: &mut hyper::http::request::Parts,
         state: &S,
     ) -> Result<Self, Self::Rejection> {
-        Ok(State(T::from_ref(state)))
+        Ok(Self(T::from_ref(state)))
     }
 }
 
@@ -306,11 +314,12 @@ impl<'de> Iterator for QueryIter<'de> {
         }
 
         let pair_bytes = pair_str.as_bytes();
-        let (key_raw, val_raw) = if let Some(eq_idx) = pair_bytes.iter().position(|&b| b == b'=') {
-            (&pair_str[..eq_idx], &pair_str[eq_idx + 1..])
-        } else {
-            (pair_str, "")
-        };
+        let (key_raw, val_raw) = pair_bytes
+            .iter()
+            .position(|&b| b == b'=')
+            .map_or((pair_str, ""), |eq_idx| {
+                (&pair_str[..eq_idx], &pair_str[eq_idx + 1..])
+            });
 
         let key = decode_query_param(key_raw);
         let val = decode_query_param(val_raw);
@@ -349,9 +358,7 @@ fn decode_query_param(s: &str) -> std::borrow::Cow<'_, str> {
             }
         }
     }
-    String::from_utf8(decoded)
-        .map(std::borrow::Cow::Owned)
-        .unwrap_or_else(|_| std::borrow::Cow::Borrowed(s))
+    String::from_utf8(decoded).map_or_else(|_| std::borrow::Cow::Borrowed(s), std::borrow::Cow::Owned)
 }
 
 /// Extractor for URI path parameters.
@@ -527,7 +534,7 @@ impl<S> FromRequest<S> for String {
 
     fn from_request(req: hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
         let body = req.into_body();
-        String::from_utf8(Vec::from(body)).map_err(|e| Error::Rejection {
+        Self::from_utf8(Vec::from(body)).map_err(|e| Error::Rejection {
             status: StatusCode::BAD_REQUEST,
             message: format!("Request body is not valid UTF-8: {e}"),
         })
@@ -622,6 +629,7 @@ pub struct Cookies {
 
 impl Cookies {
     /// Create a new empty Cookies jar.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             jar: CookieJar::new(),
@@ -629,6 +637,7 @@ impl Cookies {
     }
 
     /// Get a cookie by name.
+    #[must_use]
     pub fn get(&self, name: &str) -> Option<&Cookie<'static>> {
         self.jar.get(name)
     }
@@ -665,7 +674,7 @@ impl<S> FromRequestParts<S> for Cookies {
                 jar.add_original(c.into_owned());
             }
         }
-        Ok(Cookies { jar })
+        Ok(Self { jar })
     }
 }
 
@@ -693,9 +702,9 @@ impl<S> FromRequestParts<S> for Host {
             .get(hyper::header::HOST)
             .and_then(|h| h.to_str().ok())
         {
-            Ok(Host(host.to_string()))
+            Ok(Self(host.to_string()))
         } else if let Some(host) = parts.uri.host() {
-            Ok(Host(host.to_string()))
+            Ok(Self(host.to_string()))
         } else {
             Err(Error::Rejection {
                 status: StatusCode::BAD_REQUEST,
@@ -718,9 +727,9 @@ impl<S> FromRequestParts<S> for OriginalUri {
     ) -> Result<Self, Self::Rejection> {
         let uri = CURRENT_REQUEST_INFO.try_with(|info| info.original_uri.clone())
             .ok()
-            .or_else(|| parts.extensions.get::<OriginalUri>().map(|ou| ou.0.clone()))
+            .or_else(|| parts.extensions.get::<Self>().map(|ou| ou.0.clone()))
             .unwrap_or_else(|| parts.uri.clone());
-        Ok(OriginalUri(uri))
+        Ok(Self(uri))
     }
 }
 
@@ -738,17 +747,16 @@ where
         parts: &mut hyper::http::request::Parts,
         _state: &S,
     ) -> Result<Self, Self::Rejection> {
-        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<std::net::SocketAddr>() {
-            if let Ok(peer) = CURRENT_REQUEST_INFO.try_with(|info| info.peer_addr) {
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<std::net::SocketAddr>()
+            && let Ok(peer) = CURRENT_REQUEST_INFO.try_with(|info| info.peer_addr) {
                 let peer_any: &dyn std::any::Any = &peer;
                 if let Some(val) = peer_any.downcast_ref::<T>() {
-                    return Ok(ConnectInfo(val.clone()));
+                    return Ok(Self(val.clone()));
                 }
             }
-        }
         parts
             .extensions
-            .get::<ConnectInfo<T>>()
+            .get::<Self>()
             .cloned()
             .ok_or_else(|| Error::Rejection {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -803,6 +811,7 @@ mod tests {
     use serde::Deserialize;
 
     #[derive(Deserialize, Debug)]
+    #[allow(clippy::struct_excessive_bools)]
     struct BigCoerce {
         a: u16,
         b: u64,
@@ -816,6 +825,23 @@ mod tests {
         j: bool,
         k: bool,
         l: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct BoolTest {
+        val: bool,
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    enum Color {
+        Red,
+        Blue,
+    }
+
+    #[derive(Deserialize)]
+    struct EnumTest {
+        val: Color,
     }
 
     #[test]
@@ -838,11 +864,6 @@ mod tests {
         assert!(!data.l);
 
         // Test bool parse error
-        #[derive(Deserialize)]
-        #[allow(dead_code)]
-        struct BoolTest {
-            val: bool,
-        }
         let iter = QueryIter {
             input: "val=not_bool",
         };
@@ -850,15 +871,6 @@ mod tests {
         assert!(BoolTest::deserialize(map_de).is_err());
 
         // Test enum deserialization
-        #[derive(Deserialize, PartialEq, Debug)]
-        enum Color {
-            Red,
-            Blue,
-        }
-        #[derive(Deserialize)]
-        struct EnumTest {
-            val: Color,
-        }
         let iter = QueryIter { input: "val=Red" };
         let map_de = serde::de::value::MapDeserializer::new(iter);
         let et = EnumTest::deserialize(map_de).unwrap();
@@ -916,7 +928,7 @@ mod tests {
         assert_eq!(bytes.as_ref(), b"body_bytes");
 
         // Request<Bytes>
-        let req_full = Request::from_parts(parts.clone(), body.clone());
+        let req_full = Request::from_parts(parts, body);
         let extracted_req = Request::<Bytes>::from_request(req_full, &()).unwrap();
         assert_eq!(extracted_req.uri().path(), "/path");
     }
@@ -962,25 +974,25 @@ mod tests {
         assert!(res.is_err());
 
         // Invalid UTF-8
-        let req2 = Request::builder()
+        let utf8_req = Request::builder()
             .header(
                 hyper::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
             )
             .body(Bytes::from(vec![0xff, 0xff]))
             .unwrap();
-        let res2 = Form::<FormPayload>::from_request(req2, &());
-        assert!(res2.is_err());
+        let utf8_result = Form::<FormPayload>::from_request(utf8_req, &());
+        assert!(utf8_result.is_err());
 
         // Invalid payload
-        let req3 = Request::builder()
+        let payload_req = Request::builder()
             .header(
                 hyper::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
             )
             .body(Bytes::from("not_valid"))
             .unwrap();
-        let res3 = Form::<FormPayload>::from_request(req3, &());
-        assert!(res3.is_err());
+        let payload_result = Form::<FormPayload>::from_request(payload_req, &());
+        assert!(payload_result.is_err());
     }
 }

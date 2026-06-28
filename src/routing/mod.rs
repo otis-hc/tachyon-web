@@ -36,8 +36,8 @@ const IDX_PATCH: usize = 6;
 const IDX_TRACE: usize = 7;
 const METHOD_COUNT: usize = 8;
 
-#[inline(always)]
-fn method_index(m: &Method) -> Option<usize> {
+#[inline]
+const fn method_index(m: &Method) -> Option<usize> {
     match *m {
         Method::GET => Some(IDX_GET),
         Method::POST => Some(IDX_POST),
@@ -86,6 +86,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     /// Create a new empty `MethodRouter`.
+    #[must_use]
     pub fn new() -> Self {
         // `Option<Arc<...>>` does not implement `Copy`, so we must use a manual init.
         Self {
@@ -103,6 +104,7 @@ where
     }
 
     /// Add a handler for HTTP GET requests.
+    #[must_use]
     pub fn get<H, T>(self, handler: H) -> Self
     where
         H: Handler<T, S>,
@@ -111,6 +113,7 @@ where
         self.set(IDX_GET, handler)
     }
     /// Add a handler for HTTP POST requests.
+    #[must_use]
     pub fn post<H, T>(self, handler: H) -> Self
     where
         H: Handler<T, S>,
@@ -119,6 +122,7 @@ where
         self.set(IDX_POST, handler)
     }
     /// Add a handler for HTTP PUT requests.
+    #[must_use]
     pub fn put<H, T>(self, handler: H) -> Self
     where
         H: Handler<T, S>,
@@ -127,6 +131,7 @@ where
         self.set(IDX_PUT, handler)
     }
     /// Add a handler for HTTP DELETE requests.
+    #[must_use]
     pub fn delete<H, T>(self, handler: H) -> Self
     where
         H: Handler<T, S>,
@@ -135,6 +140,7 @@ where
         self.set(IDX_DELETE, handler)
     }
     /// Add a handler for HTTP OPTIONS requests.
+    #[must_use]
     pub fn options<H, T>(self, handler: H) -> Self
     where
         H: Handler<T, S>,
@@ -143,6 +149,7 @@ where
         self.set(IDX_OPTIONS, handler)
     }
     /// Add a handler for HTTP HEAD requests.
+    #[must_use]
     pub fn head<H, T>(self, handler: H) -> Self
     where
         H: Handler<T, S>,
@@ -151,6 +158,7 @@ where
         self.set(IDX_HEAD, handler)
     }
     /// Add a handler for HTTP PATCH requests.
+    #[must_use]
     pub fn patch<H, T>(self, handler: H) -> Self
     where
         H: Handler<T, S>,
@@ -159,6 +167,7 @@ where
         self.set(IDX_PATCH, handler)
     }
     /// Add a handler for HTTP TRACE requests.
+    #[must_use]
     pub fn trace<H, T>(self, handler: H) -> Self
     where
         H: Handler<T, S>,
@@ -189,6 +198,7 @@ where
     /// Apply a middleware handler to all endpoints registered in this `MethodRouter`.
     ///
     /// Middleware takes a `Request` and a `Next<S>` continuation.
+    #[must_use]
     pub fn hoop<F, Fut, Res>(mut self, middleware: F) -> Self
     where
         F: Fn(Request<Bytes>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
@@ -201,7 +211,7 @@ where
                 self.handlers[i] = Some(Arc::new(move |req, state| {
                     let next = middleware::Next {
                         handler: handler.clone(),
-                        state: state.clone(),
+                        state,
                     };
                     let fut = mw(req, next);
                     Box::pin(async move { fut.await.into_response() })
@@ -279,7 +289,7 @@ impl<S> std::fmt::Debug for Router<S> {
         f.debug_struct("Router")
             .field("route_count", &self.routes.len())
             .field("has_fallback", &self.fallback.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -308,7 +318,7 @@ fn normalize_route_pattern(path: &str) -> String {
                 format!("{{{}}}", &segment[1..])
             } else if segment.starts_with('*') && segment.len() > 1 {
                 // matchit wildcard syntax: {*name}
-                format!("{{{}}}", segment)
+                format!("{{{segment}}}")
             } else {
                 segment.to_string()
             }
@@ -322,6 +332,7 @@ where
     S: Clone + Send + Sync + 'static,
 {
     /// Create a new empty `Router`.
+    #[must_use]
     pub fn new() -> Self
     where
         S: Default,
@@ -334,6 +345,7 @@ where
     }
 
     /// Set the application state for this router.
+    #[must_use]
     pub fn with_state(mut self, state: S) -> Self {
         self.state = Arc::new(state);
         self
@@ -343,6 +355,7 @@ where
     ///
     /// If the same path is registered twice, the second registration wins
     /// (it replaces the first during `compile()`).
+    #[must_use]
     pub fn route(mut self, path: &str, method_router: MethodRouter<S>) -> Self {
         let normalized = normalize_route_pattern(path);
         self.routes.push((normalized, method_router));
@@ -359,6 +372,7 @@ where
     /// let router = Router::<()>::new()
     ///     .serve_static("./public");
     /// ```
+    #[must_use]
     pub fn serve_static(self, dir_path: impl AsRef<std::path::Path>) -> Self {
         let sd = static_dir::ServeDir::new(&dir_path).index("index.html");
         self.serve_dir("/", sd)
@@ -368,10 +382,11 @@ where
     ///
     /// Registers both an exact route (`prefix`) and a wildcard route (`prefix/*path`).
     /// Use `serve_static()` for the common case of serving a dir at `/`.
+    #[must_use]
     pub fn serve_dir(mut self, prefix: &str, serve_dir: static_dir::ServeDir) -> Self {
         let prefix = prefix.trim_end_matches('/');
         let exact_route = if prefix.is_empty() { "/" } else { prefix };
-        let wildcard_route = format!("{}/*path", prefix);
+        let wildcard_route = format!("{prefix}/*path");
 
         self = self.route(exact_route, serve_dir.clone().into_method_router());
         self = self.route(&wildcard_route, serve_dir.into_method_router());
@@ -411,6 +426,7 @@ where
     ///
     /// The file is read from disk on every request. Ideal for large files that
     /// change frequently where startup preloading is undesirable.
+    #[must_use]
     pub fn serve_file_dynamic(self, path: &str, file_path: &str) -> Self {
         let file_path_str = file_path.to_string();
         let mime_type = static_dir::guess_mime_type(std::path::Path::new(file_path));
@@ -420,21 +436,17 @@ where
             get(move |_req: Request<Bytes>| {
                 let fp = file_path_str.clone();
                 async move {
-                    match tokio::fs::read(&fp).await {
-                        Ok(content) => {
-                            let mut resp = Response::new(Body::full(Bytes::from(content)));
-                            let mime_val = hyper::header::HeaderValue::from_static(mime_type);
-                            let _ = resp
-                                .headers_mut()
-                                .insert(hyper::header::CONTENT_TYPE, mime_val);
-                            resp
-                        }
-                        Err(_) => {
-                            let mut resp = Response::new(Body::empty());
-                            *resp.status_mut() = StatusCode::NOT_FOUND;
-                            resp
-                        }
-                    }
+                    let Ok(content) = tokio::fs::read(&fp).await else {
+                        let mut resp = Response::new(Body::empty());
+                        *resp.status_mut() = StatusCode::NOT_FOUND;
+                        return resp;
+                    };
+                    let mut resp = Response::new(Body::full(Bytes::from(content)));
+                    let mime_val = hyper::header::HeaderValue::from_static(mime_type);
+                    let _ = resp
+                        .headers_mut()
+                        .insert(hyper::header::CONTENT_TYPE, mime_val);
+                    resp
                 }
             }),
         )
@@ -443,13 +455,14 @@ where
     /// Nest another router under a given path prefix.
     ///
     /// Seamlessly merges all routes from the sub-router into this router.
-    pub fn nest(mut self, prefix: &str, mut router: Router<S>) -> Self {
+    #[must_use]
+    pub fn nest(mut self, prefix: &str, mut router: Self) -> Self {
         let prefix = prefix.trim_end_matches('/');
         for (path, method_router) in router.routes.drain(..) {
             let nested_path = if path == "/" || path.is_empty() {
                 prefix.to_string()
             } else {
-                format!("{}{}", prefix, path)
+                format!("{prefix}{path}")
             };
             let final_path = if nested_path.is_empty() {
                 "/".to_string()
@@ -462,7 +475,8 @@ where
     }
 
     /// Merge another router's routes into this router.
-    pub fn merge(mut self, mut other: Router<S>) -> Self {
+    #[must_use]
+    pub fn merge(mut self, mut other: Self) -> Self {
         for (path, method_router) in other.routes.drain(..) {
             self.routes.push((path, method_router));
         }
@@ -470,6 +484,7 @@ where
     }
 
     /// Set a custom fallback handler for requests that don't match any route.
+    #[must_use]
     pub fn fallback<F, Fut, Res>(mut self, fallback: F) -> Self
     where
         F: Fn(Request<Bytes>) -> Fut + Clone + Send + Sync + 'static,
@@ -484,6 +499,7 @@ where
     }
 
     /// Apply a middleware handler to ALL routes and the fallback registered in this `Router`.
+    #[must_use]
     pub fn hoop<F, Fut, Res>(mut self, middleware: F) -> Self
     where
         F: Fn(Request<Bytes>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
@@ -492,16 +508,16 @@ where
     {
         for (_path, method_router) in &mut self.routes {
             let mw = middleware.clone();
-            let old_mr = std::mem::replace(method_router, MethodRouter::new());
+            let old_mr = std::mem::take(method_router);
             *method_router = old_mr.hoop(mw);
         }
 
         if let Some(fallback) = self.fallback.take() {
-            let mw = middleware.clone();
+            let mw = middleware;
             self.fallback = Some(Arc::new(move |req, state| {
                 let next = middleware::Next {
                     handler: fallback.clone(),
-                    state: state.clone(),
+                    state,
                 };
                 let fut = mw(req, next);
                 Box::pin(async move { fut.await.into_response() })
@@ -574,7 +590,7 @@ impl<S> std::fmt::Debug for CompiledRouter<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CompiledRouter")
             .field("has_fallback", &self.fallback.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -601,10 +617,9 @@ pub(crate) fn percent_decode(s: &str) -> Option<std::borrow::Cow<'_, str>> {
                 }
             }
             return None; // invalid percent encoding
-        } else {
-            decoded.push(bytes[i]);
-            i += 1;
         }
+        decoded.push(bytes[i]);
+        i += 1;
     }
     let s = String::from_utf8(decoded).ok()?;
     Some(std::borrow::Cow::Owned(s))
@@ -625,7 +640,7 @@ where
     /// bugs and change observable behavior.
     /// Route an incoming request, returning the resulting HTTP response.
     ///
-    /// This is the hot path: the `matchit` radix-tree lookup is O(path_len),
+    /// This is the hot path: the `matchit` radix-tree lookup is `O(path_len)`,
     /// challenge interception is a single prefix check, and method dispatch
     /// is an array index — all zero-allocation on the happy path.
     #[inline]
@@ -646,30 +661,27 @@ where
             }
         }
 
-        let (method_router, params): RouteResolution<'_, S> = match self.resolve(path) {
-            Some(r) => r,
-            None => {
-                // Try with trailing slash toggled: strip if ends with /, else add /
-                let alt = if path.ends_with('/') && path.len() > 1 {
-                    std::borrow::Cow::Borrowed(&path[..path.len() - 1])
-                } else {
-                    let mut p = String::with_capacity(path.len() + 1);
-                    p.push_str(path);
-                    p.push('/');
-                    std::borrow::Cow::Owned(p)
-                };
-                match self.resolve(&alt) {
-                    Some(r) => r,
-                    None => {
-                        return if let Some(fb) = &self.fallback {
-                            fb(req, self.state.clone()).await
-                        } else {
-                            Response::builder()
-                                .status(StatusCode::NOT_FOUND)
-                                .body(Body::full(Bytes::from_static(b"Not Found")))
-                                .unwrap_or_else(|_| Response::new(Body::empty()))
-                        };
-                    }
+        let (method_router, params): RouteResolution<'_, S> = if let Some(r) = self.resolve(path) { r } else {
+            // Try with trailing slash toggled: strip if ends with /, else add /
+            let alt = if path.ends_with('/') && path.len() > 1 {
+                std::borrow::Cow::Borrowed(&path[..path.len() - 1])
+            } else {
+                let mut p = String::with_capacity(path.len() + 1);
+                p.push_str(path);
+                p.push('/');
+                std::borrow::Cow::Owned(p)
+            };
+            match self.resolve(&alt) {
+                Some(r) => r,
+                None => {
+                    return if let Some(fb) = &self.fallback {
+                        fb(req, self.state.clone()).await
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::full(Bytes::from_static(b"Not Found")))
+                            .unwrap_or_else(|_| Response::new(Body::empty()))
+                    };
                 }
             }
         };
@@ -786,10 +798,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_path_param_extraction() {
+        use http_body_util::BodyExt;
         let router = compile_app();
         let resp = router.handle_request(make_req("GET", "/user/42")).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        use http_body_util::BodyExt;
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), b"id:42");
     }
@@ -936,6 +948,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_extra_routing_features() {
+        async fn dummy() -> &'static str {
+            "ok"
+        }
+
         // 1. method_index with other methods
         assert_eq!(method_index(&Method::OPTIONS), Some(4));
         assert_eq!(method_index(&Method::HEAD), Some(5));
@@ -944,13 +960,10 @@ mod tests {
 
         // 2. MethodRouter debug and default
         let mr = MethodRouter::<()>::default();
-        let dbg = format!("{:?}", mr);
+        let dbg = format!("{mr:?}");
         assert!(dbg.contains("MethodRouter"));
 
         // 3. MethodRouter shortcuts & helpers
-        async fn dummy() -> &'static str {
-            "ok"
-        }
         let _mr2 = MethodRouter::<()>::new()
             .options(dummy)
             .head(dummy)
@@ -965,11 +978,11 @@ mod tests {
 
         // 4. Router debug, default, and RouterError display/from
         let r = Router::<()>::default();
-        let r_dbg = format!("{:?}", r);
+        let r_dbg = format!("{r:?}");
         assert!(r_dbg.contains("Router"));
 
         let compiled = r.compile().unwrap();
-        let cr_dbg = format!("{:?}", compiled);
+        let cr_dbg = format!("{compiled:?}");
         assert!(cr_dbg.contains("CompiledRouter"));
 
         let dup_err = RouterError::DuplicateRoute("foo".to_string());
