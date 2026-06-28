@@ -1,5 +1,5 @@
 use crate::http::response::Body;
-use crate::server::{REQUEST_TIMEOUT, Server, IS_LOCAL_WORKER};
+use crate::server::{REQUEST_TIMEOUT, TLS_HANDSHAKE_TIMEOUT, Server, IS_LOCAL_WORKER};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
 use hyper::service::service_fn;
@@ -54,7 +54,7 @@ where
                 .timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(REQUEST_TIMEOUT)
                 .keep_alive(true)
-                .max_buf_size(65536)
+                .max_buf_size(8192)
                 .writev(true);
             b
         };
@@ -145,7 +145,7 @@ where
             let state = state.clone();
 
             let serve_fut = async move {
-                let Ok(Ok(tls_stream)) = tokio::time::timeout(REQUEST_TIMEOUT, acceptor.accept(tcp_stream))
+                let Ok(Ok(tls_stream)) = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream))
                     .await else {
                         drop(permit);
                         return;
@@ -167,7 +167,7 @@ where
                     let mut builder = hyper::server::conn::http2::Builder::new(LocalExecutor);
                     let _ = builder
                         .timer(hyper_util::rt::TokioTimer::new())
-                        .initial_stream_window_size(1024 * 1024)
+                        .initial_stream_window_size(65535)
                         .initial_connection_window_size(1024 * 1024)
                         .max_frame_size(16384)
                         .max_concurrent_streams(200)
@@ -186,7 +186,7 @@ where
                     .timer(hyper_util::rt::TokioTimer::new())
                     .header_read_timeout(REQUEST_TIMEOUT)
                     .keep_alive(true)
-                    .max_buf_size(65536);
+                    .max_buf_size(8192);
                 
                 if let Err(e) = builder.serve_connection(io, svc).await {
                     tracing::debug!("[https] HTTP/1.1 Connection error: {}", e);
@@ -239,7 +239,8 @@ where
         match tokio::time::timeout(REQUEST_TIMEOUT, limited_body.collect()).await {
             Ok(Ok(collected)) => collected.to_bytes(),
             Ok(Err(e)) => {
-                let status = if e.to_string().contains("length limit exceeded") {
+                let is_limit = e.downcast_ref::<http_body_util::LengthLimitError>().is_some();
+                let status = if is_limit {
                     StatusCode::PAYLOAD_TOO_LARGE
                 } else {
                     StatusCode::BAD_REQUEST
@@ -258,16 +259,11 @@ where
         }
     };
 
-    let rebuild_req = Request::from_parts(parts, body_bytes);
+    let mut rebuild_req = Request::from_parts(parts, body_bytes);
     let orig_uri = rebuild_req.uri().clone();
+    rebuild_req.extensions_mut().insert(crate::routing::extract::OriginalUri(orig_uri));
+    rebuild_req.extensions_mut().insert(crate::routing::extract::ConnectInfo(peer));
 
-    let info = crate::routing::extract::RequestInfo {
-        peer_addr: peer,
-        original_uri: orig_uri,
-    };
-
-    let resp = crate::routing::extract::CURRENT_REQUEST_INFO.scope(info, async move {
-        state.router.handle_request(rebuild_req).await
-    }).await;
+    let resp = state.router.handle_request(rebuild_req).await;
     Ok(resp)
 }

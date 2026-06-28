@@ -43,6 +43,8 @@ use tokio_rustls::TlsAcceptor;
 
 /// Default read timeout for both plaintext and TLS connections.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default handshake timeout for TLS connections.
+pub(crate) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
 thread_local! {
     pub(crate) static IS_LOCAL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -66,6 +68,7 @@ fn bind_reuseport(addr: std::net::SocketAddr) -> Result<std::net::TcpListener, s
 async fn run_worker_pool<S, F, Fut>(
     server: Server<S>,
     addr: std::net::SocketAddr,
+    redirect_info: Option<(std::net::SocketAddr, u16)>,
     serve_fn: F,
 ) -> Result<(), std::io::Error>
 where
@@ -104,6 +107,22 @@ where
             local.block_on(&rt, async move {
                 IS_LOCAL_WORKER.with(|flag| flag.set(true));
                 
+                #[cfg(feature = "tls")]
+                if let Some((r_addr, https_port)) = redirect_info {
+                    let r_listener_res = bind_reuseport(r_addr)
+                        .and_then(TcpListener::from_std);
+                    match r_listener_res {
+                        Ok(l) => {
+                            tokio::task::spawn_local(async move {
+                                serve_http_redirect_and_challenges(l, https_port).await;
+                            });
+                        }
+                        Err(e) => {
+                            tracing::error!("Worker redirect bind error: {e}");
+                        }
+                    }
+                }
+
                 let listener_res = bind_reuseport(addr)
                     .and_then(TcpListener::from_std);
                 let listener = match listener_res {
@@ -243,7 +262,7 @@ where
         let addr: std::net::SocketAddr = http_addr
             .parse()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        run_worker_pool(self, addr, |server, listener| async move {
+        run_worker_pool(self, addr, None, |server, listener| async move {
             server.serve_http(listener).await
         }).await
     }
@@ -270,7 +289,7 @@ where
             .parse()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let config = Arc::new(config);
-        run_worker_pool(self, addr, move |server, listener| {
+        run_worker_pool(self, addr, None, move |server, listener| {
             let config = config.clone();
             async move {
                 server.serve_https_config(listener, (*config).clone()).await
@@ -310,8 +329,8 @@ where
             .with_data_window(1_048_576)?
             .with_bidirectional_local_data_window(1_048_576)?
             .with_bidirectional_remote_data_window(1_048_576)?
-            // Hint: loopback RTT is ~0.05 ms; default (333 ms) causes over-cautious slow-start.
-            .with_initial_round_trip_time(Duration::from_micros(500))?
+            // Tuning: 100ms is a safe and standard default initial RTT for public internet clients.
+            .with_initial_round_trip_time(Duration::from_millis(100))?
             // More simultaneous streams per connection.
             .with_max_open_remote_bidirectional_streams(4096)?
             // Keep ACK overhead low: ACK every 4th packet (default is every 2nd).
@@ -345,7 +364,7 @@ where
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let tls_acceptor = TlsAcceptor::from(config);
         let tls_acceptor = Arc::new(tls_acceptor);
-        run_worker_pool(self, addr, move |server, listener| {
+        run_worker_pool(self, addr, None, move |server, listener| {
             let tls_acceptor = tls_acceptor.clone();
             async move {
                 server.serve_https(listener, (*tls_acceptor).clone()).await
@@ -521,16 +540,6 @@ where
         let tls_config = Arc::new(tls_config);
         let tls_acceptor = TlsAcceptor::from(tls_config.clone());
 
-        let https_port = parse_port(tls_addr, 443);
-
-        // Start the HTTP listener (ACME challenges + redirect).
-        let http_listener = TcpListener::bind(cleartext_addr).await?;
-        let acceptor = tls_acceptor.clone();
-        drop(tokio::spawn(async move {
-            serve_http_redirect_and_challenges(http_listener, https_port, acceptor).await;
-        }));
-
-        // Start HTTP/3 QUIC Server (if the feature is enabled).
         #[cfg(feature = "http3")]
         {
             let quic_tls = s2n_quic::provider::tls::rustls::Server::from(tls_config);
@@ -538,7 +547,7 @@ where
                 .with_data_window(1_048_576)?
                 .with_bidirectional_local_data_window(1_048_576)?
                 .with_bidirectional_remote_data_window(1_048_576)?
-                .with_initial_round_trip_time(Duration::from_micros(500))?
+                .with_initial_round_trip_time(Duration::from_millis(100))?
                 .with_max_open_remote_bidirectional_streams(4096)?
                 .with_ack_elicitation_interval(4)?
                 .with_active_connection_migration(false)?
@@ -566,7 +575,10 @@ where
             .parse()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let tls_acceptor = Arc::new(tls_acceptor);
-        run_worker_pool(self, addr, move |server, listener| {
+        let redirect_addr: std::net::SocketAddr = cleartext_addr
+            .parse()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        run_worker_pool(self, addr, Some((redirect_addr, https_port)), move |server, listener| {
             let tls_acceptor = tls_acceptor.clone();
             async move {
                 server.serve_https(listener, (*tls_acceptor).clone()).await
@@ -644,14 +656,14 @@ where
         let tls_acceptor = TlsAcceptor::from(tls_config.clone());
         let https_port = parse_port(tls_addr, 443);
 
-        // Start the HTTP redirect + ACME challenge listener.
-        if let Some(cleartext_addr) = cleartext_addr {
-            let http_listener = TcpListener::bind(cleartext_addr).await?;
-            let acceptor = tls_acceptor.clone();
-            drop(tokio::spawn(async move {
-                serve_http_redirect_and_challenges(http_listener, https_port, acceptor).await;
-            }));
-        }
+        let redirect_info = if let Some(cleartext_addr) = cleartext_addr {
+            let redirect_addr: std::net::SocketAddr = cleartext_addr
+                .parse()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            Some((redirect_addr, https_port))
+        } else {
+            None
+        };
 
         // Start HTTP/3 QUIC Server (if the feature is enabled).
         #[cfg(feature = "http3")]
@@ -661,7 +673,7 @@ where
                 .with_data_window(1_048_576)?
                 .with_bidirectional_local_data_window(1_048_576)?
                 .with_bidirectional_remote_data_window(1_048_576)?
-                .with_initial_round_trip_time(Duration::from_micros(500))?
+                .with_initial_round_trip_time(Duration::from_millis(100))?
                 .with_max_open_remote_bidirectional_streams(4096)?
                 .with_ack_elicitation_interval(4)?
                 .with_active_connection_migration(false)?
@@ -689,7 +701,7 @@ where
             .parse()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let tls_acceptor = Arc::new(tls_acceptor);
-        run_worker_pool(self, addr, move |server, listener| {
+        run_worker_pool(self, addr, redirect_info, move |server, listener| {
             let tls_acceptor = tls_acceptor.clone();
             async move {
                 server.serve_https(listener, (*tls_acceptor).clone()).await
@@ -795,7 +807,6 @@ pub(crate) fn is_resource_exhaustion(e: &std::io::Error) -> bool {
 pub async fn serve_http_redirect_and_challenges(
     listener: TcpListener,
     https_port: u16,
-    _acceptor: TlsAcceptor,
 ) {
     let builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
 

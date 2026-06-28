@@ -3,7 +3,7 @@ set -euo pipefail
 
 THREADS=12
 CONNECTIONS=400
-DURATION=15s
+DURATION=3s
 BASE=https://127.0.0.1
 
 # Ensure local_bin shared library path is included
@@ -37,11 +37,11 @@ run_bench() {
     sleep 2
     
     echo "→ [1/2] Plaintext GET /"
-    "$H2LOAD" -t${THREADS} -c${CONNECTIONS} -n100000000 -D${DURATION} --alpn-list=h2 ${BASE}:${port}/
+    "$H2LOAD" -t${THREADS} -c${CONNECTIONS} -n100000000 -D${DURATION} --alpn-list=h2 ${BASE}:${port}/ | awk '/^finished in/ {print_stats = 1} print_stats'
     echo ""
     
     echo "→ [2/2] JSON GET /json"
-    "$H2LOAD" -t${THREADS} -c${CONNECTIONS} -n100000000 -D${DURATION} --alpn-list=h2 ${BASE}:${port}/json
+    "$H2LOAD" -t${THREADS} -c${CONNECTIONS} -n100000000 -D${DURATION} --alpn-list=h2 ${BASE}:${port}/json | awk '/^finished in/ {print_stats = 1} print_stats'
     
     kill -9 "$pid" 2>/dev/null || true
     cleanup

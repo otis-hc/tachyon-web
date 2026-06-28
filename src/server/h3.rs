@@ -15,11 +15,16 @@ where
     /// Returns an error if the server fails to initialize or run.
     pub async fn serve_h3(self, mut quic_server: s2n_quic::Server) -> Result<(), std::io::Error> {
         let state = Arc::new(self);
+        let connection_semaphore = Arc::new(tokio::sync::Semaphore::new(state.max_connections));
 
         while let Some(conn) = quic_server.accept().await {
+            let Ok(permit) = connection_semaphore.clone().acquire_owned().await else {
+                break;
+            };
             let state = state.clone();
             tokio::spawn(async move {
                 state.handle_h3_connection(conn).await;
+                drop(permit);
             });
         }
         Ok(())
@@ -33,16 +38,27 @@ where
             return;
         };
 
+        // Limit concurrent streams per connection for DoS protection.
+        let stream_semaphore = Arc::new(tokio::sync::Semaphore::new(256));
+
         loop {
+            let Ok(stream_permit) = stream_semaphore.clone().acquire_owned().await else {
+                break;
+            };
             match h3_server.accept().await {
                 Ok(Some(resolver)) => {
                     let state = self.clone();
                     tokio::spawn(async move {
                         state.handle_h3_request(resolver, peer).await;
+                        drop(stream_permit);
                     });
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    drop(stream_permit);
+                    break;
+                }
                 Err(e) => {
+                    drop(stream_permit);
                     let err_str = e.to_string();
                     if !err_str.contains("application error")
                         && !err_str.contains("ConnectionError")
@@ -79,7 +95,12 @@ where
         };
 
         // Strictly enforce zero-trust client allocation limits (DoS prevention).
-        let initial_allocation = std::cmp::min(cap, 64 * 1024);
+        // Pre-allocate up to 256 KiB directly to avoid reallocations for standard payloads.
+        let initial_allocation = if cap > 0 && cap <= 256 * 1024 {
+            cap
+        } else {
+            std::cmp::min(cap, 64 * 1024)
+        };
         let mut body_vec = Vec::with_capacity(initial_allocation);
 
         let timeout_res = tokio::time::timeout(REQUEST_TIMEOUT, async {
@@ -140,19 +161,12 @@ where
             }
         };
 
-        let rebuild_req = Request::from_parts(parts, body_bytes);
+        let mut rebuild_req = Request::from_parts(parts, body_bytes);
         let orig_uri = rebuild_req.uri().clone();
+        rebuild_req.extensions_mut().insert(crate::routing::extract::OriginalUri(orig_uri));
+        rebuild_req.extensions_mut().insert(crate::routing::extract::ConnectInfo(peer));
 
-        let info = crate::routing::extract::RequestInfo {
-            peer_addr: peer,
-            original_uri: orig_uri,
-        };
-
-        let full_resp = crate::routing::extract::CURRENT_REQUEST_INFO
-            .scope(info, async move {
-                self.router.handle_request(rebuild_req).await
-            })
-            .await;
+        let full_resp = self.router.handle_request(rebuild_req).await;
 
         let (resp_parts, body) = full_resp.into_parts();
         let resp = Response::from_parts(resp_parts, ());
