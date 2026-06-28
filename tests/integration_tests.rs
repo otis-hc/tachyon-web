@@ -30,10 +30,10 @@ use tokio::net::TcpListener;
 // ─── helpers ──────────────────────────────────────────────────────────────────
 
 async fn spawn_server(router: Router<()>) -> (u16, tokio::task::JoinHandle<()>) {
-    let compiled = router.with_state(()).compile().expect("compile");
+    let app = router.with_state(());
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("local_addr").port();
-    let server = Server::new(compiled);
+    let server = Server::new(app);
     let handle = tokio::spawn(async move {
         server.serve_http(listener).await.expect("serve_http");
     });
@@ -323,16 +323,14 @@ async fn test_state_extractor() {
     async fn handler(State(s): State<AppState>) -> String {
         s.greeting
     }
-    let compiled = Router::new()
+    let app = Router::new()
         .route("/greet", get(handler))
         .with_state(AppState {
             greeting: "howdy".into(),
-        })
-        .compile()
-        .unwrap();
+        });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let _h = tokio::spawn(async move { Server::new(compiled).serve_http(listener).await.unwrap() });
+    let _h = tokio::spawn(async move { Server::new(app).serve_http(listener).await.unwrap() });
     tokio::time::sleep(Duration::from_millis(30)).await;
     let res = client()
         .get(format!("http://127.0.0.1:{}/greet", port))
@@ -395,15 +393,13 @@ async fn test_oversized_body_returns_413() {
     async fn handler(tachyon_web::Json(_p): tachyon_web::Json<Payload>) -> &'static str {
         "ok"
     }
-    let compiled = Router::new()
+    let app = Router::new()
         .route("/upload", post(handler))
-        .with_state(())
-        .compile()
-        .unwrap();
+        .with_state(());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let _h = tokio::spawn(async move {
-        Server::new(compiled)
+        Server::new(app)
             .max_body_size(100) // tiny limit
             .serve_http(listener)
             .await
@@ -462,9 +458,9 @@ async fn test_nested_router_e2e() {
     async fn v2_status() -> &'static str {
         "v2 ok"
     }
-    let v1 = Router::<()>::new().route("/status", get(v1_status));
-    let v2 = Router::<()>::new().route("/status", get(v2_status));
-    let app = Router::<()>::new().nest("/api/v1", v1).nest("/api/v2", v2);
+    let v1 = Router::new().route("/status", get(v1_status));
+    let v2 = Router::new().route("/status", get(v2_status));
+    let app = Router::new().nest("/api/v1", v1).nest("/api/v2", v2);
     let (port, _h) = spawn_server(app).await;
     let c = client();
     let r1 = c
@@ -488,7 +484,7 @@ async fn test_custom_fallback_e2e() {
     async fn handler() -> &'static str {
         "ok"
     }
-    let app = Router::<()>::new()
+    let app = Router::new()
         .route("/exists", get(handler))
         .fallback(|_req: Request<Bytes>| async { (StatusCode::NOT_FOUND, "custom 404") });
     let (port, _h) = spawn_server(app).await;
@@ -508,7 +504,7 @@ async fn test_serve_file_static() {
     let dir = tempfile::tempdir().unwrap();
     let fpath = dir.path().join("hello.txt");
     std::fs::write(&fpath, b"hello from file").unwrap();
-    let app = Router::<()>::new()
+    let app = Router::new()
         .serve_file("/hello", fpath.to_str().unwrap())
         .expect("serve_file");
     let (port, _h) = spawn_server(app).await;
@@ -540,7 +536,7 @@ async fn test_static_dir_path_traversal_blocked() {
         .preload()
         .await
         .unwrap();
-    let app = Router::<()>::new().serve_dir("/files", serve);
+    let app = Router::new().serve_dir("/files", serve);
     let (port, _h) = spawn_server(app).await;
     // Attempt directory traversal via path param
     let res = client()
@@ -580,14 +576,12 @@ async fn test_concurrent_requests() {
         n.to_string()
     }
 
-    let compiled = Router::new()
+    let app = Router::new()
         .route("/count", get(handler))
-        .with_state(Ctr(counter2))
-        .compile()
-        .unwrap();
+        .with_state(Ctr(counter2));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let _h = tokio::spawn(async move { Server::new(compiled).serve_http(listener).await.unwrap() });
+    let _h = tokio::spawn(async move { Server::new(app).serve_http(listener).await.unwrap() });
     tokio::time::sleep(Duration::from_millis(30)).await;
 
     let c = Arc::new(client());
@@ -803,7 +797,7 @@ mod extractor_unit {
             p.name
         }
 
-        let router = Router::<()>::new().route("/hello/:name", get(name_handler));
+        let router = Router::new().route("/hello/:name", get(name_handler));
         let (port, _h) = spawn_server(router).await;
 
         let res = client()
@@ -824,7 +818,7 @@ mod extractor_unit {
         std::fs::write(&fpath, b"hello space content").unwrap();
 
         let serve = ServeDir::new(dir.path()).preload().await.unwrap();
-        let router = Router::<()>::new().serve_dir("/files", serve);
+        let router = Router::new().serve_dir("/files", serve);
         let (port, _h) = spawn_server(router).await;
 
         let res = client()

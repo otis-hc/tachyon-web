@@ -146,7 +146,7 @@ async fn test_router_intercepts_acme_challenge() {
     let auth = "router-intercept-auth".to_string();
     register_challenge(token.clone(), auth.clone());
 
-    let router = Router::new().with_state(()).compile().unwrap();
+    let router = Router::new().with_state(());
 
     let req = Request::builder()
         .uri(format!(
@@ -183,7 +183,7 @@ async fn test_router_intercepts_acme_challenge() {
 
 #[tokio::test]
 async fn test_router_challenge_not_registered_falls_through_to_404() {
-    let router = Router::new().with_state(()).compile().unwrap();
+    let router = Router::new().with_state(());
 
     let req = Request::builder()
         .uri("http://localhost/.well-known/acme-challenge/unregistered-token")
@@ -209,9 +209,7 @@ async fn test_router_normal_routes_not_affected_by_acme() {
 
     let router = Router::new()
         .route("/", get(index))
-        .with_state(())
-        .compile()
-        .unwrap();
+        .with_state(());
 
     let req = Request::builder()
         .uri("http://localhost/")
@@ -240,9 +238,7 @@ async fn test_acme_challenge_served_over_http() {
 
     let app = Router::new()
         .route("/ping", get(dummy))
-        .with_state(())
-        .compile()
-        .unwrap();
+        .with_state(());
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -449,7 +445,7 @@ fn test_acme_error_from_json() {
 #[tokio::test]
 async fn test_challenge_empty_token_not_served() {
     // An empty token after stripping the prefix should not match a registered challenge.
-    let router = Router::new().with_state(()).compile().unwrap();
+    let router = Router::new().with_state(());
 
     let req = Request::builder()
         .uri("http://localhost/.well-known/acme-challenge/")
@@ -472,9 +468,7 @@ async fn test_challenge_path_prefix_not_intercepted_as_challenge() {
     }
     let router = Router::new()
         .route("/.well-known/acme-challenge/custom", get(custom))
-        .with_state(())
-        .compile()
-        .unwrap();
+        .with_state(());
 
     // Register a different token to ensure it doesn't collide.
     register_challenge("other-token".to_string(), "other-auth".to_string());

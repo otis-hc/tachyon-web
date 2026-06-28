@@ -16,7 +16,7 @@ use tokio::net::TcpListener;
 
 #[test]
 fn test_server_debug_and_config() {
-    let router = Router::<()>::new().compile().unwrap();
+    let router = Router::new();
     let server = Server::new(router).max_body_size(1024);
     assert_eq!(server.max_body_size, 1024);
     let dbg = format!("{:?}", server);
@@ -26,7 +26,7 @@ fn test_server_debug_and_config() {
 #[tokio::test]
 #[cfg(feature = "tls")]
 async fn test_start_all_invalid_address() {
-    let router = Router::<()>::new().compile().unwrap();
+    let router = Router::new();
     let server = Server::new(router);
     let res = server
         .start_all(
@@ -41,10 +41,8 @@ async fn test_start_all_invalid_address() {
 
 #[tokio::test(start_paused = true)]
 async fn test_server_request_timeout() {
-    let router = Router::<()>::new()
-        .route("/", post(|| async { "ok" }))
-        .compile()
-        .unwrap();
+    let router = Router::new()
+        .route("/", post(|| async { "ok" }));
     let server = Server::new(router);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

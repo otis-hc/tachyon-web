@@ -33,11 +33,9 @@ async fn test_static_dir_serving() {
     // Serve at / — root → index.html, /style.css → style.css
     let app: Router<()> = Router::new().serve_dir("/", static_service);
 
-    let compiled = app.compile().expect("compile router");
-
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("local_addr").port();
-    let server = Server::new(compiled);
+    let server = Server::new(app);
     let _handle = tokio::spawn(async move {
         server.serve_http(listener).await.expect("serve");
     });

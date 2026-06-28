@@ -30,8 +30,6 @@ async fn test_server_https_and_h3() {
         .route("/", get(handle_root))
         .with_state(AppState::default());
 
-    let compiled = app.compile().expect("compile router");
-
     // Generate self signed cert
     let certs = generate_self_signed_cert(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
 
@@ -47,7 +45,7 @@ async fn test_server_https_and_h3() {
     let addr = format!("127.0.0.1:{}", https_port);
     let redirect_addr = format!("127.0.0.1:{}", http_port);
 
-    let server = Server::new(compiled);
+    let server = Server::new(app);
     let _server_handle = tokio::spawn(async move {
         // Start HTTP/3, HTTP/2, and HTTP/1.1 effortlessly
         server

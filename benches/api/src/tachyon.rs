@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use tachyon_web::http::response::{IntoResponse, Json};
 use tachyon_web::routing::extract::{Path, Query};
 use tachyon_web::routing::{Router, get, post};
-use tachyon_web::server::Server;
 
 // ─── Common types ─────────────────────────────────────────────────────────────
 
@@ -210,7 +209,7 @@ async fn get_metrics() -> impl IntoResponse {
 
 #[tokio::main]
 async fn main() {
-    let router = Router::<()>::new()
+    let app = Router::new()
         .route("/health", get(health))
         .route(
             "/api/v1/users/:id",
@@ -219,10 +218,10 @@ async fn main() {
         .route("/api/v1/users/:id/posts", get(get_user_posts))
         .route("/api/v1/users", post(create_user))
         .route("/api/v1/search", get(search_users))
-        .route("/api/v1/metrics", get(get_metrics))
-        .compile()
-        .unwrap();
+        .route("/api/v1/metrics", get(get_metrics));
 
-    println!("Tachyon API server on 127.0.0.1:8080");
-    Server::new(router).start_http("127.0.0.1:8080").await.unwrap();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8080));
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    println!("Tachyon API server on {}", addr);
+    tachyon_web::serve(listener, app).await.unwrap();
 }

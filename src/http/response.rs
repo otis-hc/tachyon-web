@@ -188,8 +188,7 @@ thread_local! {
 }
 
 /// A JSON response.
-#[derive(Debug, Clone)]
-pub struct Json<T>(pub T);
+pub use crate::routing::extract::Json;
 
 impl<T> IntoResponse for Json<T>
 where

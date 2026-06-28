@@ -89,10 +89,9 @@ async fn test_csp_static_dir_e2e() {
         .await
         .unwrap();
 
-    let router = Router::<()>::new()
+    let router = Router::new()
         .serve_dir("/public", serve_dir)
-        .compile()
-        .unwrap();
+        .with_state(());
 
     // Test HTML file - should have CSP header
     let req = Request::builder()

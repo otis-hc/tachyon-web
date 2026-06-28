@@ -4,7 +4,6 @@
 use serde::Serialize;
 use tachyon_web::http::response::{IntoResponse, Json};
 use tachyon_web::routing::{Router, get};
-use tachyon_web::server::Server;
 use tachyon_web::tls::generate_self_signed_cert;
 
 #[derive(Serialize)]
@@ -24,26 +23,26 @@ async fn json() -> impl IntoResponse {
 
 #[tokio::main]
 async fn main() {
-    let router = Router::<()>::new()
+    let app = Router::new()
         .route("/", get(plaintext))
-        .route("/json", get(json))
-        .compile()
-        .unwrap();
+        .route("/json", get(json));
 
+    // Generate certificates using Tachyon's helper
     let certs = generate_self_signed_cert(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
-    
-    println!("Tachyon TLS server listening on 127.0.0.1:8080");
 
-    let server = Server::new(router);
-    
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![certs.cert_der], certs.key_der)
-        .unwrap();
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // Configure rustls using Tachyon's TLS Config
+    let config = tachyon_web::RustlsConfig::from_pem(
+        certs.cert_pem.into_bytes(),
+        certs.key_pem.into_bytes(),
+    )
+    .await
+    .unwrap();
 
-    server
-        .start_https_with_config("127.0.0.1:8080", config)
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8080));
+    println!("Tachyon TLS server listening on {}", addr);
+
+    tachyon_web::bind_rustls(addr, config)
+        .serve(app.into_make_service())
         .await
         .unwrap();
 }

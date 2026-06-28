@@ -38,9 +38,8 @@
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-//!     let app = Router::<()>::new()
-//!         .route("/", get(hello_world))
-//!         .compile()?;
+//!     let app = Router::new()
+//!         .route("/", get(hello_world));
 //!
 //!     let listener = TcpListener::bind("0.0.0.0:8080").await?;
 //!     Server::new(app).serve_http(listener).await?;
@@ -66,7 +65,7 @@
 //! async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 //!     #[cfg(feature = "lets-encrypt")]
 //!     {
-//!         let app = Router::<()>::new().route("/", get(hello)).compile()?;
+//!         let app = Router::new().route("/", get(hello));
 //!
 //!         Server::new(app)
 //!             .serve_all_acme(
@@ -94,7 +93,7 @@
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-//!     let app = Router::<()>::new().route("/", get(hello)).compile()?;
+//!     let app = Router::new().route("/", get(hello));
 //!
 //!     // Generate an ephemeral self-signed cert (for development only).
 //!     let cert = tls::generate_self_signed_cert(vec!["localhost".to_string()])?;
@@ -111,9 +110,8 @@
 //! }
 //! ```
 
-#![forbid(unsafe_code)]
+#![forbid(unsafe_code, elided_lifetimes_in_paths)]
 #![allow(clippy::multiple_crate_versions)]
-#![warn(missing_debug_implementations, missing_docs)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod http;
@@ -129,13 +127,19 @@ pub mod tls;
 // ─── Public re-exports ────────────────────────────────────────────────────────
 
 pub use http::error::{Error, Result};
-pub use http::response::{IntoResponse, Redirect};
+pub use http::response::{IntoResponse, Redirect, Html};
+pub use routing::extract;
 pub use routing::extract::{
     ConnectInfo, Cookies, Extension, Form, FromRef, FromRequest, FromRequestParts,
     OriginalUri, Path, Query, State, Host, Json,
 };
 pub use routing::handler::{BoxedFuture, BoxedHandler, Handler};
-pub use routing::middleware::Next;
+pub use routing::middleware::{Next, MiddlewarePosition};
 pub use routing::static_dir::ServeDir;
-pub use routing::{MethodRouter, Router, RouterError, delete, get, patch, post, put};
-pub use server::Server;
+pub use http::response;
+pub use routing::{
+    MethodRouter, Router, RouterError, delete, get, head, options, patch, post, put, trace,
+};
+pub use server::{Server, serve};
+#[cfg(feature = "tls")]
+pub use server::{HttpsServer, RustlsConfig, bind_rustls};

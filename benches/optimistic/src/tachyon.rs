@@ -4,7 +4,6 @@
 use serde::Serialize;
 use tachyon_web::http::response::{IntoResponse, Json};
 use tachyon_web::routing::{Router, get};
-use tachyon_web::server::Server;
 
 #[derive(Serialize)]
 struct Message {
@@ -23,14 +22,13 @@ async fn json() -> impl IntoResponse {
 
 #[tokio::main]
 async fn main() {
-    let router = Router::<()>::new()
+    let app = Router::new()
         .route("/", get(plaintext))
-        .route("/json", get(json))
-        .compile()
-        .unwrap();
+        .route("/json", get(json));
 
-    println!("Tachyon server listening on 127.0.0.1:8080");
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8080));
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    println!("Tachyon server listening on {}", addr);
 
-    let server = Server::new(router);
-    server.start_http("127.0.0.1:8080").await.unwrap();
+    tachyon_web::serve(listener, app).await.unwrap();
 }

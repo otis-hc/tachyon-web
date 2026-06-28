@@ -91,14 +91,12 @@ async fn test_advanced_features() {
         .nest("/api/v1", api_router)
         .with_state(AppState::default());
 
-    let compiled = app.compile().expect("compile router");
-
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("expected result");
     let port = listener.local_addr().expect("expected result").port();
 
-    let server = Server::new(compiled);
+    let server = Server::new(app);
     let _handle = tokio::spawn(async move {
         server.serve_http(listener).await.expect("expected result");
     });
@@ -162,7 +160,7 @@ async fn test_advanced_features() {
 #[cfg(feature = "tls")]
 async fn test_custom_crypto_provider() {
     use std::sync::Arc;
-    let router = Router::<()>::new().compile().unwrap();
+    let router = Router::new();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let _server = Server::new(router).crypto_provider(provider);
 }
@@ -185,9 +183,7 @@ async fn test_hoop_middleware() {
 
     let app = Router::new()
         .route("/hello", get(handler))
-        .hoop(add_header)
-        .compile()
-        .unwrap();
+        .hoop(add_header);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -205,4 +201,154 @@ async fn test_hoop_middleware() {
     
     assert_eq!(res.headers().get("server").unwrap(), "Tachyon");
     assert_eq!(res.text().await.unwrap(), "hello");
+}
+
+#[tokio::test]
+async fn test_hoop_at_ordering_and_state() {
+    use tachyon_web::routing::middleware::Next;
+    use tachyon_web::MiddlewarePosition;
+    use hyper::{Request, Response};
+    use bytes::Bytes;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    
+    #[derive(Clone)]
+    struct OrderState {
+        counter: Arc<AtomicUsize>,
+    }
+
+    async fn first_mw(req: Request<Bytes>, next: Next<OrderState>) -> Response<Body> {
+        let counter = next.state().counter.fetch_add(1, Ordering::SeqCst);
+        let mut res = next.run(req).await;
+        let _ = res.headers_mut().insert(
+            hyper::header::HeaderName::from_static("x-first-order"),
+            hyper::header::HeaderValue::from_str(&counter.to_string()).unwrap(),
+        );
+        res
+    }
+
+    async fn last_mw(req: Request<Bytes>, next: Next<OrderState>) -> Response<Body> {
+        let counter = next.state().counter.fetch_add(1, Ordering::SeqCst);
+        let mut res = next.run(req).await;
+        let _ = res.headers_mut().insert(
+            hyper::header::HeaderName::from_static("x-last-order"),
+            hyper::header::HeaderValue::from_str(&counter.to_string()).unwrap(),
+        );
+        res
+    }
+
+    async fn handler() -> &'static str {
+        "hello"
+    }
+
+    let state = OrderState {
+        counter: Arc::new(AtomicUsize::new(0)),
+    };
+
+    let app = Router::new()
+        .route("/hello", get(handler))
+        .hoop_at(MiddlewarePosition::First, first_mw)
+        .hoop_at(MiddlewarePosition::Last, last_mw)
+        .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = Server::new(app);
+    let _ = tokio::spawn(async move {
+        server.serve_http(listener).await.unwrap();
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let res = reqwest::get(format!("http://127.0.0.1:{}/hello", port))
+        .await
+        .unwrap();
+    
+    let first_order = res.headers().get("x-first-order").unwrap().to_str().unwrap();
+    let last_order = res.headers().get("x-last-order").unwrap().to_str().unwrap();
+
+    assert_eq!(first_order, "0");
+    assert_eq!(last_order, "1");
+    assert_eq!(res.text().await.unwrap(), "hello");
+}
+
+#[tokio::test]
+async fn test_eager_polling_safety_and_allocations() {
+    use tachyon_web::routing::handler::{Handler, ResponseFuture};
+    use tachyon_web::http::Request;
+    use bytes::Bytes;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // 1. Dynamic route (arity 0 async fn with no awaits)
+    // Should return dynamic values on every call, and should NOT allocate a Box (ResponseFuture::Ready).
+    async fn get_time() -> String {
+        format!("time: {:?}", std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap().as_nanos())
+    }
+
+    let req1 = Request::builder().body(Bytes::new()).unwrap();
+    let res_fut1 = get_time.clone().call(req1, Arc::new(()));
+    assert!(matches!(res_fut1, ResponseFuture::Ready(_)), "Expected Ready for instant route");
+    let response1 = res_fut1.await;
+    let body1 = response_to_string(response1).await;
+
+    // Sleep for 1ms to ensure timestamp changes
+    tokio::time::sleep(Duration::from_millis(1)).await;
+
+    let req2 = Request::builder().body(Bytes::new()).unwrap();
+    let res_fut2 = get_time.clone().call(req2, Arc::new(()));
+    assert!(matches!(res_fut2, ResponseFuture::Ready(_)));
+    let response2 = res_fut2.await;
+    let body2 = response_to_string(response2).await;
+
+    assert_ne!(body1, body2, "Dynamic time handler must return different values on different requests");
+
+    // 2. Yielding route (arity 0 async fn with actual await)
+    // Should resolve correctly, and MUST return ResponseFuture::Boxed.
+    async fn wait_a_bit() -> &'static str {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        "done"
+    }
+
+    let req3 = Request::builder().body(Bytes::new()).unwrap();
+    let res_fut3 = wait_a_bit.clone().call(req3, Arc::new(()));
+    assert!(matches!(res_fut3, ResponseFuture::Boxed(_)), "Expected Boxed for yielding route");
+    let response3 = res_fut3.await;
+    let body3 = response_to_string(response3).await;
+    assert_eq!(body3, "done");
+
+    // 3. Synchronous route (arity 0 fn)
+    // Should resolve to ResponseFuture::Ready directly.
+    fn sync_handler() -> &'static str {
+        "sync-ok"
+    }
+
+    let req4 = Request::builder().body(Bytes::new()).unwrap();
+    let res_fut4 = sync_handler.clone().call(req4, Arc::new(()));
+    assert!(matches!(res_fut4, ResponseFuture::Ready(_)), "Expected Ready for sync route");
+    let response4 = res_fut4.await;
+    let body4 = response_to_string(response4).await;
+    assert_eq!(body4, "sync-ok");
+
+    // 4. Synchronous route with parameter extraction (arity 1 fn)
+    // Should extract parameter, execute synchronously, and return Ready.
+    use tachyon_web::routing::extract::State;
+    fn sync_state_handler(State(state_val): State<String>) -> String {
+        format!("state: {}", state_val)
+    }
+
+    let req5 = Request::builder().body(Bytes::new()).unwrap();
+    let res_fut5 = sync_state_handler.clone().call(req5, Arc::new("app-state-value".to_string()));
+    assert!(matches!(res_fut5, ResponseFuture::Ready(_)), "Expected Ready for sync extractor route");
+    let response5 = res_fut5.await;
+    let body5 = response_to_string(response5).await;
+    assert_eq!(body5, "state: app-state-value");
+}
+
+// Helper function to read body from response
+async fn response_to_string(res: hyper::Response<tachyon_web::http::response::Body>) -> String {
+    use http_body_util::BodyExt;
+    let body_bytes = res.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(body_bytes.to_vec()).unwrap()
 }

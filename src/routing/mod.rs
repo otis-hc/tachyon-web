@@ -56,7 +56,7 @@ const fn method_index(m: &Method) -> Option<usize> {
 /// Router that dispatches requests to different handlers based on the HTTP method.
 #[derive(Clone)]
 pub struct MethodRouter<S> {
-    handlers: [Option<BoxedHandler<S>>; METHOD_COUNT],
+    handlers: [Option<middleware::MethodHandler<S>>; METHOD_COUNT],
 }
 
 impl<S> std::fmt::Debug for MethodRouter<S> {
@@ -88,7 +88,6 @@ where
     /// Create a new empty `MethodRouter`.
     #[must_use]
     pub fn new() -> Self {
-        // `Option<Arc<...>>` does not implement `Copy`, so we must use a manual init.
         Self {
             handlers: [None, None, None, None, None, None, None, None],
         }
@@ -99,7 +98,9 @@ where
         H: Handler<T, S>,
         T: 'static,
     {
-        self.handlers[idx] = Some(Arc::new(move |req, state| handler.clone().call(req, state)));
+        self.handlers[idx] = Some(middleware::MethodHandler::new(Arc::new(move |req, state| {
+            handler.clone().call(req, state)
+        })));
         self
     }
 
@@ -199,26 +200,77 @@ where
     ///
     /// Middleware takes a `Request` and a `Next<S>` continuation.
     #[must_use]
-    pub fn hoop<F, Fut, Res>(mut self, middleware: F) -> Self
+    pub fn hoop<F, Fut, Res>(self, middleware: F) -> Self
     where
         F: Fn(Request<Bytes>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Res> + Send + 'static,
         Res: IntoResponse + Send + 'static,
     {
+        self.hoop_at(middleware::MiddlewarePosition::First, middleware)
+    }
+
+    /// Apply a middleware handler to all endpoints registered in this `MethodRouter` at a specific position (First/Last).
+    #[must_use]
+    pub fn hoop_at<F, Fut, Res>(mut self, position: middleware::MiddlewarePosition, middleware: F) -> Self
+    where
+        F: Fn(Request<Bytes>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse + Send + 'static,
+    {
+        let boxed: middleware::BoxedMiddleware<S> = Arc::new(move |req, next| {
+            let fut = middleware(req, next);
+            crate::routing::handler::ResponseFuture::Boxed(Box::pin(async move { fut.await.into_response() }))
+        });
         for i in 0..METHOD_COUNT {
-            if let Some(handler) = self.handlers[i].take() {
-                let mw = middleware.clone();
-                self.handlers[i] = Some(Arc::new(move |req, state| {
-                    let next = middleware::Next {
-                        handler: handler.clone(),
-                        state,
-                    };
-                    let fut = mw(req, next);
-                    Box::pin(async move { fut.await.into_response() })
-                }));
+            if let Some(handler) = &mut self.handlers[i] {
+                match position {
+                    middleware::MiddlewarePosition::First => {
+                        handler.middlewares.insert(0, boxed.clone());
+                    }
+                    middleware::MiddlewarePosition::Last => {
+                        handler.middlewares.push(boxed.clone());
+                    }
+                }
+                handler.compiled = None;
             }
         }
         self
+    }
+
+    /// Compile all handler middleware chains in-place.
+    pub fn compile_in_place(&mut self) {
+        for i in 0..METHOD_COUNT {
+            if let Some(handler) = &mut self.handlers[i] {
+                handler.compile_in_place();
+            }
+        }
+    }
+
+    /// Capture a state and transition this method router to another state type.
+    #[must_use]
+    pub fn with_state<S2>(self, state: &Arc<S>) -> MethodRouter<S2>
+    where
+        S2: Clone + Send + Sync + 'static,
+        S: Clone + Send + Sync + 'static,
+    {
+        let mut new_handlers: [Option<middleware::MethodHandler<S2>>; METHOD_COUNT] = [
+            None, None, None, None, None, None, None, None,
+        ];
+        for (i, opt_handler) in self.handlers.iter().enumerate() {
+            if let Some(handler) = opt_handler {
+                let mut compiled_h = handler.clone();
+                compiled_h.compile_in_place();
+                let compiled_raw = compiled_h.compiled.unwrap_or(compiled_h.raw);
+                let state = state.clone();
+                let new_h: BoxedHandler<S2> = Arc::new(move |req, _parent_state| {
+                    compiled_raw(req, state.clone())
+                });
+                new_handlers[i] = Some(middleware::MethodHandler::new(new_h));
+            }
+        }
+        MethodRouter {
+            handlers: new_handlers,
+        }
     }
 }
 
@@ -274,6 +326,36 @@ where
     MethodRouter::new().patch(handler)
 }
 
+/// Helper to construct an OPTIONS-only route.
+pub fn options<H, T, S>(handler: H) -> MethodRouter<S>
+where
+    H: Handler<T, S>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    MethodRouter::new().options(handler)
+}
+
+/// Helper to construct a HEAD-only route.
+pub fn head<H, T, S>(handler: H) -> MethodRouter<S>
+where
+    H: Handler<T, S>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    MethodRouter::new().head(handler)
+}
+
+/// Helper to construct a TRACE-only route.
+pub fn trace<H, T, S>(handler: H) -> MethodRouter<S>
+where
+    H: Handler<T, S>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    MethodRouter::new().trace(handler)
+}
+
 // ─── Router ──────────────────────────────────────────────────────────────────
 
 /// Axum-like routing table using `matchit` under the hood.
@@ -281,7 +363,7 @@ where
 pub struct Router<S = ()> {
     routes: Vec<(String, MethodRouter<S>)>,
     fallback: Option<BoxedHandler<S>>,
-    state: Arc<S>,
+    state: Option<Arc<S>>,
 }
 
 impl<S> std::fmt::Debug for Router<S> {
@@ -295,7 +377,7 @@ impl<S> std::fmt::Debug for Router<S> {
 
 impl<S> Default for Router<S>
 where
-    S: Clone + Send + Sync + 'static + Default,
+    S: Clone + Send + Sync + 'static,
 {
     fn default() -> Self {
         Self::new()
@@ -333,22 +415,36 @@ where
 {
     /// Create a new empty `Router`.
     #[must_use]
-    pub fn new() -> Self
-    where
-        S: Default,
-    {
+    pub fn new() -> Self {
         Self {
             routes: Vec::new(),
             fallback: None,
-            state: Arc::new(S::default()),
+            state: None,
         }
     }
 
     /// Set the application state for this router.
     #[must_use]
-    pub fn with_state(mut self, state: S) -> Self {
-        self.state = Arc::new(state);
-        self
+    pub fn with_state(self, state: S) -> Router<()> {
+        let state_arc = Arc::new(state);
+        
+        let new_routes = self.routes.into_iter().map(|(path, method_router)| {
+            (path, method_router.with_state(&state_arc))
+        }).collect();
+
+        let new_fallback = self.fallback.map(|fallback| {
+            let state_arc = state_arc.clone();
+            let new_handler: BoxedHandler<()> = Arc::new(move |req, _parent_state| {
+                fallback(req, state_arc.clone())
+            });
+            new_handler
+        });
+
+        Router {
+            routes: new_routes,
+            fallback: new_fallback,
+            state: None,
+        }
     }
 
     /// Add a route to the router.
@@ -362,6 +458,13 @@ where
         self
     }
 
+    /// A dummy/compatibility method that returns the router itself, matching Axum's API
+    /// when preparing a router to be run with a server listener.
+    #[must_use]
+    pub const fn into_make_service(self) -> Self {
+        self
+    }
+
     /// Serve an entire directory as static files — the simplest, Nginx-like API.
     ///
     /// # Example
@@ -369,8 +472,9 @@ where
     /// use tachyon_web::Router;
     ///
     /// // Serve ./public/ at /, with index.html as the default.
-    /// let router = Router::<()>::new()
+    /// let router = Router::new()
     ///     .serve_static("./public");
+    /// # let _ = router.with_state(());
     /// ```
     #[must_use]
     pub fn serve_static(self, dir_path: impl AsRef<std::path::Path>) -> Self {
@@ -485,22 +589,32 @@ where
 
     /// Set a custom fallback handler for requests that don't match any route.
     #[must_use]
-    pub fn fallback<F, Fut, Res>(mut self, fallback: F) -> Self
+    pub fn fallback<H, T>(mut self, handler: H) -> Self
     where
-        F: Fn(Request<Bytes>) -> Fut + Clone + Send + Sync + 'static,
-        Fut: Future<Output = Res> + Send + 'static,
-        Res: IntoResponse + Send + 'static,
+        H: Handler<T, S>,
+        T: 'static,
     {
-        self.fallback = Some(Arc::new(move |req, _state| {
-            let fallback = fallback.clone();
-            Box::pin(async move { fallback(req).await.into_response() })
+        self.fallback = Some(Arc::new(move |req, state| {
+            let handler = handler.clone();
+            handler.call(req, state)
         }));
         self
     }
 
     /// Apply a middleware handler to ALL routes and the fallback registered in this `Router`.
     #[must_use]
-    pub fn hoop<F, Fut, Res>(mut self, middleware: F) -> Self
+    pub fn hoop<F, Fut, Res>(self, middleware: F) -> Self
+    where
+        F: Fn(Request<Bytes>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Res> + Send + 'static,
+        Res: IntoResponse + Send + 'static,
+    {
+        self.hoop_at(middleware::MiddlewarePosition::First, middleware)
+    }
+
+    /// Apply a middleware handler at a specific position (First/Last) to ALL routes and the fallback.
+    #[must_use]
+    pub fn hoop_at<F, Fut, Res>(mut self, position: middleware::MiddlewarePosition, middleware: F) -> Self
     where
         F: Fn(Request<Bytes>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Res> + Send + 'static,
@@ -509,7 +623,7 @@ where
         for (_path, method_router) in &mut self.routes {
             let mw = middleware.clone();
             let old_mr = std::mem::take(method_router);
-            *method_router = old_mr.hoop(mw);
+            *method_router = old_mr.hoop_at(position, mw);
         }
 
         if let Some(fallback) = self.fallback.take() {
@@ -520,32 +634,51 @@ where
                     state,
                 };
                 let fut = mw(req, next);
-                Box::pin(async move { fut.await.into_response() })
+                crate::routing::handler::ResponseFuture::Boxed(Box::pin(async move { fut.await.into_response() }))
             }));
         }
 
         self
     }
 
+    /// Route an incoming request directly, compiling the router on the fly.
+    /// Primarily useful for testing.
+    ///
+    /// # Errors
+    /// Panics if router compilation fails.
+    pub async fn handle_request(&self, req: Request<Bytes>) -> Response<Body>
+    where
+        S: Default,
+    {
+        let compiled = self.clone().compile().expect("Router compilation failed");
+        compiled.handle_request(req).await
+    }
+
     /// Build and compile the routing tree, returning a `CompiledRouter`.
     ///
     /// # Errors
     /// Returns `RouterError::DuplicateRoute` if the same path is registered twice.
-    pub fn compile(self) -> Result<CompiledRouter<S>, RouterError> {
+    pub fn compile(self) -> Result<CompiledRouter<S>, RouterError>
+    where
+        S: Default,
+    {
         let mut matcher: matchit::Router<MethodRouter<S>> = matchit::Router::new();
 
         let mut seen = std::collections::HashSet::new();
-        for (path, method_router) in self.routes {
+        for (path, mut method_router) in self.routes {
             if !seen.insert(path.clone()) {
                 return Err(RouterError::DuplicateRoute(path));
             }
+            method_router.compile_in_place();
             matcher.insert(path, method_router)?;
         }
+
+        let state = self.state.unwrap_or_else(|| Arc::new(S::default()));
 
         Ok(CompiledRouter {
             matcher,
             fallback: self.fallback,
-            state: self.state,
+            state,
         })
     }
 }
@@ -702,7 +835,7 @@ where
         let handler = effective_idx.and_then(|i| method_router.handlers[i].as_ref());
 
         if let Some(h) = handler {
-            let mut resp = h(req, self.state.clone()).await;
+            let mut resp = h.call(req, self.state.clone()).await;
             if is_head && effective_idx == Some(IDX_GET) {
                 *resp.body_mut() = Body::empty();
             }
@@ -843,7 +976,7 @@ mod tests {
     #[tokio::test]
     async fn test_trailing_slash_add() {
         // register route with trailing slash, request without
-        let router = Router::<()>::new()
+        let router = Router::new()
             .route("/about/", get(handle_root))
             .with_state(())
             .compile()
@@ -866,9 +999,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_custom_fallback() {
-        let router = Router::<()>::new()
+        let router = Router::new()
             .route("/", get(handle_root))
             .fallback(|_req: Request<Bytes>| async { (StatusCode::FOUND, "redirected") })
+            .with_state(())
             .compile()
             .expect("compile");
         let resp = router.handle_request(make_req("GET", "/missing")).await;
@@ -886,9 +1020,10 @@ mod tests {
             "v2"
         }
 
-        let result = Router::<()>::new()
+        let result = Router::new()
             .route("/dup", get(v1))
             .route("/dup", get(v2))
+            .with_state(())
             .compile();
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -924,9 +1059,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_nested_router() {
-        let api = Router::<()>::new().route("/status", get(handle_root));
-        let app = Router::<()>::new()
+        let api = Router::new().route("/status", get(handle_root));
+        let app = Router::new()
             .nest("/api/v1", api)
+            .with_state(())
             .compile()
             .expect("compile");
 
@@ -936,9 +1072,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_nested_router_root() {
-        let api = Router::<()>::new().route("/", get(handle_root));
-        let app = Router::<()>::new()
+        let api = Router::new().route("/", get(handle_root));
+        let app = Router::new()
             .nest("/api", api)
+            .with_state(())
             .compile()
             .expect("compile");
 
@@ -989,9 +1126,10 @@ mod tests {
         assert!(dup_err.to_string().contains("Duplicate route"));
 
         // Trigger matchit InsertError
-        let bad_router = Router::<()>::new()
+        let bad_router = Router::new()
             .route("/user/:id", get(dummy))
             .route("/user/*path", get(dummy))
+            .with_state(())
             .compile();
         assert!(bad_router.is_err());
         let insert_err = bad_router.unwrap_err();
@@ -1000,8 +1138,9 @@ mod tests {
         // 5. serve_static
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("index.html"), "hello static").unwrap();
-        let app_static = Router::<()>::new()
+        let app_static = Router::new()
             .serve_static(dir.path())
+            .with_state(())
             .compile()
             .unwrap();
         let resp = app_static.handle_request(make_req("GET", "/")).await;
@@ -1010,8 +1149,9 @@ mod tests {
         // 6. serve_file_dynamic
         let file_path = dir.path().join("dynamic.txt");
         std::fs::write(&file_path, "hello dynamic").unwrap();
-        let app_dynamic = Router::<()>::new()
+        let app_dynamic = Router::new()
             .serve_file_dynamic("/dyn", file_path.to_str().unwrap())
+            .with_state(())
             .compile()
             .unwrap();
 
@@ -1019,8 +1159,9 @@ mod tests {
         assert_eq!(resp_dyn.status(), StatusCode::OK);
 
         // serve_file_dynamic error path
-        let app_dyn_err = Router::<()>::new()
+        let app_dyn_err = Router::new()
             .serve_file_dynamic("/dyn_err", "/nonexistent/file")
+            .with_state(())
             .compile()
             .unwrap();
         let resp_dyn_err = app_dyn_err
@@ -1029,15 +1170,15 @@ mod tests {
         assert_eq!(resp_dyn_err.status(), StatusCode::NOT_FOUND);
 
         // 7. Nest empty nested_path
-        let sub = Router::<()>::new().route("/", get(dummy));
-        let nested_empty = Router::<()>::new().nest("", sub).compile().unwrap();
+        let sub = Router::new().route("/", get(dummy));
+        let nested_empty = Router::new().nest("", sub).with_state(()).compile().unwrap();
         let resp_nested = nested_empty.handle_request(make_req("GET", "/")).await;
         assert_eq!(resp_nested.status(), StatusCode::OK);
 
         // 8. Router merge
-        let r1 = Router::<()>::new().route("/r1", get(dummy));
-        let r2 = Router::<()>::new().route("/r2", get(dummy));
-        let merged = r1.merge(r2).compile().unwrap();
+        let r1 = Router::new().route("/r1", get(dummy));
+        let r2 = Router::new().route("/r2", get(dummy));
+        let merged = r1.merge(r2).with_state(()).compile().unwrap();
         assert_eq!(
             merged.handle_request(make_req("GET", "/r1")).await.status(),
             StatusCode::OK

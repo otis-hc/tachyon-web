@@ -130,7 +130,7 @@ struct StaticAsset {
 ///
 /// # async fn example() -> std::io::Result<()> {
 /// // Simple: serve ./public/ at /, index.html as default
-/// let router = Router::<()>::new()
+/// let router = Router::new()
 ///     .serve_static("./public");
 ///
 /// // Advanced: with preloading + CSP auto-hashing
@@ -138,7 +138,7 @@ struct StaticAsset {
 ///     .index("index.html")
 ///     .with_csp(CspManager::new())
 ///     .preload().await?;
-/// let router = Router::<()>::new().serve_dir("/", sd);
+/// let router = Router::new().serve_dir("/", sd);
 /// # Ok(())
 /// # }
 /// ```
@@ -756,7 +756,7 @@ mod tests {
             .body(Bytes::new())
             .unwrap();
         let h = router.handlers[super::super::IDX_GET].as_ref().unwrap();
-        let resp = h(req, Arc::new(())).await;
+        let resp = h.call(req, Arc::new(())).await;
         assert_eq!(resp.status(), StatusCode::OK);
     }
 }

@@ -169,7 +169,7 @@ where
 ///
 /// #[tokio::main]
 /// async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-///     let app = Router::<()>::new().route("/", get(hello)).compile()?;
+///     let app = Router::new().route("/", get(hello));
 ///     let listener = TcpListener::bind("0.0.0.0:8080").await?;
 ///     Server::new(app).serve_http(listener).await?;
 ///     Ok(())
@@ -201,21 +201,24 @@ where
     }
 }
 
-impl<S> Server<S>
-where
-    S: Clone + Send + Sync + 'static,
-{
-    /// Creates a new `Server` with default settings and the given compiled router.
-    pub const fn new(router: CompiledRouter<S>) -> Self {
+impl Server<()> {
+    /// Creates a new `Server` with default settings and the given router.
+    pub fn new(router: crate::routing::Router<()>) -> Self {
+        let compiled = router.compile().expect("Router compilation failed");
         Self {
-            router,
+            router: compiled,
             max_body_size: 10 * 1024 * 1024, // 10 MiB
             max_connections: 10000,          // 10,000 max concurrent connections
             #[cfg(feature = "tls")]
             custom_crypto_provider: None,
         }
     }
+}
 
+impl<S> Server<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
     /// Overrides the maximum request body size (in bytes).
     ///
     /// Requests whose body exceeds this limit are rejected with `413 Content Too Large`
@@ -224,7 +227,7 @@ where
     /// # Example
     /// ```rust,no_run
     /// # use tachyon_web::{Router, Server};
-    /// # let router = Router::<()>::new().compile().unwrap();
+    /// # let router = Router::new();
     /// let server = Server::new(router).max_body_size(64 * 1024 * 1024); // 64 MiB
     /// ```
     #[must_use]
@@ -250,6 +253,17 @@ where
         self
     }
 
+    /// Starts a pure plaintext HTTP server on a parsed `SocketAddr`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server fails to run.
+    pub async fn start_http_addr(self, addr: std::net::SocketAddr) -> Result<(), std::io::Error> {
+        run_worker_pool(self, addr, None, |server, listener| async move {
+            server.serve_http(listener).await
+        }).await
+    }
+
     /// Starts a pure plaintext HTTP server.
     ///
     /// # Arguments
@@ -262,8 +276,33 @@ where
         let addr: std::net::SocketAddr = http_addr
             .parse()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        run_worker_pool(self, addr, None, |server, listener| async move {
-            server.serve_http(listener).await
+        self.start_http_addr(addr).await
+    }
+
+    /// Starts a pure HTTPS server (HTTP/1.1 and HTTP/2 over TLS) using a custom `rustls::ServerConfig`.
+    ///
+    /// This provides advanced control for users who want to configure TLS themselves,
+    /// without relying on `cert-gen` or Let's Encrypt automation.
+    ///
+    /// # Arguments
+    /// - `tls_addr`: The address to bind for TLS (e.g., `"0.0.0.0:443"`).
+    /// - `config`: A configured `rustls::ServerConfig`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if parsing the bind address fails or the server fails to run.
+    #[cfg(feature = "tls")]
+    pub async fn start_https_with_config_addr(
+        self,
+        addr: std::net::SocketAddr,
+        config: rustls::ServerConfig,
+    ) -> Result<(), std::io::Error> {
+        let config = Arc::new(config);
+        run_worker_pool(self, addr, None, move |server, listener| {
+            let config = config.clone();
+            async move {
+                server.serve_https_config(listener, (*config).clone()).await
+            }
         }).await
     }
 
@@ -288,13 +327,7 @@ where
         let addr: std::net::SocketAddr = tls_addr
             .parse()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        let config = Arc::new(config);
-        run_worker_pool(self, addr, None, move |server, listener| {
-            let config = config.clone();
-            async move {
-                server.serve_https_config(listener, (*config).clone()).await
-            }
-        }).await
+        self.start_https_with_config_addr(addr, config).await
     }
 
     /// Starts HTTPS (HTTP/1.1 + HTTP/2 over TLS) and HTTP/3 (QUIC) using a custom `rustls::ServerConfig`.
@@ -443,7 +476,7 @@ where
     /// async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     ///     #[cfg(feature = "lets-encrypt")]
     ///     {
-    ///         let app = Router::<()>::new().route("/", get(hello)).compile()?;
+    ///         let app = Router::new().route("/", get(hello));
     ///
     ///         Server::new(app)
     ///             .serve_all_acme(
@@ -875,5 +908,179 @@ pub async fn serve_http_redirect_and_challenges(
                 )
                 .await;
         }));
+    }
+}
+
+/// Start serving requests from the given `TcpListener` using the provided `Router`.
+///
+/// This resolves the listener's local address, automatically compiles the router,
+/// and runs the high-performance worker pool.
+///
+/// # Errors
+///
+/// Returns an error if compiling the router fails, or if binding/running the server workers fails.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    router: crate::routing::Router<()>,
+) -> Result<(), std::io::Error> {
+    let addr = listener.local_addr()?;
+    // drop the listener so the port is free to bind SO_REUSEPORT sockets in the worker pool
+    drop(listener);
+
+    let server = Server::new(router);
+    server.start_http_addr(addr).await
+}
+
+/// Configuration for custom rustls server.
+#[cfg(feature = "tls")]
+#[derive(Clone)]
+pub struct RustlsConfig {
+    pub(crate) server_config: Arc<rustls::ServerConfig>,
+}
+
+#[cfg(feature = "tls")]
+impl std::fmt::Debug for RustlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RustlsConfig").finish_non_exhaustive()
+    }
+}
+
+
+#[cfg(feature = "tls")]
+impl RustlsConfig {
+    /// Create a new `RustlsConfig` from PEM-formatted certificate chain and private key bytes.
+    ///
+    /// # Errors
+    /// Returns an error if the certificates or private key cannot be parsed, or if the config is invalid.
+    #[allow(clippy::unused_async)]
+    pub async fn from_pem(cert: Vec<u8>, key: Vec<u8>) -> Result<Self, std::io::Error> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use rustls_pemfile::{certs, private_key};
+
+        let mut cert_reader = std::io::BufReader::new(cert.as_slice());
+        let cert_chain: Vec<CertificateDer<'static>> =
+            certs(&mut cert_reader).filter_map(std::result::Result::ok).collect();
+
+        let mut key_reader = std::io::BufReader::new(key.as_slice());
+        let key_der: PrivateKeyDer<'static> = private_key(&mut key_reader)
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Failed to read private key: {e}"),
+                )
+            })?
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "No private key found in PEM")
+            })?;
+
+        let mut server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, key_der)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+
+        server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+        Ok(Self {
+            server_config: Arc::new(server_config),
+        })
+    }
+}
+
+/// Create an HTTPS server bound to the given `SocketAddr` using the provided `RustlsConfig`.
+#[cfg(feature = "tls")]
+#[must_use]
+pub const fn bind_rustls(addr: std::net::SocketAddr, config: RustlsConfig) -> HttpsServer {
+    HttpsServer {
+        addr,
+        config,
+        serve_http3: false,
+    }
+}
+
+/// An HTTPS server ready to be run.
+#[cfg(feature = "tls")]
+pub struct HttpsServer {
+    addr: std::net::SocketAddr,
+    config: RustlsConfig,
+    serve_http3: bool,
+}
+
+#[cfg(feature = "tls")]
+impl std::fmt::Debug for HttpsServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpsServer")
+            .field("addr", &self.addr)
+            .field("serve_http3", &self.serve_http3)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "tls")]
+impl HttpsServer {
+    /// Enable or disable HTTP/3 (QUIC) support on the same port.
+    ///
+    /// Note: HTTP/3 requires the `http3` feature to be enabled.
+    #[must_use]
+    pub const fn serve_http3(mut self, enable: bool) -> Self {
+        self.serve_http3 = enable;
+        self
+    }
+
+    /// Run the server with the given router.
+    ///
+    /// # Errors
+    /// Returns an error if compiling the router or running the server fails.
+    pub async fn serve(self, router: crate::routing::Router<()>) -> Result<(), std::io::Error> {
+        let server = Server::new(router);
+        let mut rustls_config = (*self.config.server_config).clone();
+
+        #[cfg(feature = "http3")]
+        if self.serve_http3 {
+            // Ensure ALPN lists "h3"
+            if !rustls_config.alpn_protocols.iter().any(|p| p == b"h3") {
+                rustls_config.alpn_protocols.insert(0, b"h3".to_vec());
+            }
+
+            let tls_config_arc = Arc::new(rustls_config.clone());
+            let quic_tls = s2n_quic::provider::tls::rustls::Server::from(tls_config_arc);
+            let quic_limits = s2n_quic::provider::limits::Limits::new()
+                .with_data_window(1_048_576)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .with_bidirectional_local_data_window(1_048_576)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .with_bidirectional_remote_data_window(1_048_576)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .with_initial_round_trip_time(Duration::from_millis(100))
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .with_max_open_remote_bidirectional_streams(4096)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .with_ack_elicitation_interval(4)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .with_active_connection_migration(false)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .with_max_active_connection_ids(2)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .with_max_handshake_duration(Duration::from_secs(5))
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+            let quic_server = s2n_quic::Server::builder()
+                .with_tls(quic_tls)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .with_limits(quic_limits)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .with_io(self.addr)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .start()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+            let server_h3 = server.clone();
+            tokio::spawn(async move {
+                let _ = server_h3.serve_h3(quic_server).await;
+            });
+        }
+
+        server
+            .start_https_with_config_addr(self.addr, rustls_config)
+            .await
     }
 }

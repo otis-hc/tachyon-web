@@ -41,8 +41,7 @@ async fn test_server_e2e() {
         .route("/user/:id/:name", get(handle_user))
         .with_state(AppState::default());
 
-    let compiled = app.compile().expect("compile router");
-    let server = Server::new(compiled);
+    let server = Server::new(app);
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
