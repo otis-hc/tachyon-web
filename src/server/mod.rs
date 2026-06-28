@@ -117,6 +117,7 @@ where
                 let server_clone = Server {
                     router: server.router.clone(),
                     max_body_size: server.max_body_size,
+                    max_connections: server.max_connections,
                     #[cfg(feature = "tls")]
                     custom_crypto_provider: server.custom_crypto_provider.clone(),
                 };
@@ -160,6 +161,8 @@ pub struct Server<S> {
     pub(crate) router: CompiledRouter<S>,
     /// Maximum permitted request body size in bytes (default: 10 MiB).
     pub max_body_size: usize,
+    /// Maximum number of concurrent active TCP connections.
+    pub max_connections: usize,
     #[cfg(feature = "tls")]
     pub(crate) custom_crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
 }
@@ -172,6 +175,7 @@ where
         Self {
             router: self.router.clone(),
             max_body_size: self.max_body_size,
+            max_connections: self.max_connections,
             #[cfg(feature = "tls")]
             custom_crypto_provider: self.custom_crypto_provider.clone(),
         }
@@ -187,6 +191,7 @@ where
         Self {
             router,
             max_body_size: 10 * 1024 * 1024, // 10 MiB
+            max_connections: 10000,          // 10,000 max concurrent connections
             #[cfg(feature = "tls")]
             custom_crypto_provider: None,
         }
@@ -206,6 +211,13 @@ where
     #[must_use]
     pub const fn max_body_size(mut self, size: usize) -> Self {
         self.max_body_size = size;
+        self
+    }
+
+    /// Overrides the maximum number of concurrent connections (default: 10,000).
+    #[must_use]
+    pub const fn max_connections(mut self, limit: usize) -> Self {
+        self.max_connections = limit;
         self
     }
 
@@ -319,6 +331,7 @@ where
         let server_h3 = Self {
             router: self.router.clone(),
             max_body_size: self.max_body_size,
+            max_connections: self.max_connections,
             #[cfg(feature = "tls")]
             custom_crypto_provider: self.custom_crypto_provider.clone(),
         };
@@ -540,6 +553,7 @@ where
             let server_h3 = Self {
                 router: self.router.clone(),
                 max_body_size: self.max_body_size,
+                max_connections: self.max_connections,
                 custom_crypto_provider: self.custom_crypto_provider.clone(),
             };
             drop(tokio::spawn(async move {
@@ -662,6 +676,7 @@ where
             let server_h3 = Self {
                 router: self.router.clone(),
                 max_body_size: self.max_body_size,
+                max_connections: self.max_connections,
                 custom_crypto_provider: self.custom_crypto_provider.clone(),
             };
             drop(tokio::spawn(async move {
@@ -763,6 +778,10 @@ fn parse_port(addr: &str, default_port: u16) -> u16 {
         .unwrap_or(default_port)
 }
 
+pub(crate) fn is_resource_exhaustion(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(23 | 24 | 10024))
+}
+
 /// Runs a plain HTTP listener that serves two functions:
 ///
 /// 1. **ACME HTTP-01 challenges**: Any request to `/.well-known/acme-challenge/<token>`
@@ -785,6 +804,9 @@ pub async fn serve_http_redirect_and_challenges(
             Ok(c) => c,
             Err(e) => {
                 tracing::error!("[http-redirect] Accept error: {e}");
+                if is_resource_exhaustion(&e) {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
                 continue;
             }
         };

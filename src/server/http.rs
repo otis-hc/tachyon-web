@@ -45,6 +45,8 @@ where
     pub async fn serve_http(self, listener: TcpListener) -> Result<(), std::io::Error> {
         crate::server::enforce_fips_compliance()?;
         let state = Arc::new(self);
+        let connection_semaphore = Arc::new(tokio::sync::Semaphore::new(state.max_connections));
+
         // Build once outside the loop — `clone()` inside is a few pointer copies.
         let http1_builder = {
             let mut b = hyper::server::conn::http1::Builder::new();
@@ -58,10 +60,18 @@ where
         };
 
         loop {
+            let Ok(permit) = connection_semaphore.clone().acquire_owned().await else {
+                break;
+            };
+
             let (stream, peer) = match listener.accept().await {
                 Ok(c) => c,
                 Err(e) => {
+                    drop(permit);
                     tracing::error!("[http] Accept error: {}", e);
+                    if crate::server::is_resource_exhaustion(&e) {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
                     continue;
                 }
             };
@@ -80,6 +90,7 @@ where
                 if let Err(e) = builder.serve_connection(io, svc).await {
                     tracing::debug!("[http] Connection error: {}", e);
                 }
+                drop(permit);
             };
 
             IS_LOCAL_WORKER.with(|flag| {
@@ -90,6 +101,7 @@ where
                 }
             });
         }
+        Ok(())
     }
 
     /// Serve HTTP/1.1 and HTTP/2 over TLS (HTTPS) on the given listener and acceptor.
@@ -105,12 +117,21 @@ where
     ) -> Result<(), std::io::Error> {
         crate::server::enforce_fips_compliance()?;
         let state = Arc::new(self);
+        let connection_semaphore = Arc::new(tokio::sync::Semaphore::new(state.max_connections));
 
         loop {
+            let Ok(permit) = connection_semaphore.clone().acquire_owned().await else {
+                break;
+            };
+
             let (tcp_stream, peer) = match listener.accept().await {
                 Ok(c) => c,
                 Err(e) => {
+                    drop(permit);
                     tracing::error!("[https] Accept error: {}", e);
+                    if crate::server::is_resource_exhaustion(&e) {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
                     continue;
                 }
             };
@@ -126,6 +147,7 @@ where
             let serve_fut = async move {
                 let Ok(Ok(tls_stream)) = tokio::time::timeout(REQUEST_TIMEOUT, acceptor.accept(tcp_stream))
                     .await else {
+                        drop(permit);
                         return;
                     };
 
@@ -148,11 +170,13 @@ where
                         .initial_stream_window_size(1024 * 1024)
                         .initial_connection_window_size(1024 * 1024)
                         .max_frame_size(16384)
+                        .max_concurrent_streams(200)
                         .keep_alive_timeout(REQUEST_TIMEOUT);
                     
                     if let Err(e) = builder.serve_connection(io, svc).await {
                         tracing::debug!("[https] HTTP/2 Connection error: {}", e);
                     }
+                    drop(permit);
                     return;
                 }
 
@@ -167,6 +191,7 @@ where
                 if let Err(e) = builder.serve_connection(io, svc).await {
                     tracing::debug!("[https] HTTP/1.1 Connection error: {}", e);
                 }
+                drop(permit);
             };
 
             IS_LOCAL_WORKER.with(|flag| {
@@ -177,6 +202,7 @@ where
                 }
             });
         }
+        Ok(())
     }
 
     /// Serve HTTP/1.1 and HTTP/2 over TLS (HTTPS) on the given listener with a custom `rustls::ServerConfig`.

@@ -131,8 +131,8 @@ pub mod tls;
 pub use http::error::{Error, Result};
 pub use http::response::{IntoResponse, Redirect};
 pub use routing::extract::{
-    ConnectInfo, Cookies, Extension, Form, FromRef, FromRequest, FromRequestParts, Host, Json,
-    OriginalUri, Path, Query, State,
+    ConnectInfo, Cookies, Extension, Form, FromRef, FromRequest, FromRequestParts,
+    OriginalUri, Path, Query, State, Host, Json,
 };
 pub use routing::handler::{BoxedFuture, BoxedHandler, Handler};
 pub use routing::middleware::Next;
