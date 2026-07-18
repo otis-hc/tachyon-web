@@ -17,6 +17,7 @@ categories = ["web-programming", "development-tools::debugging", "development-to
 # Async & Concurrency
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync", "io-util", "fs"] }
 tokio-util = { version = "0.7", features = ["io"] }
+pin-project-lite = "0.2"
 
 # HTTP & Web
 hyper = { version = "1", default-features = false, features = ["server", "http1"] }
@@ -51,6 +52,12 @@ cookie = { version = "0.18", features = ["percent-encode"] }
 base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
 core_affinity = "0.8"
 
+# Optional Tower interop (see the `tower` feature) — not used on the native hot path.
+tower = { version = "0.5", default-features = false, features = ["util"], optional = true }
+# Optional WebSocket support (see the `ws` feature).
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+
 [dev-dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "cookies", "form"] }
 tempfile = "3.27"
@@ -68,6 +75,8 @@ csp = ["dep:base64", "dep:aws-lc-rs"]
 fips = ["aws-lc-rs?/fips", "rustls?/fips", "instant-acme?/fips", "rcgen?/fips", "tls"]
 lets-encrypt = ["dep:instant-acme", "tls", "cert-gen", "dep:x509-parser"]
 "tls1.3-only" = ["tls"]
+tower = ["dep:tower"]
+ws = ["dep:tokio-tungstenite", "dep:futures-util"]
 
 [workspace]
 members = [

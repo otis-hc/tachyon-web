@@ -21,7 +21,7 @@ impl<S> std::fmt::Debug for Next<S> {
 impl<S: Send + Sync + 'static> Next<S> {
     /// Executes the next handler in the pipeline.
     #[inline]
-    pub async fn run(self, req: Request<bytes::Bytes>) -> Response<Body> {
+    pub async fn run(self, req: Request<Body>) -> Response<Body> {
         let Self { handler, state } = self;
         handler(req, state).await
     }
@@ -36,7 +36,7 @@ impl<S: Send + Sync + 'static> Next<S> {
 
 /// A boxed middleware closure.
 pub type BoxedMiddleware<S> = Arc<
-    dyn Fn(Request<bytes::Bytes>, Next<S>) -> crate::routing::handler::BoxedFuture + Send + Sync,
+    dyn Fn(Request<Body>, Next<S>) -> crate::routing::handler::BoxedFuture + Send + Sync,
 >;
 
 /// Position of the middleware in the execution chain.
@@ -95,7 +95,7 @@ impl<S: Send + Sync + 'static> MethodHandler<S> {
     }
 
     /// Execute the handler chain.
-    pub async fn call(&self, req: Request<bytes::Bytes>, state: Arc<S>) -> Response<Body> {
+    pub async fn call(&self, req: Request<Body>, state: Arc<S>) -> Response<Body> {
         if let Some(compiled) = &self.compiled {
             compiled(req, state).await
         } else {

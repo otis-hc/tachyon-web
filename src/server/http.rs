@@ -1,14 +1,65 @@
 use crate::http::response::Body;
 use crate::server::{IS_LOCAL_WORKER, REQUEST_TIMEOUT, Server, TLS_HANDSHAKE_TIMEOUT};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Limited};
+use hyper::body::{Body as HyperBody, Frame, SizeHint};
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{Method, Request, Response};
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use tokio::net::TcpListener;
 #[cfg(feature = "tls")]
 use tokio_rustls::TlsAcceptor;
+
+pin_project_lite::pin_project! {
+    /// Wraps an incoming request body with an absolute deadline for fully reading it.
+    ///
+    /// Bodies are streamed lazily now (see `hyper_handler`), so a handler that never
+    /// touches the body (e.g. an arity-0 route) would otherwise never be bounded by any
+    /// timeout — the client could send headers, declare a `Content-Length`, and simply
+    /// never send the body, holding the connection open indefinitely. This restores the
+    /// same bound `REQUEST_TIMEOUT` previously enforced by eager buffering, without
+    /// requiring anything to actually poll the body for it to apply.
+    struct DeadlineBody {
+        #[pin]
+        inner: hyper::body::Incoming,
+        #[pin]
+        deadline: tokio::time::Sleep,
+    }
+}
+
+impl HyperBody for DeadlineBody {
+    type Data = Bytes;
+    type Error = crate::http::error::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        if this.deadline.poll(cx).is_ready() {
+            return Poll::Ready(Some(Err(crate::http::error::Error::Rejection {
+                status: hyper::StatusCode::REQUEST_TIMEOUT,
+                message: "Timed out reading request body".to_string(),
+            })));
+        }
+        match this.inner.poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e.into()))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct LocalExecutor;
@@ -87,7 +138,7 @@ where
             let serve_fut = async move {
                 let io = hyper_util::rt::TokioIo::new(stream);
                 let svc = service_fn(move |req| hyper_handler(state.clone(), req, peer));
-                if let Err(e) = builder.serve_connection(io, svc).await {
+                if let Err(e) = builder.serve_connection(io, svc).with_upgrades().await {
                     tracing::debug!("[http] Connection error: {}", e);
                 }
                 drop(permit);
@@ -189,7 +240,7 @@ where
                     .keep_alive(true)
                     .max_buf_size(8192);
 
-                if let Err(e) = builder.serve_connection(io, svc).await {
+                if let Err(e) = builder.serve_connection(io, svc).with_upgrades().await {
                     tracing::debug!("[https] HTTP/1.1 Connection error: {}", e);
                 }
                 drop(permit);
@@ -233,36 +284,23 @@ where
 {
     let (parts, incoming_body) = req.into_parts();
 
-    let body_bytes = if parts.method == Method::GET || parts.method == Method::HEAD {
-        Bytes::new()
+    // The body is *not* buffered here. It's handed to the router as a live stream
+    // (`Body::Stream`) and only collected into memory when — and if — a handler's
+    // extractor actually asks for it (`Bytes`, `String`, `Json`, `Form` all collect
+    // lazily via `Body::collect_bytes`, enforcing `max_body_size` at that point via
+    // the `MaxBodySize` extension below). Handlers that only need `Path`/`Query`/
+    // `State`/headers never pay for buffering a body they never touch, and handlers
+    // that want true streaming can extract `BodyStream` or `Request<Body>` directly.
+    let body = if parts.method == Method::GET || parts.method == Method::HEAD {
+        Body::empty()
     } else {
-        let limited_body = Limited::new(incoming_body, state.max_body_size);
-        match tokio::time::timeout(REQUEST_TIMEOUT, limited_body.collect()).await {
-            Ok(Ok(collected)) => collected.to_bytes(),
-            Ok(Err(e)) => {
-                let is_limit = e
-                    .downcast_ref::<http_body_util::LengthLimitError>()
-                    .is_some();
-                let status = if is_limit {
-                    StatusCode::PAYLOAD_TOO_LARGE
-                } else {
-                    StatusCode::BAD_REQUEST
-                };
-                return Ok(Response::builder()
-                    .status(status)
-                    .body(Body::empty())
-                    .unwrap_or_else(|_| Response::new(Body::empty())));
-            }
-            Err(_) => {
-                return Ok(Response::builder()
-                    .status(StatusCode::REQUEST_TIMEOUT)
-                    .body(Body::empty())
-                    .unwrap_or_else(|_| Response::new(Body::empty())));
-            }
-        }
+        Body::stream(DeadlineBody {
+            inner: incoming_body,
+            deadline: tokio::time::sleep(REQUEST_TIMEOUT),
+        })
     };
 
-    let mut rebuild_req = Request::from_parts(parts, body_bytes);
+    let mut rebuild_req = Request::from_parts(parts, body);
     let orig_uri = rebuild_req.uri().clone();
     rebuild_req
         .extensions_mut()
@@ -270,6 +308,9 @@ where
     rebuild_req
         .extensions_mut()
         .insert(crate::routing::extract::ConnectInfo(peer));
+    rebuild_req
+        .extensions_mut()
+        .insert(crate::routing::extract::MaxBodySize(state.max_body_size));
 
     let resp = state.router.handle_request(rebuild_req).await;
     Ok(resp)

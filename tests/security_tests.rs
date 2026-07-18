@@ -10,9 +10,9 @@
 )]
 #![cfg(feature = "csp")]
 
-use bytes::Bytes;
 use hyper::Request;
 use std::fs;
+use tachyon_web::http::response::Body;
 use tachyon_web::routing::Router;
 use tachyon_web::routing::static_dir::ServeDir;
 use tachyon_web::security::csp::CspManager;
@@ -94,7 +94,7 @@ async fn test_csp_static_dir_e2e() {
     // Test HTML file - should have CSP header
     let req = Request::builder()
         .uri("/public/index.html")
-        .body(Bytes::new())
+        .body(Body::empty())
         .unwrap();
     let resp = router.handle_request(req).await;
 
@@ -112,7 +112,7 @@ async fn test_csp_static_dir_e2e() {
     // Test CSS file - should NOT have CSP header
     let req_css = Request::builder()
         .uri("/public/style.css")
-        .body(Bytes::new())
+        .body(Body::empty())
         .unwrap();
     let resp_css = router.handle_request(req_css).await;
 

@@ -22,6 +22,7 @@
 #![cfg(feature = "lets-encrypt")]
 
 use bytes::Bytes;
+use tachyon_web::http::response::Body;
 use hyper::{Request, StatusCode};
 use tachyon_web::routing::Router;
 use tachyon_web::tls::acme::{
@@ -154,7 +155,7 @@ async fn test_router_intercepts_acme_challenge() {
         .uri(format!(
             "http://localhost/.well-known/acme-challenge/{token}"
         ))
-        .body(Bytes::new())
+        .body(Body::empty())
         .unwrap();
 
     let resp = router.handle_request(req).await;
@@ -189,7 +190,7 @@ async fn test_router_challenge_not_registered_falls_through_to_404() {
 
     let req = Request::builder()
         .uri("http://localhost/.well-known/acme-challenge/unregistered-token")
-        .body(Bytes::new())
+        .body(Body::empty())
         .unwrap();
 
     let resp = router.handle_request(req).await;
@@ -213,7 +214,7 @@ async fn test_router_normal_routes_not_affected_by_acme() {
 
     let req = Request::builder()
         .uri("http://localhost/")
-        .body(Bytes::new())
+        .body(Body::empty())
         .unwrap();
 
     let resp = router.handle_request(req).await;
@@ -447,7 +448,7 @@ async fn test_challenge_empty_token_not_served() {
 
     let req = Request::builder()
         .uri("http://localhost/.well-known/acme-challenge/")
-        .body(Bytes::new())
+        .body(Body::empty())
         .unwrap();
 
     let resp = router.handle_request(req).await;
@@ -473,7 +474,7 @@ async fn test_challenge_path_prefix_not_intercepted_as_challenge() {
 
     let req = Request::builder()
         .uri("http://localhost/.well-known/acme-challenge/custom")
-        .body(Bytes::new())
+        .body(Body::empty())
         .unwrap();
 
     let resp = router.handle_request(req).await;

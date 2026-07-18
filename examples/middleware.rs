@@ -7,7 +7,11 @@ use std::net::SocketAddr;
 use std::time::Instant;
 use tachyon_web::http::header::AUTHORIZATION;
 use tachyon_web::http::{Request, StatusCode};
-use tachyon_web::{MiddlewarePosition, Next, Router, response::IntoResponse, routing::get};
+use tachyon_web::{
+    MiddlewarePosition, Next, Router,
+    response::{Body, IntoResponse},
+    routing::get,
+};
 
 // ─── Shared State ────────────────────────────────────────────────────────────
 
@@ -20,7 +24,7 @@ struct AppState {
 
 /// A logging middleware that measures request duration.
 /// Applied globally on the main router to run on all endpoints.
-async fn request_timer(req: Request<bytes::Bytes>, next: Next<AppState>) -> impl IntoResponse {
+async fn request_timer(req: Request<Body>, next: Next<AppState>) -> impl IntoResponse {
     let start = Instant::now();
     let path = req.uri().path().to_owned();
 
@@ -37,7 +41,7 @@ async fn request_timer(req: Request<bytes::Bytes>, next: Next<AppState>) -> impl
 
 /// An authentication middleware that checks for a bearer token in the headers.
 /// Applied only on the secure nested router to protect specific endpoints.
-async fn mock_auth(req: Request<bytes::Bytes>, next: Next<AppState>) -> impl IntoResponse {
+async fn mock_auth(req: Request<Body>, next: Next<AppState>) -> impl IntoResponse {
     let path = req.uri().path().to_owned();
     println!("🔑 [Auth Middleware] Checking authorization for: {path}");
 

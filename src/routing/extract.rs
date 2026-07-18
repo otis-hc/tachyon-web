@@ -1,6 +1,7 @@
 //! Type-safe request extractors.
 
 use crate::http::error::Error;
+use crate::http::response::Body;
 use bytes::Bytes;
 
 use cookie::{Cookie, CookieJar};
@@ -8,6 +9,7 @@ use hyper::header::HeaderMap;
 use hyper::{Method, StatusCode, Uri};
 use serde::de::DeserializeOwned;
 use std::convert::Infallible;
+use std::future::Future;
 
 /// Trait for extracting data from request parts (metadata).
 pub trait FromRequestParts<S>: Sized + Send {
@@ -26,7 +28,13 @@ pub trait FromRequestParts<S>: Sized + Send {
 }
 
 /// Trait for extracting data from a request (possibly consuming the body).
-pub trait FromRequest<S>: Sized + Send {
+///
+/// This is `async` so extractors can await the body being streamed in — the
+/// request body is not necessarily fully buffered before your handler runs (see
+/// [`crate::routing::extract::BodyStream`]). Extractors that only need the parts
+/// (headers, method, URI, state) should implement [`FromRequestParts`] instead,
+/// which stays synchronous and is cheaper to call.
+pub trait FromRequest<S: Sync>: Sized + Send {
     /// The rejection type returned if extraction fails.
     type Rejection: crate::http::response::IntoResponse + Send + 'static;
 
@@ -35,7 +43,29 @@ pub trait FromRequest<S>: Sized + Send {
     /// # Errors
     ///
     /// Returns a rejection if the extraction from the request body/parts fails.
-    fn from_request(req: hyper::Request<Bytes>, state: &S) -> Result<Self, Self::Rejection>;
+    fn from_request(
+        req: hyper::Request<Body>,
+        state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send;
+}
+
+/// The maximum request-body size assumed by body-buffering extractors
+/// (`Bytes`, `String`, `Json`, `Form`) when no [`MaxBodySize`] extension is
+/// present on the request — e.g. when calling [`crate::routing::CompiledRouter::handle_request`]
+/// directly rather than through [`crate::server::Server`], which always sets it
+/// from `Server::max_body_size`.
+pub(crate) const DEFAULT_MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
+
+/// Internal: the configured maximum request-body size, threaded through request
+/// extensions (by the connection layer) so body-buffering extractors can enforce
+/// it without needing direct access to the `Server` that's handling the request.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MaxBodySize(pub usize);
+
+pub(crate) fn max_body_size(extensions: &hyper::http::Extensions) -> usize {
+    extensions
+        .get::<MaxBodySize>()
+        .map_or(DEFAULT_MAX_BODY_SIZE, |m| m.0)
 }
 
 /// Helper trait to obtain sub-state from app state.
@@ -70,11 +100,12 @@ where
 
 impl<S, T> FromRequest<S> for State<T>
 where
+    S: Sync,
     T: FromRef<S> + Send + Sync + 'static,
 {
     type Rejection = Infallible;
 
-    fn from_request(req: hyper::Request<Bytes>, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(req: hyper::Request<Body>, state: &S) -> Result<Self, Self::Rejection> {
         let (mut parts, _) = req.into_parts();
         Self::from_request_parts(&mut parts, state)
     }
@@ -353,12 +384,237 @@ fn decode_query_param(s: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Extractor for URI path parameters.
+///
+/// Supports three shapes, matching Axum:
+/// - A single scalar: `Path<u32>` on a route with exactly one param.
+/// - A tuple: `Path<(String, u32)>`, deserialized positionally in route order.
+/// - A struct/map: `Path<MyStruct>`, deserialized by param name (the common case).
 #[derive(Debug, Clone)]
 pub struct Path<T>(pub T);
 
 /// Internal path parameters container stored in request extensions.
 #[derive(Debug, Clone)]
 pub struct PathParams(pub Vec<(String, String)>);
+
+/// A `serde::Deserializer` over route path parameters that supports scalar,
+/// tuple, and map/struct deserialization targets, mirroring Axum's `Path`
+/// extractor semantics.
+struct PathDeserializer<'de> {
+    params: &'de [(String, String)],
+}
+
+impl<'de> PathDeserializer<'de> {
+    fn single_value(&self) -> Result<&'de str, serde::de::value::Error> {
+        match self.params {
+            [(_, v)] => Ok(v.as_str()),
+            _ => Err(serde::de::Error::custom(format!(
+                "wrong number of path parameters: expected 1, got {}",
+                self.params.len()
+            ))),
+        }
+    }
+
+    const fn value_deserializer(val: &'de str) -> CoercingCowDeserializer<'de> {
+        CoercingCowDeserializer {
+            val: std::borrow::Cow::Borrowed(val),
+        }
+    }
+
+    fn map_deserializer(
+        &self,
+    ) -> serde::de::value::MapDeserializer<
+        'de,
+        impl Iterator<Item = (std::borrow::Cow<'de, str>, CoercingCowDeserializer<'de>)>,
+        serde::de::value::Error,
+    > {
+        serde::de::value::MapDeserializer::new(self.params.iter().map(|(k, v)| {
+            (
+                std::borrow::Cow::Borrowed(k.as_str()),
+                CoercingCowDeserializer {
+                    val: std::borrow::Cow::Borrowed(v.as_str()),
+                },
+            )
+        }))
+    }
+}
+
+struct PathParamsSeqAccess<'de> {
+    iter: std::slice::Iter<'de, (String, String)>,
+}
+
+impl<'de> serde::de::SeqAccess<'de> for PathParamsSeqAccess<'de> {
+    type Error = serde::de::value::Error;
+
+    fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
+    where
+        T: serde::de::DeserializeSeed<'de>,
+    {
+        match self.iter.next() {
+            Some((_, v)) => seed
+                .deserialize(CoercingCowDeserializer {
+                    val: std::borrow::Cow::Borrowed(v.as_str()),
+                })
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.iter.len())
+    }
+}
+
+macro_rules! path_deserialize_scalar {
+    ($($method:ident),* $(,)?) => {
+        $(
+            fn $method<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+            where
+                V: serde::de::Visitor<'de>,
+            {
+                let val = self.single_value()?;
+                PathDeserializer::value_deserializer(val).$method(visitor)
+            }
+        )*
+    };
+}
+
+impl<'de> serde::de::Deserializer<'de> for PathDeserializer<'de> {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        // Single-param routes are ambiguous between "scalar" and "1-field struct" at
+        // this point; defer to visit_map, which handles both since serde's derived
+        // struct visitors accept single-entry maps and scalar newtypes forward here too.
+        visitor.visit_map(self.map_deserializer())
+    }
+
+    path_deserialize_scalar!(
+        deserialize_bool, deserialize_u8, deserialize_u16, deserialize_u32, deserialize_u64,
+        deserialize_i8, deserialize_i16, deserialize_i32, deserialize_i64,
+        deserialize_f32, deserialize_f64, deserialize_char, deserialize_str, deserialize_string,
+        deserialize_bytes, deserialize_byte_buf,
+    );
+
+    fn deserialize_option<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_unit<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_unit()
+    }
+
+    fn deserialize_unit_struct<V>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_unit()
+    }
+
+    fn deserialize_newtype_struct<V>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_seq<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_seq(PathParamsSeqAccess {
+            iter: self.params.iter(),
+        })
+    }
+
+    fn deserialize_tuple<V>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        if self.params.len() != len {
+            return Err(serde::de::Error::custom(format!(
+                "wrong number of path parameters: expected {len}, got {}",
+                self.params.len()
+            )));
+        }
+        self.deserialize_seq(visitor)
+    }
+
+    fn deserialize_tuple_struct<V>(
+        self,
+        _name: &'static str,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.deserialize_tuple(len, visitor)
+    }
+
+    fn deserialize_map<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_map(self.map_deserializer())
+    }
+
+    fn deserialize_struct<V>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.deserialize_map(visitor)
+    }
+
+    fn deserialize_enum<V>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        use serde::de::IntoDeserializer;
+        let val = self.single_value()?;
+        visitor.visit_enum(val.into_deserializer())
+    }
+
+    fn deserialize_identifier<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_ignored_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_unit()
+    }
+}
 
 impl<S, T> FromRequestParts<S> for Path<T>
 where
@@ -373,21 +629,13 @@ where
         let params = parts
             .extensions
             .get::<PathParams>()
-            .map(|p| &p.0)
+            .map(|p| p.0.as_slice())
             .ok_or_else(|| Error::Rejection {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: "No path parameters found in request extensions".to_string(),
             })?;
 
-        let map_de = serde::de::value::MapDeserializer::new(params.iter().map(|(k, v)| {
-            (
-                std::borrow::Cow::Borrowed(k.as_str()),
-                CoercingCowDeserializer {
-                    val: std::borrow::Cow::Borrowed(v.as_str()),
-                },
-            )
-        }));
-        T::deserialize(map_de)
+        T::deserialize(PathDeserializer { params })
             .map(Path)
             .map_err(|e: serde::de::value::Error| Error::Rejection {
                 status: StatusCode::BAD_REQUEST,
@@ -398,11 +646,12 @@ where
 
 impl<S, T> FromRequest<S> for Path<T>
 where
+    S: Sync,
     T: DeserializeOwned + Send + Sync + 'static,
 {
     type Rejection = Error;
 
-    fn from_request(req: hyper::Request<Bytes>, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(req: hyper::Request<Body>, state: &S) -> Result<Self, Self::Rejection> {
         let (mut parts, _) = req.into_parts();
         Self::from_request_parts(&mut parts, state)
     }
@@ -436,14 +685,29 @@ where
 
 impl<S, T> FromRequest<S> for Query<T>
 where
+    S: Sync,
     T: DeserializeOwned + Send + Sync + 'static,
 {
     type Rejection = Error;
 
-    fn from_request(req: hyper::Request<Bytes>, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(req: hyper::Request<Body>, state: &S) -> Result<Self, Self::Rejection> {
         let (mut parts, _) = req.into_parts();
         Self::from_request_parts(&mut parts, state)
     }
+}
+
+/// Returns `true` if `content_type` denotes a JSON media type, matching Axum's check:
+/// the type must be `application` and the subtype must be `json` or end in `+json`
+/// (e.g. `application/json`, `application/json; charset=utf-8`, `application/vnd.api+json`).
+fn is_json_content_type(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or("").trim();
+    let Some((ty, subtype)) = essence.split_once('/') else {
+        return false;
+    };
+    if !ty.eq_ignore_ascii_case("application") {
+        return false;
+    }
+    subtype.eq_ignore_ascii_case("json") || subtype.to_ascii_lowercase().ends_with("+json")
 }
 
 /// Extractor for JSON payloads.
@@ -452,24 +716,27 @@ pub struct Json<T>(pub T);
 
 impl<S, T> FromRequest<S> for Json<T>
 where
+    S: Sync,
     T: DeserializeOwned + Send + Sync + 'static,
 {
     type Rejection = Error;
 
-    fn from_request(req: hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
-        // Validate Content-Type: must be application/json (or application/json; charset=utf-8).
+    async fn from_request(req: hyper::Request<Body>, _state: &S) -> Result<Self, Self::Rejection> {
+        // Validate Content-Type: must be a JSON media type (`application/json`, optionally
+        // with parameters, or any `application/*+json` vendor/suffix type).
         let ct = req
             .headers()
             .get(hyper::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if !ct.starts_with("application/json") {
+        if !is_json_content_type(ct) {
             return Err(Error::Rejection {
                 status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 message: format!("Expected Content-Type: application/json, got: '{ct}'"),
             });
         }
-        let body = req.into_body();
+        let limit = max_body_size(req.extensions());
+        let body = req.into_body().collect_bytes(limit).await?;
         serde_json::from_slice::<T>(&body)
             .map(Json)
             .map_err(|e| Error::Rejection {
@@ -512,20 +779,22 @@ impl<S> FromRequestParts<S> for Uri {
     }
 }
 
-impl<S> FromRequest<S> for Bytes {
-    type Rejection = Infallible;
+impl<S: Sync> FromRequest<S> for Bytes {
+    type Rejection = Error;
 
-    fn from_request(req: hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(req.into_body())
+    async fn from_request(req: hyper::Request<Body>, _state: &S) -> Result<Self, Self::Rejection> {
+        let limit = max_body_size(req.extensions());
+        req.into_body().collect_bytes(limit).await
     }
 }
 
-impl<S> FromRequest<S> for String {
+impl<S: Sync> FromRequest<S> for String {
     type Rejection = Error;
 
-    fn from_request(req: hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
-        let body = req.into_body();
-        Self::from_utf8(Vec::from(body)).map_err(|e| Error::Rejection {
+    async fn from_request(req: hyper::Request<Body>, _state: &S) -> Result<Self, Self::Rejection> {
+        let limit = max_body_size(req.extensions());
+        let body = req.into_body().collect_bytes(limit).await?;
+        Self::from_utf8(body.to_vec()).map_err(|e| Error::Rejection {
             status: StatusCode::BAD_REQUEST,
             message: format!("Request body is not valid UTF-8: {e}"),
         })
@@ -538,11 +807,12 @@ pub struct Form<T>(pub T);
 
 impl<S, T> FromRequest<S> for Form<T>
 where
+    S: Sync,
     T: DeserializeOwned + Send + Sync + 'static,
 {
     type Rejection = Error;
 
-    fn from_request(req: hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(req: hyper::Request<Body>, _state: &S) -> Result<Self, Self::Rejection> {
         // Validate Content-Type: must be application/x-www-form-urlencoded.
         let ct = req
             .headers()
@@ -557,7 +827,8 @@ where
                 ),
             });
         }
-        let body = req.into_body();
+        let limit = max_body_size(req.extensions());
+        let body = req.into_body().collect_bytes(limit).await?;
         let body_str = std::str::from_utf8(&body).map_err(|_| Error::Rejection {
             status: StatusCode::BAD_REQUEST,
             message: "Form body is not valid UTF-8".to_string(),
@@ -601,11 +872,12 @@ where
 
 impl<S, T> FromRequest<S> for Extension<T>
 where
+    S: Sync,
     T: Clone + Send + Sync + 'static,
 {
     type Rejection = Error;
 
-    fn from_request(req: hyper::Request<Bytes>, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(req: hyper::Request<Body>, state: &S) -> Result<Self, Self::Rejection> {
         let (mut parts, _) = req.into_parts();
         Self::from_request_parts(&mut parts, state)
     }
@@ -669,10 +941,39 @@ impl<S> FromRequestParts<S> for Cookies {
     }
 }
 
-impl<S> FromRequest<S> for hyper::Request<Bytes> {
+impl<S: Sync> FromRequest<S> for hyper::Request<Bytes> {
+    type Rejection = Error;
+
+    async fn from_request(req: hyper::Request<Body>, _state: &S) -> Result<Self, Self::Rejection> {
+        let limit = max_body_size(req.extensions());
+        let (parts, body) = req.into_parts();
+        let bytes = body.collect_bytes(limit).await?;
+        Ok(Self::from_parts(parts, bytes))
+    }
+}
+
+/// Extractor providing direct, un-buffered access to the request body as a
+/// stream — for handlers that want to process large uploads incrementally
+/// instead of buffering the whole body into memory first.
+///
+/// Unlike `Bytes`, `String`, `Json`, and `Form`, this never allocates a single
+/// contiguous buffer for the body and is not subject to [`crate::server::Server::max_body_size`]
+/// — callers reading from the stream are responsible for enforcing their own limits.
+#[derive(Debug)]
+pub struct BodyStream(pub Body);
+
+impl<S: Sync> FromRequest<S> for BodyStream {
     type Rejection = Infallible;
 
-    fn from_request(req: hyper::Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(req: hyper::Request<Body>, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(req.into_body()))
+    }
+}
+
+impl<S: Sync> FromRequest<S> for hyper::Request<Body> {
+    type Rejection = Infallible;
+
+    async fn from_request(req: hyper::Request<Body>, _state: &S) -> Result<Self, Self::Rejection> {
         Ok(req)
     }
 }
@@ -754,11 +1055,12 @@ where
 
 impl<S, T> FromRequest<S> for ConnectInfo<T>
 where
+    S: Sync,
     T: Clone + Send + Sync + 'static,
 {
     type Rejection = Error;
 
-    fn from_request(req: hyper::Request<Bytes>, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(req: hyper::Request<Body>, state: &S) -> Result<Self, Self::Rejection> {
         let (mut parts, _) = req.into_parts();
         Self::from_request_parts(&mut parts, state)
     }
@@ -766,11 +1068,11 @@ where
 
 macro_rules! impl_from_request_via_parts {
     ($ty:ty) => {
-        impl<S> FromRequest<S> for $ty {
+        impl<S: Sync> FromRequest<S> for $ty {
             type Rejection = <Self as FromRequestParts<S>>::Rejection;
 
-            fn from_request(
-                req: hyper::Request<Bytes>,
+            async fn from_request(
+                req: hyper::Request<Body>,
                 state: &S,
             ) -> Result<Self, Self::Rejection> {
                 let (mut parts, _) = req.into_parts();
@@ -884,13 +1186,13 @@ mod tests {
         assert_eq!(second2.1.val, "%");
     }
 
-    #[test]
-    fn test_extractors_direct() {
+    #[tokio::test]
+    async fn test_extractors_direct() {
         let req = Request::builder()
             .method("POST")
             .uri("/path?q=1")
             .header("x-test", "hello")
-            .body(Bytes::from("body_bytes"))
+            .body(Body::full(Bytes::from("body_bytes")))
             .unwrap();
         let (mut parts, body) = req.into_parts();
 
@@ -907,13 +1209,13 @@ mod tests {
         assert_eq!(uri.path(), "/path");
 
         // Bytes
-        let req_bytes = Request::from_parts(parts.clone(), body.clone());
-        let bytes = Bytes::from_request(req_bytes, &()).unwrap();
+        let req_bytes = Request::from_parts(parts.clone(), Body::full(Bytes::from("body_bytes")));
+        let bytes = Bytes::from_request(req_bytes, &()).await.unwrap();
         assert_eq!(bytes.as_ref(), b"body_bytes");
 
         // Request<Bytes>
         let req_full = Request::from_parts(parts, body);
-        let extracted_req = Request::<Bytes>::from_request(req_full, &()).unwrap();
+        let extracted_req = <Request<Bytes>>::from_request(req_full, &()).await.unwrap();
         assert_eq!(extracted_req.uri().path(), "/path");
     }
 
@@ -952,9 +1254,9 @@ mod tests {
         // Invalid content type
         let req = Request::builder()
             .header(hyper::header::CONTENT_TYPE, "text/plain")
-            .body(Bytes::from("foo=bar"))
+            .body(Body::full(Bytes::from("foo=bar")))
             .unwrap();
-        let res = Form::<FormPayload>::from_request(req, &());
+        let res = Form::<FormPayload>::from_request(req, &()).await;
         assert!(res.is_err());
 
         // Invalid UTF-8
@@ -963,9 +1265,9 @@ mod tests {
                 hyper::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
             )
-            .body(Bytes::from(vec![0xff, 0xff]))
+            .body(Body::full(Bytes::from(vec![0xff, 0xff])))
             .unwrap();
-        let utf8_result = Form::<FormPayload>::from_request(utf8_req, &());
+        let utf8_result = Form::<FormPayload>::from_request(utf8_req, &()).await;
         assert!(utf8_result.is_err());
 
         // Invalid payload
@@ -974,9 +1276,9 @@ mod tests {
                 hyper::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
             )
-            .body(Bytes::from("not_valid"))
+            .body(Body::full(Bytes::from("not_valid")))
             .unwrap();
-        let payload_result = Form::<FormPayload>::from_request(payload_req, &());
+        let payload_result = Form::<FormPayload>::from_request(payload_req, &()).await;
         assert!(payload_result.is_err());
     }
 }

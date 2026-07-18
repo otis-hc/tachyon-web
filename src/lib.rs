@@ -123,12 +123,15 @@ pub mod server;
 /// TLS utilities: self-signed certificate generation and Let's Encrypt automation.
 #[cfg(feature = "tls")]
 pub mod tls;
+/// WebSocket support (RFC 6455) — see the module docs for usage.
+#[cfg(feature = "ws")]
+pub mod ws;
 
 // ─── Public re-exports ────────────────────────────────────────────────────────
 
 pub use http::error::{Error, Result};
 pub use http::response;
-pub use http::response::{Html, IntoResponse, Redirect};
+pub use http::response::{Html, IntoResponse, IntoResponseParts, Redirect, ResponseParts};
 pub use routing::extract;
 pub use routing::extract::{
     ConnectInfo, Cookies, Extension, Form, FromRef, FromRequest, FromRequestParts, Host, Json,

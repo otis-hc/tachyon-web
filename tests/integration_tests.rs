@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tachyon_web::{
     Router, Server, get,
-    http::response::{Html, Json},
+    http::response::{Body, Html, Json},
     post,
     routing::extract::{Form, Path, Query, State},
 };
@@ -606,140 +606,140 @@ mod extractor_unit {
     use super::*;
     use tachyon_web::routing::extract::{Cookies, FromRequest, PathParams};
 
-    fn make_req_with_body(method: &str, uri: &str, ct: &str, body: &[u8]) -> Request<Bytes> {
+    fn make_req_with_body(method: &str, uri: &str, ct: &str, body: &[u8]) -> Request<Body> {
         Request::builder()
             .method(method)
             .uri(uri)
             .header("content-type", ct)
-            .body(Bytes::copy_from_slice(body))
+            .body(Body::full(Bytes::copy_from_slice(body)))
             .unwrap()
     }
 
-    #[test]
-    fn json_rejects_wrong_content_type() {
+    #[tokio::test]
+    async fn json_rejects_wrong_content_type() {
         let req = make_req_with_body("POST", "/", "text/plain", b"{\"value\":\"x\"}");
-        let result = tachyon_web::Json::<Payload>::from_request(req, &());
+        let result = tachyon_web::Json::<Payload>::from_request(req, &()).await;
         assert!(result.is_err());
         let err = result.unwrap_err();
         let resp = tachyon_web::IntoResponse::into_response(err);
         assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
-    #[test]
-    fn form_rejects_json_content_type() {
+    #[tokio::test]
+    async fn form_rejects_json_content_type() {
         let req = make_req_with_body("POST", "/", "application/json", b"username=alice&age=30");
-        let result = Form::<FormData>::from_request(req, &());
+        let result = Form::<FormData>::from_request(req, &()).await;
         assert!(result.is_err());
     }
 
-    #[test]
-    fn cookies_extractor_parses_header() {
+    #[tokio::test]
+    async fn cookies_extractor_parses_header() {
         let req = Request::builder()
             .uri("/")
             .header("cookie", "session=abc123; theme=dark")
-            .body(Bytes::new())
+            .body(Body::empty())
             .unwrap();
-        let cookies = Cookies::from_request(req, &()).unwrap();
+        let cookies = Cookies::from_request(req, &()).await.unwrap();
         assert_eq!(cookies.get("session").unwrap().value(), "abc123");
         assert_eq!(cookies.get("theme").unwrap().value(), "dark");
     }
 
-    #[test]
-    fn extension_extractor_ok() {
-        let mut req = Request::builder().uri("/").body(Bytes::new()).unwrap();
+    #[tokio::test]
+    async fn extension_extractor_ok() {
+        let mut req = Request::builder().uri("/").body(Body::empty()).unwrap();
         let _ = req.extensions_mut().insert(42u32);
-        let ext = tachyon_web::Extension::<u32>::from_request(req, &()).unwrap();
+        let ext = tachyon_web::Extension::<u32>::from_request(req, &()).await.unwrap();
         assert_eq!(ext.0, 42u32);
     }
 
-    #[test]
-    fn extension_extractor_missing_returns_500() {
-        let req = Request::builder().uri("/").body(Bytes::new()).unwrap();
-        let result = tachyon_web::Extension::<u32>::from_request(req, &());
+    #[tokio::test]
+    async fn extension_extractor_missing_returns_500() {
+        let req = Request::builder().uri("/").body(Body::empty()).unwrap();
+        let result = tachyon_web::Extension::<u32>::from_request(req, &()).await;
         let resp = tachyon_web::IntoResponse::into_response(result.unwrap_err());
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    #[test]
-    fn path_extractor_missing_returns_500() {
+    #[tokio::test]
+    async fn path_extractor_missing_returns_500() {
         // No PathParams in extensions → should 500
         let req = Request::builder()
             .uri("/user/1")
-            .body(Bytes::new())
+            .body(Body::empty())
             .unwrap();
-        let result = Path::<UserParams>::from_request(req, &());
+        let result = Path::<UserParams>::from_request(req, &()).await;
         let resp = tachyon_web::IntoResponse::into_response(result.unwrap_err());
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    #[test]
-    fn path_extractor_type_error_returns_400() {
+    #[tokio::test]
+    async fn path_extractor_type_error_returns_400() {
         let mut req = Request::builder()
             .uri("/user/abc/bob")
-            .body(Bytes::new())
+            .body(Body::empty())
             .unwrap();
         // Insert params with invalid type for `id`
         let _ = req.extensions_mut().insert(PathParams(vec![
             ("id".into(), "not-a-number".into()),
             ("name".into(), "bob".into()),
         ]));
-        let result = Path::<UserParams>::from_request(req, &());
+        let result = Path::<UserParams>::from_request(req, &()).await;
         let resp = tachyon_web::IntoResponse::into_response(result.unwrap_err());
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
-    #[test]
-    fn string_extractor_invalid_utf8_returns_400() {
+    #[tokio::test]
+    async fn string_extractor_invalid_utf8_returns_400() {
         let invalid_utf8 = vec![0xFF, 0xFE];
         let req = Request::builder()
             .method("POST")
             .uri("/")
-            .body(Bytes::from(invalid_utf8))
+            .body(Body::full(Bytes::from(invalid_utf8)))
             .unwrap();
-        let result = String::from_request(req, &());
+        let result = String::from_request(req, &()).await;
         let resp = tachyon_web::IntoResponse::into_response(result.unwrap_err());
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
-    #[test]
-    fn host_extractor_ok() {
+    #[tokio::test]
+    async fn host_extractor_ok() {
         use tachyon_web::Host;
         let req = Request::builder()
             .uri("/")
             .header("host", "example.com")
-            .body(Bytes::new())
+            .body(Body::empty())
             .unwrap();
-        let host = Host::from_request(req, &()).unwrap();
+        let host = Host::from_request(req, &()).await.unwrap();
         assert_eq!(host.0, "example.com");
 
         let req2 = Request::builder()
             .uri("http://example.org/")
-            .body(Bytes::new())
+            .body(Body::empty())
             .unwrap();
-        let host2 = Host::from_request(req2, &()).unwrap();
+        let host2 = Host::from_request(req2, &()).await.unwrap();
         assert_eq!(host2.0, "example.org");
     }
 
-    #[test]
-    fn original_uri_extractor_ok() {
+    #[tokio::test]
+    async fn original_uri_extractor_ok() {
         use tachyon_web::OriginalUri;
         let req = Request::builder()
             .uri("/original?foo=bar")
-            .body(Bytes::new())
+            .body(Body::empty())
             .unwrap();
-        let original_uri = OriginalUri::from_request(req, &()).unwrap();
+        let original_uri = OriginalUri::from_request(req, &()).await.unwrap();
         assert_eq!(original_uri.0.path(), "/original");
         assert_eq!(original_uri.0.query().unwrap(), "foo=bar");
     }
 
-    #[test]
-    fn connect_info_extractor_ok() {
+    #[tokio::test]
+    async fn connect_info_extractor_ok() {
         use std::net::SocketAddr;
         use tachyon_web::ConnectInfo;
-        let mut req = Request::builder().uri("/").body(Bytes::new()).unwrap();
+        let mut req = Request::builder().uri("/").body(Body::empty()).unwrap();
         let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
         let _ = req.extensions_mut().insert(ConnectInfo(addr));
-        let connect_info = ConnectInfo::<SocketAddr>::from_request(req, &()).unwrap();
+        let connect_info = ConnectInfo::<SocketAddr>::from_request(req, &()).await.unwrap();
         assert_eq!(connect_info.0, addr);
     }
 

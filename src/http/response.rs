@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use http_body_util::Full;
-use http_body_util::combinators::BoxBody;
+use http_body_util::combinators::UnsyncBoxBody as BoxBody;
 use hyper::body::{Body as HyperBody, Frame, SizeHint};
 use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use hyper::{Response, StatusCode};
@@ -48,10 +48,39 @@ impl Body {
     /// Create a streaming body from an implementation.
     pub fn stream<B>(body: B) -> Self
     where
-        B: HyperBody<Data = Bytes> + Send + Sync + 'static,
+        B: HyperBody<Data = Bytes> + Send + 'static,
         B::Error: Into<crate::http::error::Error>,
     {
         Self::Stream(BoxBody::new(body.map_err(std::convert::Into::into)))
+    }
+
+    /// Buffers the entire body into memory, rejecting bodies larger than `limit`
+    /// bytes with a `413 Payload Too Large` rejection instead of allocating
+    /// unbounded memory.
+    ///
+    /// Works uniformly across all three variants — for `Full`/`Empty` this
+    /// resolves immediately with no I/O; for `Stream` it awaits incoming frames.
+    ///
+    /// # Errors
+    /// Returns a `413` rejection if the body exceeds `limit`, or a `400` rejection
+    /// if reading the body otherwise fails (e.g. a malformed chunked transfer).
+    pub async fn collect_bytes(self, limit: usize) -> Result<Bytes, crate::http::error::Error> {
+        match http_body_util::Limited::new(self, limit).collect().await {
+            Ok(collected) => Ok(collected.to_bytes()),
+            Err(e) => {
+                if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                    Err(crate::http::error::Error::Rejection {
+                        status: StatusCode::PAYLOAD_TOO_LARGE,
+                        message: "Request body exceeds the maximum allowed size".to_string(),
+                    })
+                } else {
+                    Err(crate::http::error::Error::Rejection {
+                        status: StatusCode::BAD_REQUEST,
+                        message: format!("Failed to read request body: {e}"),
+                    })
+                }
+            }
+        }
     }
 }
 
@@ -243,67 +272,143 @@ where
     }
 }
 
-impl<R> IntoResponse for (HeaderMap, R)
-where
-    R: IntoResponse,
-{
-    fn into_response(self) -> Response<Body> {
-        let (headers, res) = self;
-        let mut response = res.into_response();
-        response.headers_mut().extend(headers);
-        response
+// ─── IntoResponseParts ─────────────────────────────────────────────────────────
+//
+// Generalizes response-tuple composition beyond a fixed whitelist of shapes.
+// Any type implementing `IntoResponseParts` (headers, cookies, extensions, or a
+// user's own typed-header wrapper) can be combined — in any order, up to 8 of
+// them — with an optional leading `StatusCode` and a trailing body, mirroring
+// Axum's `IntoResponseParts` design. e.g. `(HeaderMap, Cookies, Json<T>)` and
+// `(StatusCode, Cookies, HeaderMap, Json<T>)` both just work.
+
+/// The response under construction, passed to [`IntoResponseParts::into_response_parts`]
+/// so implementors can attach headers/extensions without unpacking the whole response.
+#[derive(Debug)]
+pub struct ResponseParts {
+    res: Response<Body>,
+}
+
+impl ResponseParts {
+    /// Mutable access to the headers of the response being built.
+    pub fn headers_mut(&mut self) -> &mut HeaderMap {
+        self.res.headers_mut()
+    }
+
+    /// Mutable access to the extensions of the response being built.
+    pub fn extensions_mut(&mut self) -> &mut hyper::http::Extensions {
+        self.res.extensions_mut()
     }
 }
 
-impl<R> IntoResponse for (StatusCode, HeaderMap, R)
-where
-    R: IntoResponse,
-{
-    fn into_response(self) -> Response<Body> {
-        let (status, headers, res) = self;
-        let mut response = res.into_response();
-        *response.status_mut() = status;
-        response.headers_mut().extend(headers);
-        response
+/// Trait for types that attach headers/extensions to a response without providing
+/// its body — the building block for flexible, order-independent response tuples.
+///
+/// Implement this for your own typed-header wrappers to use them anywhere in a
+/// response tuple, e.g. `(MyCacheControl, StatusCode, Json<T>)`.
+pub trait IntoResponseParts {
+    /// The rejection response returned if attaching the parts fails.
+    type Error: IntoResponse;
+
+    /// Attach `self` onto `res`, returning the updated parts (or a rejection).
+    ///
+    /// # Errors
+    /// Returns `Self::Error` if the parts cannot be attached (e.g. an invalid header value).
+    fn into_response_parts(self, res: ResponseParts) -> Result<ResponseParts, Self::Error>;
+}
+
+impl IntoResponseParts for HeaderMap {
+    type Error = std::convert::Infallible;
+
+    fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+        res.headers_mut().extend(self);
+        Ok(res)
     }
 }
 
-impl<R> IntoResponse for (crate::routing::extract::Cookies, R)
+impl<T> IntoResponseParts for Option<T>
 where
-    R: IntoResponse,
+    T: IntoResponseParts,
 {
-    fn into_response(self) -> Response<Body> {
-        let (cookies, res) = self;
-        let mut response = res.into_response();
-        for cookie in cookies.jar.delta() {
+    type Error = T::Error;
+
+    fn into_response_parts(self, res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+        match self {
+            Some(parts) => parts.into_response_parts(res),
+            None => Ok(res),
+        }
+    }
+}
+
+impl<T> IntoResponseParts for crate::routing::extract::Extension<T>
+where
+    T: Clone + Send + Sync + 'static,
+{
+    type Error = std::convert::Infallible;
+
+    fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+        res.extensions_mut().insert(self.0);
+        Ok(res)
+    }
+}
+
+impl IntoResponseParts for crate::routing::extract::Cookies {
+    type Error = std::convert::Infallible;
+
+    fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+        for cookie in self.jar.delta() {
             if let Ok(header_val) = HeaderValue::try_from(cookie.encoded().to_string()) {
-                let _ = response
-                    .headers_mut()
-                    .append(hyper::header::SET_COOKIE, header_val);
+                res.headers_mut().append(hyper::header::SET_COOKIE, header_val);
             }
         }
-        response
+        Ok(res)
     }
 }
 
-impl<R> IntoResponse for (StatusCode, crate::routing::extract::Cookies, R)
-where
-    R: IntoResponse,
-{
-    fn into_response(self) -> Response<Body> {
-        let (status, cookies, res) = self;
-        let mut response = res.into_response();
-        *response.status_mut() = status;
-        for cookie in cookies.jar.delta() {
-            if let Ok(header_val) = HeaderValue::try_from(cookie.encoded().to_string()) {
-                let _ = response
-                    .headers_mut()
-                    .append(hyper::header::SET_COOKIE, header_val);
+macro_rules! impl_into_response_for_parts_tuples {
+    ($($T:ident),+) => {
+        impl<R, $($T),+> IntoResponse for ($($T,)+ R)
+        where
+            R: IntoResponse,
+            $( $T: IntoResponseParts, )+
+        {
+            fn into_response(self) -> Response<Body> {
+                #[allow(non_snake_case)]
+                let ($($T,)+ res) = self;
+                let mut parts = ResponseParts { res: res.into_response() };
+                $(
+                    parts = match $T.into_response_parts(parts) {
+                        Ok(p) => p,
+                        Err(rejection) => return rejection.into_response(),
+                    };
+                )+
+                parts.res
             }
         }
-        response
-    }
+
+        impl<R, $($T),+> IntoResponse for (StatusCode, $($T,)+ R)
+        where
+            R: IntoResponse,
+            $( $T: IntoResponseParts, )+
+        {
+            fn into_response(self) -> Response<Body> {
+                #[allow(non_snake_case)]
+                let (status, $($T,)+ res) = self;
+                let mut response = <($($T,)+ R) as IntoResponse>::into_response(($($T,)+ res));
+                *response.status_mut() = status;
+                response
+            }
+        }
+    };
 }
+
+impl_into_response_for_parts_tuples!(T1);
+impl_into_response_for_parts_tuples!(T1, T2);
+impl_into_response_for_parts_tuples!(T1, T2, T3);
+impl_into_response_for_parts_tuples!(T1, T2, T3, T4);
+impl_into_response_for_parts_tuples!(T1, T2, T3, T4, T5);
+impl_into_response_for_parts_tuples!(T1, T2, T3, T4, T5, T6);
+impl_into_response_for_parts_tuples!(T1, T2, T3, T4, T5, T6, T7);
+impl_into_response_for_parts_tuples!(T1, T2, T3, T4, T5, T6, T7, T8);
 
 impl IntoResponse for () {
     fn into_response(self) -> Response<Body> {

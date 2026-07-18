@@ -820,7 +820,7 @@ mod tests {
         let req = hyper::Request::builder()
             .method("GET")
             .uri("/style.css")
-            .body(Bytes::new())
+            .body(Body::empty())
             .unwrap();
         let h = router.handlers[super::super::IDX_GET].as_ref().unwrap();
         let resp = h.call(req, Arc::new(())).await;

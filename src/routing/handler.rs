@@ -1,11 +1,10 @@
 //! Handler trait and its implementations for async functions of various arities.
 //!
 //! This module provides the `Handler` trait, which is implemented automatically for
-//! `async fn`s with 0 to 8 extractors. The macro-generated impls are repetitive by
+//! `async fn`s with 0 to 16 extractors. The macro-generated impls are repetitive by
 //! necessity – Rust has no variadic generics yet – but are confined here to keep
 //! `routing/mod.rs` focused on routing logic.
 
-use bytes::Bytes;
 use hyper::{Request, Response};
 use std::future::Future;
 use std::pin::Pin;
@@ -53,9 +52,9 @@ fn noop_waker() -> Waker {
 /// A pinned, boxed, `Send` future returning an HTTP response, or an immediately resolved response.
 pub type BoxedFuture = ResponseFuture;
 
-/// A type-erased handler: `Arc<dyn Fn(Request<Bytes>, Arc<S>) -> BoxedFuture>`.
+/// A type-erased handler: `Arc<dyn Fn(Request<Body>, Arc<S>) -> BoxedFuture>`.
 pub type BoxedHandler<S> =
-    Arc<dyn Fn(Request<Bytes>, Arc<S>) -> BoxedFuture + Send + Sync + 'static>;
+    Arc<dyn Fn(Request<Body>, Arc<S>) -> BoxedFuture + Send + Sync + 'static>;
 
 /// Marker for asynchronous handlers.
 #[derive(Debug)]
@@ -71,11 +70,14 @@ pub struct SyncHandler<T>(std::marker::PhantomData<T>);
 /// synchronous `fn`/closures (which are marked with `SyncHandler`).
 ///
 /// # Performance & Zero-Allocation Routing
-/// - **Synchronous Handlers**: Execute instantly, return the response wrapped in `ResponseFuture::Ready`,
-///   and bypass future polling and heap box allocations entirely.
-/// - **Eager-Polled Async Handlers**: For 0-arity async handlers, Tachyon eagerly polls the future once
-///   on the stack. If it is immediately ready (no `.await` yielding occurred), it returns `ResponseFuture::Ready`
-///   directly, avoiding box allocations. If it yields, it falls back to a boxed future (`ResponseFuture::Boxed`).
+/// - **Arity-0 handlers** (no extractors) take the fast path: synchronous ones return
+///   `ResponseFuture::Ready` directly with zero box allocations; async ones are eagerly
+///   polled once on the stack and only fall back to a boxed future (`ResponseFuture::Boxed`)
+///   if they actually yield (i.e. genuinely await something).
+/// - **Handlers with ≥1 extractor** always go through `ResponseFuture::Boxed`, sync or async.
+///   This is because the last extractor implements [`FromRequest`], which is `async` (bodies
+///   may be streamed in rather than already buffered — see [`crate::routing::extract::BodyStream`]),
+///   so it can't be resolved before deciding `Ready` vs. `Boxed`.
 ///
 /// # ⚠️ Thread Starvation & Blocking Warning
 /// Because Tachyon runs on a cooperative async thread pool (Tokio), blocking any worker thread
@@ -85,7 +87,7 @@ pub struct SyncHandler<T>(std::marker::PhantomData<T>);
 ///   blocking calls to `tokio::task::spawn_blocking`.
 pub trait Handler<T, S>: Clone + Send + Sync + 'static {
     /// Consume `self` and produce a future that resolves to the response.
-    fn call(self, req: Request<Bytes>, state: Arc<S>) -> BoxedFuture;
+    fn call(self, req: Request<Body>, state: Arc<S>) -> BoxedFuture;
 }
 
 // ─── arity 0 ─────────────────────────────────────────────────────────────────
@@ -98,7 +100,7 @@ where
     Res: IntoResponse + Send + 'static,
     S: Send + Sync + 'static,
 {
-    fn call(self, _req: Request<Bytes>, _state: Arc<S>) -> BoxedFuture {
+    fn call(self, _req: Request<Body>, _state: Arc<S>) -> BoxedFuture {
         let fut = self();
         // Pin it on the stack to poll it once safely using std::pin::pin!
         let mut pinned = std::pin::pin!(fut);
@@ -125,7 +127,7 @@ where
     Res: IntoResponse + Send + 'static,
     S: Send + Sync + 'static,
 {
-    fn call(self, _req: Request<Bytes>, _state: Arc<S>) -> BoxedFuture {
+    fn call(self, _req: Request<Body>, _state: Arc<S>) -> BoxedFuture {
         ResponseFuture::Ready(Some(self().into_response()))
     }
 }
@@ -145,7 +147,7 @@ macro_rules! impl_handler {
             S: Send + Sync + 'static,
         {
             #[allow(non_snake_case, unused_mut)]
-            fn call(self, req: Request<Bytes>, state: Arc<S>) -> BoxedFuture {
+            fn call(self, req: Request<Body>, state: Arc<S>) -> BoxedFuture {
                 let (mut parts, body) = req.into_parts();
                 $(
                     let $ty = match <$ty as FromRequestParts<S>>::from_request_parts(&mut parts, &*state) {
@@ -153,12 +155,18 @@ macro_rules! impl_handler {
                         Err(r) => return ResponseFuture::Ready(Some(r.into_response())),
                     };
                 )*
-                let req = Request::from_parts(parts, body);
-                let $last = match <$last as FromRequest<S>>::from_request(req, &*state) {
-                    Ok(v) => v,
-                    Err(r) => return ResponseFuture::Ready(Some(r.into_response())),
-                };
-                ResponseFuture::Boxed(Box::pin(async move { self($($ty,)* $last).await.into_response() }))
+                // The last extractor is `FromRequest`, which is `async` (it may need to
+                // await the body being streamed in) — so, unlike the parts extractors
+                // above, it can't be resolved before deciding Ready vs. Boxed. Every
+                // handler with at least one argument therefore goes through `Boxed`.
+                ResponseFuture::Boxed(Box::pin(async move {
+                    let req = Request::from_parts(parts, body);
+                    let $last = match <$last as FromRequest<S>>::from_request(req, &*state).await {
+                        Ok(v) => v,
+                        Err(r) => return r.into_response(),
+                    };
+                    self($($ty,)* $last).await.into_response()
+                }))
             }
         }
 
@@ -172,7 +180,7 @@ macro_rules! impl_handler {
             S: Send + Sync + 'static,
         {
             #[allow(non_snake_case, unused_mut)]
-            fn call(self, req: Request<Bytes>, state: Arc<S>) -> BoxedFuture {
+            fn call(self, req: Request<Body>, state: Arc<S>) -> BoxedFuture {
                 let (mut parts, body) = req.into_parts();
                 $(
                     let $ty = match <$ty as FromRequestParts<S>>::from_request_parts(&mut parts, &*state) {
@@ -180,12 +188,15 @@ macro_rules! impl_handler {
                         Err(r) => return ResponseFuture::Ready(Some(r.into_response())),
                     };
                 )*
-                let req = Request::from_parts(parts, body);
-                let $last = match <$last as FromRequest<S>>::from_request(req, &*state) {
-                    Ok(v) => v,
-                    Err(r) => return ResponseFuture::Ready(Some(r.into_response())),
-                };
-                ResponseFuture::Ready(Some(self($($ty,)* $last).into_response()))
+                // See the async version above for why this can't stay on the `Ready` path.
+                ResponseFuture::Boxed(Box::pin(async move {
+                    let req = Request::from_parts(parts, body);
+                    let $last = match <$last as FromRequest<S>>::from_request(req, &*state).await {
+                        Ok(v) => v,
+                        Err(r) => return r.into_response(),
+                    };
+                    self($($ty,)* $last).into_response()
+                }))
             }
         }
     };
@@ -199,6 +210,14 @@ impl_handler!(A1, A2, A3, A4; A5);
 impl_handler!(A1, A2, A3, A4, A5; A6);
 impl_handler!(A1, A2, A3, A4, A5, A6; A7);
 impl_handler!(A1, A2, A3, A4, A5, A6, A7; A8);
+impl_handler!(A1, A2, A3, A4, A5, A6, A7, A8; A9);
+impl_handler!(A1, A2, A3, A4, A5, A6, A7, A8, A9; A10);
+impl_handler!(A1, A2, A3, A4, A5, A6, A7, A8, A9, A10; A11);
+impl_handler!(A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11; A12);
+impl_handler!(A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12; A13);
+impl_handler!(A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12, A13; A14);
+impl_handler!(A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12, A13, A14; A15);
+impl_handler!(A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12, A13, A14, A15; A16);
 
 #[cfg(test)]
 mod tests {
@@ -220,9 +239,9 @@ mod tests {
     }
 
     struct FailReq;
-    impl<S> FromRequest<S> for FailReq {
+    impl<S: Sync> FromRequest<S> for FailReq {
         type Rejection = crate::http::error::Error;
-        fn from_request(_req: Request<Bytes>, _state: &S) -> Result<Self, Self::Rejection> {
+        async fn from_request(_req: Request<Body>, _state: &S) -> Result<Self, Self::Rejection> {
             Err(crate::http::error::Error::Rejection {
                 status: hyper::StatusCode::BAD_REQUEST,
                 message: "req fail".to_string(),
@@ -236,7 +255,7 @@ mod tests {
             "ok"
         }
 
-        let req = Request::builder().body(Bytes::new()).unwrap();
+        let req = Request::builder().body(Body::empty()).unwrap();
         let fut = h1.call(req, Arc::new(()));
         let res = fut.await;
         assert_eq!(res.status(), hyper::StatusCode::BAD_REQUEST);

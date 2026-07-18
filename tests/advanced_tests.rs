@@ -167,11 +167,10 @@ async fn test_custom_crypto_provider() {
 
 #[tokio::test]
 async fn test_hoop_middleware() {
-    use bytes::Bytes;
     use hyper::{Request, Response};
     use tachyon_web::routing::middleware::Next;
 
-    async fn add_header(req: Request<Bytes>, next: Next<()>) -> Response<Body> {
+    async fn add_header(req: Request<Body>, next: Next<()>) -> Response<Body> {
         let mut res = next.run(req).await;
         let _ = res.headers_mut().insert(
             hyper::header::SERVER,
@@ -206,7 +205,6 @@ async fn test_hoop_middleware() {
 
 #[tokio::test]
 async fn test_hoop_at_ordering_and_state() {
-    use bytes::Bytes;
     use hyper::{Request, Response};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -218,7 +216,7 @@ async fn test_hoop_at_ordering_and_state() {
         counter: Arc<AtomicUsize>,
     }
 
-    async fn first_mw(req: Request<Bytes>, next: Next<OrderState>) -> Response<Body> {
+    async fn first_mw(req: Request<Body>, next: Next<OrderState>) -> Response<Body> {
         let counter = next.state().counter.fetch_add(1, Ordering::SeqCst);
         let mut res = next.run(req).await;
         let _ = res.headers_mut().insert(
@@ -228,7 +226,7 @@ async fn test_hoop_at_ordering_and_state() {
         res
     }
 
-    async fn last_mw(req: Request<Bytes>, next: Next<OrderState>) -> Response<Body> {
+    async fn last_mw(req: Request<Body>, next: Next<OrderState>) -> Response<Body> {
         let counter = next.state().counter.fetch_add(1, Ordering::SeqCst);
         let mut res = next.run(req).await;
         let _ = res.headers_mut().insert(
@@ -281,7 +279,6 @@ async fn test_hoop_at_ordering_and_state() {
 
 #[tokio::test]
 async fn test_eager_polling_safety_and_allocations() {
-    use bytes::Bytes;
     use std::sync::Arc;
     use std::time::Duration;
     use tachyon_web::http::Request;
@@ -299,7 +296,7 @@ async fn test_eager_polling_safety_and_allocations() {
         )
     }
 
-    let req1 = Request::builder().body(Bytes::new()).unwrap();
+    let req1 = Request::builder().body(Body::empty()).unwrap();
     let res_fut1 = get_time.call(req1, Arc::new(()));
     assert!(
         matches!(res_fut1, ResponseFuture::Ready(_)),
@@ -311,7 +308,7 @@ async fn test_eager_polling_safety_and_allocations() {
     // Sleep for 1ms to ensure timestamp changes
     tokio::time::sleep(Duration::from_millis(1)).await;
 
-    let req2 = Request::builder().body(Bytes::new()).unwrap();
+    let req2 = Request::builder().body(Body::empty()).unwrap();
     let res_fut2 = get_time.call(req2, Arc::new(()));
     assert!(matches!(res_fut2, ResponseFuture::Ready(_)));
     let response2 = res_fut2.await;
@@ -329,7 +326,7 @@ async fn test_eager_polling_safety_and_allocations() {
         "done"
     }
 
-    let req3 = Request::builder().body(Bytes::new()).unwrap();
+    let req3 = Request::builder().body(Body::empty()).unwrap();
     let res_fut3 = wait_a_bit.call(req3, Arc::new(()));
     assert!(
         matches!(res_fut3, ResponseFuture::Boxed(_)),
@@ -345,7 +342,7 @@ async fn test_eager_polling_safety_and_allocations() {
         "sync-ok"
     }
 
-    let req4 = Request::builder().body(Bytes::new()).unwrap();
+    let req4 = Request::builder().body(Body::empty()).unwrap();
     let res_fut4 = sync_handler.call(req4, Arc::new(()));
     assert!(
         matches!(res_fut4, ResponseFuture::Ready(_)),
@@ -356,17 +353,19 @@ async fn test_eager_polling_safety_and_allocations() {
     assert_eq!(body4, "sync-ok");
 
     // 4. Synchronous route with parameter extraction (arity 1 fn)
-    // Should extract parameter, execute synchronously, and return Ready.
+    // The last extractor is `FromRequest`, which is async (it may need to await the
+    // body streaming in), so any handler with at least one argument goes through
+    // `ResponseFuture::Boxed` — only arity-0 handlers can take the `Ready` fast path.
     use tachyon_web::routing::extract::State;
     fn sync_state_handler(State(state_val): State<String>) -> String {
         format!("state: {}", state_val)
     }
 
-    let req5 = Request::builder().body(Bytes::new()).unwrap();
+    let req5 = Request::builder().body(Body::empty()).unwrap();
     let res_fut5 = sync_state_handler.call(req5, Arc::new("app-state-value".to_string()));
     assert!(
-        matches!(res_fut5, ResponseFuture::Ready(_)),
-        "Expected Ready for sync extractor route"
+        matches!(res_fut5, ResponseFuture::Boxed(_)),
+        "Expected Boxed for extractor route (last extractor is async)"
     );
     let response5 = res_fut5.await;
     let body5 = response_to_string(response5).await;

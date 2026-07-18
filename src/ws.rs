@@ -1,0 +1,421 @@
+//! WebSocket support (RFC 6455), mirroring Axum's `extract::ws` API.
+//!
+//! Enabled via the `ws` feature. WebSocket upgrades happen over an already-accepted
+//! HTTP/1.1 connection — for TLS, that connection is already decrypted by the time it
+//! reaches the router, so `wss://` works automatically: bind with [`crate::Server::serve_https`]
+//! (or any of the other TLS entry points) exactly as you would for plain `ws://` with
+//! [`crate::Server::serve_http`]. There is nothing protocol-specific to configure.
+//!
+//! HTTP/2 and HTTP/3 do not support the RFC 6455 `Upgrade` mechanism used here, so
+//! [`WebSocketUpgrade`] only succeeds for HTTP/1.1 requests.
+//!
+//! # Example
+//!
+//! ```rust,no_run
+//! use tachyon_web::ws::{WebSocket, WebSocketUpgrade};
+//! use tachyon_web::{Router, get, response::Response};
+//!
+//! async fn handler(ws: WebSocketUpgrade) -> Response {
+//!     ws.on_upgrade(handle_socket)
+//! }
+//!
+//! async fn handle_socket(mut socket: WebSocket) {
+//!     while let Some(Ok(msg)) = socket.recv().await {
+//!         if socket.send(msg).await.is_err() {
+//!             break;
+//!         }
+//!     }
+//! }
+//!
+//! let _app: Router<()> = Router::new().route("/ws", get(handler));
+//! ```
+
+use crate::http::error::Error;
+use crate::http::response::Body;
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::http::request::Parts;
+use hyper::{Method, Response, StatusCode};
+use std::borrow::Cow;
+use std::future::Future;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol;
+
+pub use tokio_tungstenite::tungstenite::Message;
+pub use tokio_tungstenite::tungstenite::protocol::{
+    CloseFrame, WebSocketConfig, frame::coding::CloseCode,
+};
+
+/// Extractor for establishing a WebSocket connection out of an HTTP/1.1 request.
+///
+/// See the [module docs](self) for an example.
+#[must_use]
+pub struct WebSocketUpgrade<F = DefaultOnFailedUpgrade> {
+    config: WebSocketConfig,
+    protocol: Option<HeaderValue>,
+    sec_websocket_key: HeaderValue,
+    on_upgrade: hyper::upgrade::OnUpgrade,
+    on_failed_upgrade: F,
+    sec_websocket_protocol: Vec<HeaderValue>,
+}
+
+impl<F> std::fmt::Debug for WebSocketUpgrade<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebSocketUpgrade")
+            .field("protocol", &self.protocol)
+            .field("sec_websocket_protocol", &self.sec_websocket_protocol)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<F> WebSocketUpgrade<F> {
+    /// Read buffer capacity. The default value is 128 KiB.
+    pub const fn read_buffer_size(mut self, size: usize) -> Self {
+        self.config.read_buffer_size = size;
+        self
+    }
+
+    /// The target minimum size of the write buffer to reach before writing the data
+    /// to the underlying stream. The default value is 128 KiB.
+    ///
+    /// If set to `0`, each message is eagerly written to the underlying stream.
+    pub const fn write_buffer_size(mut self, size: usize) -> Self {
+        self.config.write_buffer_size = size;
+        self
+    }
+
+    /// The max size of the write buffer in bytes. The default value is unlimited.
+    pub const fn max_write_buffer_size(mut self, max: usize) -> Self {
+        self.config.max_write_buffer_size = max;
+        self
+    }
+
+    /// Set the maximum message size (defaults to 64 MiB).
+    pub const fn max_message_size(mut self, max: usize) -> Self {
+        self.config.max_message_size = Some(max);
+        self
+    }
+
+    /// Set the maximum frame size (defaults to 16 MiB).
+    pub const fn max_frame_size(mut self, max: usize) -> Self {
+        self.config.max_frame_size = Some(max);
+        self
+    }
+
+    /// Allow the server to accept unmasked frames (defaults to `false`).
+    pub const fn accept_unmasked_frames(mut self, accept: bool) -> Self {
+        self.config.accept_unmasked_frames = accept;
+        self
+    }
+
+    /// Set the server's supported subprotocols, in decreasing order of preference.
+    ///
+    /// If any of them matches one the client requested (via `Sec-WebSocket-Protocol`),
+    /// the response includes a `Sec-WebSocket-Protocol` header naming it.
+    pub fn protocols<I>(mut self, protocols: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<Cow<'static, str>>,
+    {
+        self.protocol = protocols.into_iter().map(Into::into).find_map(|proto| {
+            let value = match proto {
+                Cow::Owned(s) => HeaderValue::from_str(&s).ok()?,
+                Cow::Borrowed(s) => HeaderValue::from_static(s),
+            };
+            self.sec_websocket_protocol
+                .contains(&value)
+                .then_some(value)
+        });
+        self
+    }
+
+    /// The WebSocket subprotocols requested by the client, via `Sec-WebSocket-Protocol`.
+    pub fn requested_protocols(&self) -> impl Iterator<Item = &HeaderValue> {
+        self.sec_websocket_protocol.iter()
+    }
+
+    /// Return the selected WebSocket subprotocol, if [`protocols`](Self::protocols) matched one.
+    #[must_use]
+    pub const fn selected_protocol(&self) -> Option<&HeaderValue> {
+        self.protocol.as_ref()
+    }
+
+    /// Provide a callback invoked if completing the (background) connection upgrade fails.
+    ///
+    /// By default, failures are silently ignored.
+    pub fn on_failed_upgrade<C>(self, callback: C) -> WebSocketUpgrade<C>
+    where
+        C: OnFailedUpgrade,
+    {
+        WebSocketUpgrade {
+            config: self.config,
+            protocol: self.protocol,
+            sec_websocket_key: self.sec_websocket_key,
+            on_upgrade: self.on_upgrade,
+            on_failed_upgrade: callback,
+            sec_websocket_protocol: self.sec_websocket_protocol,
+        }
+    }
+
+    /// Finalize the upgrade, running `callback` with the [`WebSocket`] once the underlying
+    /// connection has actually switched protocols.
+    ///
+    /// The returned [`Response`] must be returned from the handler unmodified for the
+    /// upgrade to complete.
+    #[must_use = "the response from `on_upgrade` must be returned from the handler"]
+    pub fn on_upgrade<C, Fut>(self, callback: C) -> Response<Body>
+    where
+        C: FnOnce(WebSocket) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+        F: OnFailedUpgrade,
+    {
+        let on_upgrade = self.on_upgrade;
+        let config = self.config;
+        let on_failed_upgrade = self.on_failed_upgrade;
+        let protocol = self.protocol.clone();
+
+        tokio::spawn(async move {
+            let upgraded = match on_upgrade.await {
+                Ok(upgraded) => upgraded,
+                Err(err) => {
+                    on_failed_upgrade.call(Error::Internal(err.to_string()));
+                    return;
+                }
+            };
+            let upgraded = hyper_util::rt::TokioIo::new(upgraded);
+            let inner =
+                WebSocketStream::from_raw_socket(upgraded, protocol::Role::Server, Some(config))
+                    .await;
+            callback(WebSocket { inner, protocol }).await;
+        });
+
+        let response = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header(header::CONNECTION, HeaderValue::from_static("upgrade"))
+            .header(header::UPGRADE, HeaderValue::from_static("websocket"))
+            .header(
+                header::SEC_WEBSOCKET_ACCEPT,
+                derive_accept_key(self.sec_websocket_key.as_bytes()),
+            )
+            .body(Body::empty())
+            .unwrap_or_else(|_| Response::new(Body::empty()));
+
+        let mut response = response;
+        if let Some(protocol) = self.protocol {
+            response
+                .headers_mut()
+                .insert(header::SEC_WEBSOCKET_PROTOCOL, protocol);
+        }
+        response
+    }
+}
+
+/// What to do when completing a WebSocket connection upgrade fails.
+///
+/// See [`WebSocketUpgrade::on_failed_upgrade`].
+pub trait OnFailedUpgrade: Send + 'static {
+    /// Handle the failure.
+    fn call(self, error: Error);
+}
+
+impl<F> OnFailedUpgrade for F
+where
+    F: FnOnce(Error) + Send + 'static,
+{
+    fn call(self, error: Error) {
+        self(error);
+    }
+}
+
+/// The default [`OnFailedUpgrade`]: silently ignores the error.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct DefaultOnFailedUpgrade;
+
+impl OnFailedUpgrade for DefaultOnFailedUpgrade {
+    fn call(self, _error: Error) {}
+}
+
+fn header_eq(headers: &HeaderMap, key: &HeaderName, value: &'static str) -> bool {
+    headers
+        .get(key)
+        .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(value.as_bytes()))
+}
+
+fn header_contains(headers: &HeaderMap, key: &HeaderName, value: &'static str) -> bool {
+    let Some(header) = headers.get(key) else {
+        return false;
+    };
+    std::str::from_utf8(header.as_bytes()).is_ok_and(|h| h.to_ascii_lowercase().contains(value))
+}
+
+impl<S> crate::routing::extract::FromRequest<S> for WebSocketUpgrade<DefaultOnFailedUpgrade>
+where
+    S: Send + Sync,
+{
+    type Rejection = Error;
+
+    async fn from_request(req: hyper::Request<Body>, state: &S) -> Result<Self, Self::Rejection> {
+        let (mut parts, _body) = req.into_parts();
+        Self::from_request_parts(&mut parts, state)
+    }
+}
+
+impl WebSocketUpgrade<DefaultOnFailedUpgrade> {
+    /// Build a [`WebSocketUpgrade`] from request parts, validating the RFC 6455 handshake
+    /// headers and pulling the pending [`hyper::upgrade::OnUpgrade`] out of the extensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if this isn't a well-formed HTTP/1.1 WebSocket upgrade request.
+    pub fn from_request_parts<S>(parts: &mut Parts, _state: &S) -> Result<Self, Error> {
+        if parts.version > hyper::Version::HTTP_11 {
+            return Err(Error::Rejection {
+                status: StatusCode::UPGRADE_REQUIRED,
+                message: "WebSocket upgrades require HTTP/1.1".to_string(),
+            });
+        }
+        if parts.method != Method::GET {
+            return Err(Error::Rejection {
+                status: StatusCode::METHOD_NOT_ALLOWED,
+                message: "Request method must be `GET`".to_string(),
+            });
+        }
+        if !header_contains(&parts.headers, &header::CONNECTION, "upgrade") {
+            return Err(Error::Rejection {
+                status: StatusCode::BAD_REQUEST,
+                message: "`Connection` header did not include 'upgrade'".to_string(),
+            });
+        }
+        if !header_eq(&parts.headers, &header::UPGRADE, "websocket") {
+            return Err(Error::Rejection {
+                status: StatusCode::BAD_REQUEST,
+                message: "`Upgrade` header did not include 'websocket'".to_string(),
+            });
+        }
+        if !header_eq(&parts.headers, &header::SEC_WEBSOCKET_VERSION, "13") {
+            return Err(Error::Rejection {
+                status: StatusCode::BAD_REQUEST,
+                message: "`Sec-WebSocket-Version` header did not include '13'".to_string(),
+            });
+        }
+        let sec_websocket_key = parts
+            .headers
+            .get(header::SEC_WEBSOCKET_KEY)
+            .cloned()
+            .ok_or_else(|| Error::Rejection {
+                status: StatusCode::BAD_REQUEST,
+                message: "`Sec-WebSocket-Key` header missing".to_string(),
+            })?;
+        let on_upgrade = parts
+            .extensions
+            .remove::<hyper::upgrade::OnUpgrade>()
+            .ok_or_else(|| Error::Rejection {
+                status: StatusCode::UPGRADE_REQUIRED,
+                message: "Request couldn't be upgraded: no upgrade state was present".to_string(),
+            })?;
+
+        let sec_websocket_protocol = parts
+            .headers
+            .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+            .iter()
+            .flat_map(|val| val.as_bytes().split(|&b| b == b','))
+            .filter_map(|proto| HeaderValue::from_bytes(proto.trim_ascii()).ok())
+            .collect();
+
+        Ok(Self {
+            config: WebSocketConfig::default(),
+            protocol: None,
+            sec_websocket_key,
+            on_upgrade,
+            on_failed_upgrade: DefaultOnFailedUpgrade,
+            sec_websocket_protocol,
+        })
+    }
+}
+
+/// An established WebSocket connection.
+///
+/// See the [module docs](self) for an example.
+pub struct WebSocket {
+    inner: WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>,
+    protocol: Option<HeaderValue>,
+}
+
+impl std::fmt::Debug for WebSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebSocket").finish_non_exhaustive()
+    }
+}
+
+impl WebSocket {
+    /// Receive the next message. Returns `None` once the stream has closed.
+    pub async fn recv(&mut self) -> Option<Result<Message, Error>> {
+        use futures_util::StreamExt;
+        self.inner
+            .next()
+            .await
+            .map(|r| r.map_err(|e| Error::Internal(e.to_string())))
+    }
+
+    /// Send a message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying connection has been closed or a protocol
+    /// error occurs while writing.
+    pub async fn send(&mut self, msg: Message) -> Result<(), Error> {
+        use futures_util::SinkExt;
+        self.inner
+            .send(msg)
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))
+    }
+
+    /// Flush any buffered outgoing messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying connection has been closed or a protocol
+    /// error occurs while flushing.
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        use futures_util::SinkExt;
+        self.inner
+            .flush()
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))
+    }
+
+    /// Gracefully close the connection, consuming it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a protocol error occurs while closing.
+    pub async fn close(mut self) -> Result<(), Error> {
+        self.inner
+            .close(None)
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))
+    }
+
+    /// The selected WebSocket subprotocol, if one was negotiated.
+    #[must_use]
+    pub const fn protocol(&self) -> Option<&HeaderValue> {
+        self.protocol.as_ref()
+    }
+
+    /// Split into independent sink and stream halves, for concurrent read/write tasks.
+    pub fn split(
+        self,
+    ) -> (
+        impl futures_util::Sink<Message, Error = Error> + Send,
+        impl futures_util::Stream<Item = Result<Message, Error>> + Send,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        let (sink, stream) = self.inner.split();
+        (
+            sink.sink_map_err(|e| Error::Internal(e.to_string())),
+            stream.map(|r| r.map_err(|e| Error::Internal(e.to_string()))),
+        )
+    }
+}

@@ -163,7 +163,13 @@ where
             }
         };
 
-        let mut rebuild_req = Request::from_parts(parts, body_bytes);
+        // HTTP/3 stream frames aren't a standard `hyper::body::Body`, so (unlike the
+        // HTTP/1.1 and HTTP/2 paths) this body is fully buffered up front by
+        // `read_h3_body` rather than streamed lazily. It's still wrapped in the same
+        // unified `Body` type so it flows through the same extractor pipeline —
+        // `BodyStream`/`Request<Body>` handlers work identically, they just don't get
+        // the zero-buffering benefit over HTTP/3 in this version.
+        let mut rebuild_req = Request::from_parts(parts, crate::http::response::Body::full(body_bytes));
         let orig_uri = rebuild_req.uri().clone();
         rebuild_req
             .extensions_mut()
@@ -171,6 +177,9 @@ where
         rebuild_req
             .extensions_mut()
             .insert(crate::routing::extract::ConnectInfo(peer));
+        rebuild_req
+            .extensions_mut()
+            .insert(crate::routing::extract::MaxBodySize(self.max_body_size));
 
         let full_resp = self.router.handle_request(rebuild_req).await;
 

@@ -19,6 +19,9 @@ pub mod handler;
 pub mod middleware;
 /// Module for serving static directories with compile-time-like performance.
 pub mod static_dir;
+/// Optional `tower::Service`/`tower::Layer` interop, gated behind the `tower` feature.
+#[cfg(feature = "tower")]
+pub mod tower_compat;
 
 use crate::http::response::{Body, IntoResponse};
 use crate::routing::extract::PathParams;
@@ -203,7 +206,7 @@ where
     #[must_use]
     pub fn hoop<F, Fut, Res>(self, middleware: F) -> Self
     where
-        F: Fn(Request<Bytes>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
+        F: Fn(Request<Body>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Res> + Send + 'static,
         Res: IntoResponse + Send + 'static,
     {
@@ -218,7 +221,7 @@ where
         middleware: F,
     ) -> Self
     where
-        F: Fn(Request<Bytes>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
+        F: Fn(Request<Body>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Res> + Send + 'static,
         Res: IntoResponse + Send + 'static,
     {
@@ -368,6 +371,7 @@ where
 pub struct Router<S = ()> {
     routes: Vec<(String, MethodRouter<S>)>,
     fallback: Option<BoxedHandler<S>>,
+    method_not_allowed_fallback: Option<BoxedHandler<S>>,
     state: Option<Arc<S>>,
 }
 
@@ -376,6 +380,10 @@ impl<S> std::fmt::Debug for Router<S> {
         f.debug_struct("Router")
             .field("route_count", &self.routes.len())
             .field("has_fallback", &self.fallback.is_some())
+            .field(
+                "has_method_not_allowed_fallback",
+                &self.method_not_allowed_fallback.is_some(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -414,6 +422,26 @@ fn normalize_route_pattern(path: &str) -> String {
     segments.join("/")
 }
 
+/// Builds a `MethodRouter` that dispatches every HTTP method to the same handler —
+/// used to mount raw `tower::Service`s, which (unlike native handlers) typically do
+/// their own method matching rather than being registered per-verb.
+#[cfg(feature = "tower")]
+fn all_methods<H, S>(handler: H) -> MethodRouter<S>
+where
+    H: Handler<tower_compat::TowerServiceMarker, S>,
+    S: Clone + Send + Sync + 'static,
+{
+    MethodRouter::new()
+        .get(handler.clone())
+        .post(handler.clone())
+        .put(handler.clone())
+        .delete(handler.clone())
+        .options(handler.clone())
+        .head(handler.clone())
+        .patch(handler.clone())
+        .trace(handler)
+}
+
 impl<S> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -424,6 +452,7 @@ where
         Self {
             routes: Vec::new(),
             fallback: None,
+            method_not_allowed_fallback: None,
             state: None,
         }
     }
@@ -439,16 +468,17 @@ where
             .map(|(path, method_router)| (path, method_router.with_state(&state_arc)))
             .collect();
 
-        let new_fallback = self.fallback.map(|fallback| {
+        let rebind = |handler: BoxedHandler<S>| -> BoxedHandler<()> {
             let state_arc = state_arc.clone();
-            let new_handler: BoxedHandler<()> =
-                Arc::new(move |req, _parent_state| fallback(req, state_arc.clone()));
-            new_handler
-        });
+            Arc::new(move |req, _parent_state| handler(req, state_arc.clone()))
+        };
+        let new_fallback = self.fallback.map(rebind);
+        let new_method_not_allowed_fallback = self.method_not_allowed_fallback.map(rebind);
 
         Router {
             routes: new_routes,
             fallback: new_fallback,
+            method_not_allowed_fallback: new_method_not_allowed_fallback,
             state: None,
         }
     }
@@ -518,7 +548,7 @@ where
 
         Ok(self.route(
             path,
-            get(move |_req: Request<Bytes>| {
+            get(move |_req: Request<Body>| {
                 let body_content = content_bytes.clone();
                 async move {
                     let mut resp = Response::new(Body::full(body_content));
@@ -543,7 +573,7 @@ where
 
         self.route(
             path,
-            get(move |_req: Request<Bytes>| {
+            get(move |_req: Request<Body>| {
                 let fp = file_path_str.clone();
                 async move {
                     let Ok(content) = tokio::fs::read(&fp).await else {
@@ -593,6 +623,134 @@ where
         self
     }
 
+    /// Mount a raw `tower::Service` at `path`, handling every HTTP method.
+    ///
+    /// Requires the `tower` feature. Prefer `.route(path, get(handler))` with a native
+    /// handler where possible — this exists to bridge in pre-built Tower/tower-http
+    /// services (e.g. `tower_http::services::ServeFile`) without a rewrite.
+    #[cfg(feature = "tower")]
+    #[must_use]
+    pub fn route_service<Svc, RespBody>(self, path: &str, service: Svc) -> Self
+    where
+        Svc: tower::Service<Request<Bytes>, Response = Response<RespBody>>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        Svc::Future: Send + 'static,
+        Svc::Error: Into<crate::http::error::Error> + Send,
+        RespBody: hyper::body::Body<Data = Bytes> + Send + 'static,
+        RespBody::Error: Into<crate::http::error::Error>,
+    {
+        let handler = tower_compat::ServiceHandler {
+            service,
+            strip_prefix: false,
+        };
+        self.route(path, all_methods(handler))
+    }
+
+    /// Nest a raw `tower::Service` under `prefix`, with the mounted path rewritten
+    /// relative to `prefix` before the service sees it (matching Axum's `nest_service`).
+    ///
+    /// Requires the `tower` feature.
+    #[must_use]
+    #[cfg(feature = "tower")]
+    pub fn nest_service<Svc, RespBody>(self, prefix: &str, service: Svc) -> Self
+    where
+        Svc: tower::Service<Request<Bytes>, Response = Response<RespBody>>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        Svc::Future: Send + 'static,
+        Svc::Error: Into<crate::http::error::Error> + Send,
+        RespBody: hyper::body::Body<Data = Bytes> + Send + 'static,
+        RespBody::Error: Into<crate::http::error::Error>,
+    {
+        let prefix = prefix.trim_end_matches('/');
+        let exact = if prefix.is_empty() { "/" } else { prefix };
+        let wildcard = format!("{prefix}/*__tachyon_nest_rest");
+        let handler = tower_compat::ServiceHandler {
+            service,
+            strip_prefix: true,
+        };
+        self.route(exact, all_methods(handler.clone()))
+            .route(&wildcard, all_methods(handler))
+    }
+
+    /// Set a raw `tower::Service` as the fallback for unmatched paths.
+    ///
+    /// Requires the `tower` feature.
+    #[must_use]
+    #[cfg(feature = "tower")]
+    pub fn fallback_service<Svc, RespBody>(mut self, service: Svc) -> Self
+    where
+        Svc: tower::Service<Request<Bytes>, Response = Response<RespBody>>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        Svc::Future: Send + 'static,
+        Svc::Error: Into<crate::http::error::Error> + Send,
+        RespBody: hyper::body::Body<Data = Bytes> + Send + 'static,
+        RespBody::Error: Into<crate::http::error::Error>,
+    {
+        let handler = tower_compat::ServiceHandler {
+            service,
+            strip_prefix: false,
+        };
+        self.fallback = Some(Arc::new(move |req, state| handler.clone().call(req, state)));
+        self
+    }
+
+    /// Apply a `tower::Layer` to every route **and** the fallback in this router.
+    ///
+    /// Requires the `tower` feature. Prefer `.hoop()`/`.hoop_at()` for new code — this
+    /// exists to bridge in existing Tower/tower-http layers (tracing, compression,
+    /// timeouts) without rewriting them as native middleware.
+    #[must_use]
+    #[cfg(feature = "tower")]
+    pub fn layer<L, RespBody>(self, layer: L) -> Self
+    where
+        L: tower::Layer<tower_compat::NextService<S>> + Clone + Send + Sync + 'static,
+        L::Service:
+            tower::Service<Request<Bytes>, Response = Response<RespBody>> + Send + 'static,
+        <L::Service as tower::Service<Request<Bytes>>>::Future: Send + 'static,
+        <L::Service as tower::Service<Request<Bytes>>>::Error: Into<crate::http::error::Error> + Send,
+        RespBody: hyper::body::Body<Data = Bytes> + Send + 'static,
+        RespBody::Error: Into<crate::http::error::Error>,
+    {
+        self.hoop_at(
+            middleware::MiddlewarePosition::First,
+            tower_compat::from_tower_layer(layer),
+        )
+    }
+
+    /// Apply a `tower::Layer` to every registered route, but *not* the fallback —
+    /// matching Axum's distinction between `.layer()` and `.route_layer()`.
+    ///
+    /// Requires the `tower` feature.
+    #[must_use]
+    #[cfg(feature = "tower")]
+    pub fn route_layer<L, RespBody>(mut self, layer: L) -> Self
+    where
+        L: tower::Layer<tower_compat::NextService<S>> + Clone + Send + Sync + 'static,
+        L::Service:
+            tower::Service<Request<Bytes>, Response = Response<RespBody>> + Send + 'static,
+        <L::Service as tower::Service<Request<Bytes>>>::Future: Send + 'static,
+        <L::Service as tower::Service<Request<Bytes>>>::Error: Into<crate::http::error::Error> + Send,
+        RespBody: hyper::body::Body<Data = Bytes> + Send + 'static,
+        RespBody::Error: Into<crate::http::error::Error>,
+    {
+        let mw = tower_compat::from_tower_layer(layer);
+        for (_path, method_router) in &mut self.routes {
+            let m = mw.clone();
+            let old_mr = std::mem::take(method_router);
+            *method_router = old_mr.hoop_at(middleware::MiddlewarePosition::Last, m);
+        }
+        self
+    }
+
     /// Set a custom fallback handler for requests that don't match any route.
     #[must_use]
     pub fn fallback<H, T>(mut self, handler: H) -> Self
@@ -607,11 +765,27 @@ where
         self
     }
 
+    /// Set a custom fallback handler for requests whose path matches a route but
+    /// whose method has no registered handler (the default is a bare `405 Method
+    /// Not Allowed` with an `Allow` header).
+    #[must_use]
+    pub fn method_not_allowed_fallback<H, T>(mut self, handler: H) -> Self
+    where
+        H: Handler<T, S>,
+        T: 'static,
+    {
+        self.method_not_allowed_fallback = Some(Arc::new(move |req, state| {
+            let handler = handler.clone();
+            handler.call(req, state)
+        }));
+        self
+    }
+
     /// Apply a middleware handler to ALL routes and the fallback registered in this `Router`.
     #[must_use]
     pub fn hoop<F, Fut, Res>(self, middleware: F) -> Self
     where
-        F: Fn(Request<Bytes>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
+        F: Fn(Request<Body>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Res> + Send + 'static,
         Res: IntoResponse + Send + 'static,
     {
@@ -626,7 +800,7 @@ where
         middleware: F,
     ) -> Self
     where
-        F: Fn(Request<Bytes>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
+        F: Fn(Request<Body>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Res> + Send + 'static,
         Res: IntoResponse + Send + 'static,
     {
@@ -637,10 +811,24 @@ where
         }
 
         if let Some(fallback) = self.fallback.take() {
-            let mw = middleware;
+            let mw = middleware.clone();
             self.fallback = Some(Arc::new(move |req, state| {
                 let next = middleware::Next {
                     handler: fallback.clone(),
+                    state,
+                };
+                let fut = mw(req, next);
+                crate::routing::handler::ResponseFuture::Boxed(Box::pin(async move {
+                    fut.await.into_response()
+                }))
+            }));
+        }
+
+        if let Some(handler) = self.method_not_allowed_fallback.take() {
+            let mw = middleware;
+            self.method_not_allowed_fallback = Some(Arc::new(move |req, state| {
+                let next = middleware::Next {
+                    handler: handler.clone(),
                     state,
                 };
                 let fut = mw(req, next);
@@ -659,7 +847,7 @@ where
     /// # Panics
     /// Panics if router compilation fails (e.g. a duplicate route was registered).
     #[allow(clippy::expect_used)]
-    pub async fn handle_request(&self, req: Request<Bytes>) -> Response<Body>
+    pub async fn handle_request(&self, req: Request<Body>) -> Response<Body>
     where
         S: Default,
     {
@@ -691,6 +879,7 @@ where
         Ok(CompiledRouter {
             matcher,
             fallback: self.fallback,
+            method_not_allowed_fallback: self.method_not_allowed_fallback,
             state,
         })
     }
@@ -729,6 +918,7 @@ impl From<matchit::InsertError> for RouterError {
 pub struct CompiledRouter<S> {
     matcher: matchit::Router<MethodRouter<S>>,
     fallback: Option<BoxedHandler<S>>,
+    method_not_allowed_fallback: Option<BoxedHandler<S>>,
     state: Arc<S>,
 }
 
@@ -736,6 +926,10 @@ impl<S> std::fmt::Debug for CompiledRouter<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CompiledRouter")
             .field("has_fallback", &self.fallback.is_some())
+            .field(
+                "has_method_not_allowed_fallback",
+                &self.method_not_allowed_fallback.is_some(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -790,7 +984,7 @@ where
     /// challenge interception is a single prefix check, and method dispatch
     /// is an array index — all zero-allocation on the happy path.
     #[inline]
-    pub async fn handle_request(&self, req: Request<Bytes>) -> Response<Body> {
+    pub async fn handle_request(&self, req: Request<Body>) -> Response<Body> {
         let mut req = req;
         let path = req.uri().path();
 
@@ -857,6 +1051,10 @@ where
                 *resp.body_mut() = Body::empty();
             }
             resp
+        } else if let Some(fb) = &self.method_not_allowed_fallback {
+            // Route exists but this method has no handler, and a custom fallback
+            // was configured for that case via `Router::method_not_allowed_fallback`.
+            fb(req, self.state.clone()).await
         } else {
             // Route exists but this method has no handler → 405 with Allow header.
             let allow = method_router.allow_header();
@@ -896,7 +1094,6 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::routing::extract::Path;
-    use bytes::Bytes;
     use serde::Deserialize;
 
     #[derive(Debug, Deserialize)]
@@ -917,11 +1114,11 @@ mod tests {
         "deleted"
     }
 
-    fn make_req(method: &str, uri: &str) -> Request<Bytes> {
+    fn make_req(method: &str, uri: &str) -> Request<Body> {
         Request::builder()
             .method(method)
             .uri(uri)
-            .body(Bytes::new())
+            .body(Body::empty())
             .expect("valid request")
     }
 
@@ -1018,7 +1215,7 @@ mod tests {
     async fn test_custom_fallback() {
         let router = Router::new()
             .route("/", get(handle_root))
-            .fallback(|_req: Request<Bytes>| async { (StatusCode::FOUND, "redirected") })
+            .fallback(|_req: Request<Body>| async { (StatusCode::FOUND, "redirected") })
             .with_state(())
             .compile()
             .expect("compile");
