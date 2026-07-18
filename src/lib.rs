@@ -127,19 +127,19 @@ pub mod tls;
 // ─── Public re-exports ────────────────────────────────────────────────────────
 
 pub use http::error::{Error, Result};
-pub use http::response::{IntoResponse, Redirect, Html};
+pub use http::response;
+pub use http::response::{Html, IntoResponse, Redirect};
 pub use routing::extract;
 pub use routing::extract::{
-    ConnectInfo, Cookies, Extension, Form, FromRef, FromRequest, FromRequestParts,
-    OriginalUri, Path, Query, State, Host, Json,
+    ConnectInfo, Cookies, Extension, Form, FromRef, FromRequest, FromRequestParts, Host, Json,
+    OriginalUri, Path, Query, State,
 };
 pub use routing::handler::{BoxedFuture, BoxedHandler, Handler};
-pub use routing::middleware::{Next, MiddlewarePosition};
+pub use routing::middleware::{MiddlewarePosition, Next};
 pub use routing::static_dir::ServeDir;
-pub use http::response;
 pub use routing::{
     MethodRouter, Router, RouterError, delete, get, head, options, patch, post, put, trace,
 };
-pub use server::{Server, serve};
 #[cfg(feature = "tls")]
 pub use server::{HttpsServer, RustlsConfig, bind_rustls};
+pub use server::{Server, serve};

@@ -45,7 +45,7 @@ mod cert_gen {
 }
 
 #[cfg(feature = "cert-gen")]
-pub use cert_gen::{generate_self_signed_cert, SelfSignedCert};
+pub use cert_gen::{SelfSignedCert, generate_self_signed_cert};
 
 #[cfg(feature = "lets-encrypt")]
 pub mod acme;

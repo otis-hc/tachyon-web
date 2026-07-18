@@ -1,7 +1,8 @@
 #![allow(missing_docs)]
 #![allow(clippy::unwrap_used)]
 
-#[macro_use] extern crate rocket;
+#[macro_use]
+extern crate rocket;
 use rocket::serde::json::Json;
 use serde::Serialize;
 

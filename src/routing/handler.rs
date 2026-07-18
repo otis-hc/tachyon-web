@@ -37,26 +37,25 @@ impl Future for ResponseFuture {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match &mut *self {
-            Self::Ready(res) => Poll::Ready(res.take().expect("ResponseFuture polled after completion")),
+            Self::Ready(res) => res.take().map_or_else(
+                || unreachable!("ResponseFuture polled after completion"),
+                Poll::Ready,
+            ),
             Self::Boxed(fut) => fut.as_mut().poll(cx),
         }
     }
 }
 
-struct DummyWake;
-impl std::task::Wake for DummyWake {
-    fn wake(self: Arc<Self>) {}
-}
-
 fn noop_waker() -> Waker {
-    Waker::from(Arc::new(DummyWake))
+    Waker::noop().clone()
 }
 
 /// A pinned, boxed, `Send` future returning an HTTP response, or an immediately resolved response.
 pub type BoxedFuture = ResponseFuture;
 
 /// A type-erased handler: `Arc<dyn Fn(Request<Bytes>, Arc<S>) -> BoxedFuture>`.
-pub type BoxedHandler<S> = Arc<dyn Fn(Request<Bytes>, Arc<S>) -> BoxedFuture + Send + Sync + 'static>;
+pub type BoxedHandler<S> =
+    Arc<dyn Fn(Request<Bytes>, Arc<S>) -> BoxedFuture + Send + Sync + 'static>;
 
 /// Marker for asynchronous handlers.
 #[derive(Debug)]
@@ -68,21 +67,21 @@ pub struct SyncHandler<T>(std::marker::PhantomData<T>);
 
 /// Trait for types that can handle an HTTP request.
 ///
-/// This is blanket-implemented for both `async fn`s (which are marked with `AsyncHandler`) and 
+/// This is blanket-implemented for both `async fn`s (which are marked with `AsyncHandler`) and
 /// synchronous `fn`/closures (which are marked with `SyncHandler`).
 ///
 /// # Performance & Zero-Allocation Routing
-/// - **Synchronous Handlers**: Execute instantly, return the response wrapped in `ResponseFuture::Ready`, 
+/// - **Synchronous Handlers**: Execute instantly, return the response wrapped in `ResponseFuture::Ready`,
 ///   and bypass future polling and heap box allocations entirely.
-/// - **Eager-Polled Async Handlers**: For 0-arity async handlers, Tachyon eagerly polls the future once 
-///   on the stack. If it is immediately ready (no `.await` yielding occurred), it returns `ResponseFuture::Ready` 
+/// - **Eager-Polled Async Handlers**: For 0-arity async handlers, Tachyon eagerly polls the future once
+///   on the stack. If it is immediately ready (no `.await` yielding occurred), it returns `ResponseFuture::Ready`
 ///   directly, avoiding box allocations. If it yields, it falls back to a boxed future (`ResponseFuture::Boxed`).
 ///
 /// # ⚠️ Thread Starvation & Blocking Warning
-/// Because Tachyon runs on a cooperative async thread pool (Tokio), blocking any worker thread 
+/// Because Tachyon runs on a cooperative async thread pool (Tokio), blocking any worker thread
 /// with long-running synchronous code (e.g. `std::fs::read` or blocking database calls) will stall the event loop.
 /// - **DO**: Use sync handlers ONLY for instant CPU operations (e.g., formatting data, static templates, or simple state reads).
-/// - **DON'T**: Do heavy or blocking I/O synchronously inside sync handlers. Instead, use async versions or offload 
+/// - **DON'T**: Do heavy or blocking I/O synchronously inside sync handlers. Instead, use async versions or offload
 ///   blocking calls to `tokio::task::spawn_blocking`.
 pub trait Handler<T, S>: Clone + Send + Sync + 'static {
     /// Consume `self` and produce a future that resolves to the response.
@@ -105,17 +104,15 @@ where
         let mut pinned = std::pin::pin!(fut);
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
-        
+
         match pinned.as_mut().poll(&mut cx) {
             Poll::Ready(res) => ResponseFuture::Ready(Some(res.into_response())),
             Poll::Pending => {
-                // If it is pending, discard the polled stack future, 
-                // call the handler again to get a fresh future, 
+                // If it is pending, discard the polled stack future,
+                // call the handler again to get a fresh future,
                 // and box it.
                 let fresh_fut = (self)();
-                ResponseFuture::Boxed(Box::pin(async move {
-                    fresh_fut.await.into_response()
-                }))
+                ResponseFuture::Boxed(Box::pin(async move { fresh_fut.await.into_response() }))
             }
         }
     }

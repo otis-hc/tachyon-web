@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 #![allow(clippy::unwrap_used)]
 
-use actix_web::{get, App, HttpResponse, HttpServer, Responder};
+use actix_web::{App, HttpResponse, HttpServer, Responder, get};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -24,12 +24,8 @@ async fn json() -> impl Responder {
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     println!("Actix server listening on 127.0.0.1:8082");
-    HttpServer::new(|| {
-        App::new()
-            .service(plaintext)
-            .service(json)
-    })
-    .bind(("127.0.0.1", 8082))?
-    .run()
-    .await
+    HttpServer::new(|| App::new().service(plaintext).service(json))
+        .bind(("127.0.0.1", 8082))?
+        .run()
+        .await
 }

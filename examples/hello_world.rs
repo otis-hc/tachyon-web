@@ -1,12 +1,12 @@
 //! A complete, premium-quality example demonstrating basic routing,
 //! path/query parameter extraction, JSON payloads, and custom responses.
 
-use tachyon_web::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use tachyon_web::http::StatusCode;
 use tachyon_web::{
     Router,
-    extract::{Path, Query, Json},
+    extract::{Json, Path, Query},
     response::{Html, IntoResponse},
     routing::{get, post},
 };
@@ -52,16 +52,11 @@ async fn greet(Path(name): Path<String>) -> String {
 
 /// Search endpoint demonstrating query parameters.
 async fn search(Query(query): Query<SearchQuery>) -> impl IntoResponse {
-    format!(
-        "Search results for: '{}' (limit: {})",
-        query.q, query.limit
-    )
+    format!("Search results for: '{}' (limit: {})", query.q, query.limit)
 }
 
 /// Create user endpoint demonstrating JSON body extraction and responses.
-async fn create_user(
-    Json(payload): Json<CreateUserRequest>,
-) -> impl IntoResponse {
+async fn create_user(Json(payload): Json<CreateUserRequest>) -> impl IntoResponse {
     let user = UserResponse {
         id: 42,
         username: payload.username,
@@ -85,7 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/api/users", post(create_user));
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
-    println!("🚀 Tachyon server running at http://{}", addr);
+    println!("🚀 Tachyon server running at http://{addr}");
 
     // Bind listener and run the server
     let listener = tokio::net::TcpListener::bind(addr).await?;

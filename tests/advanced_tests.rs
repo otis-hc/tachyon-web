@@ -167,13 +167,16 @@ async fn test_custom_crypto_provider() {
 
 #[tokio::test]
 async fn test_hoop_middleware() {
-    use tachyon_web::routing::middleware::Next;
-    use hyper::{Request, Response};
     use bytes::Bytes;
-    
+    use hyper::{Request, Response};
+    use tachyon_web::routing::middleware::Next;
+
     async fn add_header(req: Request<Bytes>, next: Next<()>) -> Response<Body> {
         let mut res = next.run(req).await;
-        let _ = res.headers_mut().insert(hyper::header::SERVER, hyper::header::HeaderValue::from_static("Tachyon"));
+        let _ = res.headers_mut().insert(
+            hyper::header::SERVER,
+            hyper::header::HeaderValue::from_static("Tachyon"),
+        );
         res
     }
 
@@ -181,9 +184,7 @@ async fn test_hoop_middleware() {
         "hello"
     }
 
-    let app = Router::new()
-        .route("/hello", get(handler))
-        .hoop(add_header);
+    let app = Router::new().route("/hello", get(handler)).hoop(add_header);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -198,20 +199,20 @@ async fn test_hoop_middleware() {
     let res = reqwest::get(format!("http://127.0.0.1:{}/hello", port))
         .await
         .unwrap();
-    
+
     assert_eq!(res.headers().get("server").unwrap(), "Tachyon");
     assert_eq!(res.text().await.unwrap(), "hello");
 }
 
 #[tokio::test]
 async fn test_hoop_at_ordering_and_state() {
-    use tachyon_web::routing::middleware::Next;
-    use tachyon_web::MiddlewarePosition;
-    use hyper::{Request, Response};
     use bytes::Bytes;
+    use hyper::{Request, Response};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    
+    use tachyon_web::MiddlewarePosition;
+    use tachyon_web::routing::middleware::Next;
+
     #[derive(Clone)]
     struct OrderState {
         counter: Arc<AtomicUsize>,
@@ -264,8 +265,13 @@ async fn test_hoop_at_ordering_and_state() {
     let res = reqwest::get(format!("http://127.0.0.1:{}/hello", port))
         .await
         .unwrap();
-    
-    let first_order = res.headers().get("x-first-order").unwrap().to_str().unwrap();
+
+    let first_order = res
+        .headers()
+        .get("x-first-order")
+        .unwrap()
+        .to_str()
+        .unwrap();
     let last_order = res.headers().get("x-last-order").unwrap().to_str().unwrap();
 
     assert_eq!(first_order, "0");
@@ -275,21 +281,30 @@ async fn test_hoop_at_ordering_and_state() {
 
 #[tokio::test]
 async fn test_eager_polling_safety_and_allocations() {
-    use tachyon_web::routing::handler::{Handler, ResponseFuture};
-    use tachyon_web::http::Request;
     use bytes::Bytes;
     use std::sync::Arc;
     use std::time::Duration;
+    use tachyon_web::http::Request;
+    use tachyon_web::routing::handler::{Handler, ResponseFuture};
 
     // 1. Dynamic route (arity 0 async fn with no awaits)
     // Should return dynamic values on every call, and should NOT allocate a Box (ResponseFuture::Ready).
     async fn get_time() -> String {
-        format!("time: {:?}", std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap().as_nanos())
+        format!(
+            "time: {:?}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
     }
 
     let req1 = Request::builder().body(Bytes::new()).unwrap();
-    let res_fut1 = get_time.clone().call(req1, Arc::new(()));
-    assert!(matches!(res_fut1, ResponseFuture::Ready(_)), "Expected Ready for instant route");
+    let res_fut1 = get_time.call(req1, Arc::new(()));
+    assert!(
+        matches!(res_fut1, ResponseFuture::Ready(_)),
+        "Expected Ready for instant route"
+    );
     let response1 = res_fut1.await;
     let body1 = response_to_string(response1).await;
 
@@ -297,12 +312,15 @@ async fn test_eager_polling_safety_and_allocations() {
     tokio::time::sleep(Duration::from_millis(1)).await;
 
     let req2 = Request::builder().body(Bytes::new()).unwrap();
-    let res_fut2 = get_time.clone().call(req2, Arc::new(()));
+    let res_fut2 = get_time.call(req2, Arc::new(()));
     assert!(matches!(res_fut2, ResponseFuture::Ready(_)));
     let response2 = res_fut2.await;
     let body2 = response_to_string(response2).await;
 
-    assert_ne!(body1, body2, "Dynamic time handler must return different values on different requests");
+    assert_ne!(
+        body1, body2,
+        "Dynamic time handler must return different values on different requests"
+    );
 
     // 2. Yielding route (arity 0 async fn with actual await)
     // Should resolve correctly, and MUST return ResponseFuture::Boxed.
@@ -312,8 +330,11 @@ async fn test_eager_polling_safety_and_allocations() {
     }
 
     let req3 = Request::builder().body(Bytes::new()).unwrap();
-    let res_fut3 = wait_a_bit.clone().call(req3, Arc::new(()));
-    assert!(matches!(res_fut3, ResponseFuture::Boxed(_)), "Expected Boxed for yielding route");
+    let res_fut3 = wait_a_bit.call(req3, Arc::new(()));
+    assert!(
+        matches!(res_fut3, ResponseFuture::Boxed(_)),
+        "Expected Boxed for yielding route"
+    );
     let response3 = res_fut3.await;
     let body3 = response_to_string(response3).await;
     assert_eq!(body3, "done");
@@ -325,8 +346,11 @@ async fn test_eager_polling_safety_and_allocations() {
     }
 
     let req4 = Request::builder().body(Bytes::new()).unwrap();
-    let res_fut4 = sync_handler.clone().call(req4, Arc::new(()));
-    assert!(matches!(res_fut4, ResponseFuture::Ready(_)), "Expected Ready for sync route");
+    let res_fut4 = sync_handler.call(req4, Arc::new(()));
+    assert!(
+        matches!(res_fut4, ResponseFuture::Ready(_)),
+        "Expected Ready for sync route"
+    );
     let response4 = res_fut4.await;
     let body4 = response_to_string(response4).await;
     assert_eq!(body4, "sync-ok");
@@ -339,8 +363,11 @@ async fn test_eager_polling_safety_and_allocations() {
     }
 
     let req5 = Request::builder().body(Bytes::new()).unwrap();
-    let res_fut5 = sync_state_handler.clone().call(req5, Arc::new("app-state-value".to_string()));
-    assert!(matches!(res_fut5, ResponseFuture::Ready(_)), "Expected Ready for sync extractor route");
+    let res_fut5 = sync_state_handler.call(req5, Arc::new("app-state-value".to_string()));
+    assert!(
+        matches!(res_fut5, ResponseFuture::Ready(_)),
+        "Expected Ready for sync extractor route"
+    );
     let response5 = res_fut5.await;
     let body5 = response_to_string(response5).await;
     assert_eq!(body5, "state: app-state-value");

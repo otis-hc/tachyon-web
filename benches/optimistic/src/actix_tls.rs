@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 #![allow(clippy::unwrap_used)]
 
-use actix_web::{App, HttpServer, Responder, HttpResponse, web};
+use actix_web::{App, HttpResponse, HttpServer, Responder, web};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -24,8 +24,12 @@ async fn main() -> std::io::Result<()> {
     // Install default crypto provider for rustls
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let certs = tachyon_web::tls::generate_self_signed_cert(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
-    
+    let certs = tachyon_web::tls::generate_self_signed_cert(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+    ])
+    .unwrap();
+
     let mut config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(vec![certs.cert_der], certs.key_der)

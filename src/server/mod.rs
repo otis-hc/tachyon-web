@@ -51,7 +51,7 @@ thread_local! {
 }
 
 fn bind_reuseport(addr: std::net::SocketAddr) -> Result<std::net::TcpListener, std::io::Error> {
-    use socket2::{Socket, Domain, Type, Protocol};
+    use socket2::{Domain, Protocol, Socket, Type};
     let domain = Domain::for_address(addr);
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
@@ -76,8 +76,7 @@ where
     F: Fn(Server<S>, TcpListener) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<(), std::io::Error>> + Send + 'static,
 {
-    let cores = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get);
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let core_ids = core_affinity::get_core_ids().unwrap_or_default();
     let mut handles = Vec::new();
     let server = Arc::new(server);
@@ -91,59 +90,57 @@ where
             .name(format!("tachyon-worker-{i}"))
             .stack_size(512 * 1024)
             .spawn(move || {
-            if let Some(id) = core_id {
-                let _ = core_affinity::set_for_current(id);
-            }
-
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                tracing::error!("Failed to build Tokio runtime for worker thread");
-                return;
-            };
-
-            let local = tokio::task::LocalSet::new();
-            local.block_on(&rt, async move {
-                IS_LOCAL_WORKER.with(|flag| flag.set(true));
-                
-                #[cfg(feature = "tls")]
-                if let Some((r_addr, https_port)) = redirect_info {
-                    let r_listener_res = bind_reuseport(r_addr)
-                        .and_then(TcpListener::from_std);
-                    match r_listener_res {
-                        Ok(l) => {
-                            tokio::task::spawn_local(async move {
-                                serve_http_redirect_and_challenges(l, https_port).await;
-                            });
-                        }
-                        Err(e) => {
-                            tracing::error!("Worker redirect bind error: {e}");
-                        }
-                    }
+                if let Some(id) = core_id {
+                    let _ = core_affinity::set_for_current(id);
                 }
 
-                let listener_res = bind_reuseport(addr)
-                    .and_then(TcpListener::from_std);
-                let listener = match listener_res {
-                    Ok(l) => l,
-                    Err(e) => {
-                        tracing::error!("Worker bind error: {e}");
-                        return;
-                    }
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    tracing::error!("Failed to build Tokio runtime for worker thread");
+                    return;
                 };
-                
-                let server_clone = Server {
-                    router: server.router.clone(),
-                    max_body_size: server.max_body_size,
-                    max_connections: server.max_connections,
+
+                let local = tokio::task::LocalSet::new();
+                local.block_on(&rt, async move {
+                    IS_LOCAL_WORKER.with(|flag| flag.set(true));
+
                     #[cfg(feature = "tls")]
-                    custom_crypto_provider: server.custom_crypto_provider.clone(),
-                };
-                
-                let _ = serve_fn(server_clone, listener).await;
-            });
-        })?;
+                    if let Some((r_addr, https_port)) = redirect_info {
+                        let r_listener_res = bind_reuseport(r_addr).and_then(TcpListener::from_std);
+                        match r_listener_res {
+                            Ok(l) => {
+                                tokio::task::spawn_local(async move {
+                                    serve_http_redirect_and_challenges(l, https_port).await;
+                                });
+                            }
+                            Err(e) => {
+                                tracing::error!("Worker redirect bind error: {e}");
+                            }
+                        }
+                    }
+
+                    let listener_res = bind_reuseport(addr).and_then(TcpListener::from_std);
+                    let listener = match listener_res {
+                        Ok(l) => l,
+                        Err(e) => {
+                            tracing::error!("Worker bind error: {e}");
+                            return;
+                        }
+                    };
+
+                    let server_clone = Server {
+                        router: server.router.clone(),
+                        max_body_size: server.max_body_size,
+                        max_connections: server.max_connections,
+                        #[cfg(feature = "tls")]
+                        custom_crypto_provider: server.custom_crypto_provider.clone(),
+                    };
+
+                    let _ = serve_fn(server_clone, listener).await;
+                });
+            })?;
         handles.push(handle);
     }
 
@@ -203,6 +200,11 @@ where
 
 impl Server<()> {
     /// Creates a new `Server` with default settings and the given router.
+    ///
+    /// # Panics
+    /// Panics if router compilation fails (e.g. a duplicate route was registered).
+    #[must_use]
+    #[allow(clippy::expect_used)]
     pub fn new(router: crate::routing::Router<()>) -> Self {
         let compiled = router.compile().expect("Router compilation failed");
         Self {
@@ -261,7 +263,8 @@ where
     pub async fn start_http_addr(self, addr: std::net::SocketAddr) -> Result<(), std::io::Error> {
         run_worker_pool(self, addr, None, |server, listener| async move {
             server.serve_http(listener).await
-        }).await
+        })
+        .await
     }
 
     /// Starts a pure plaintext HTTP server.
@@ -300,10 +303,9 @@ where
         let config = Arc::new(config);
         run_worker_pool(self, addr, None, move |server, listener| {
             let config = config.clone();
-            async move {
-                server.serve_https_config(listener, (*config).clone()).await
-            }
-        }).await
+            async move { server.serve_https_config(listener, (*config).clone()).await }
+        })
+        .await
     }
 
     /// Starts a pure HTTPS server (HTTP/1.1 and HTTP/2 over TLS) using a custom `rustls::ServerConfig`.
@@ -399,10 +401,9 @@ where
         let tls_acceptor = Arc::new(tls_acceptor);
         run_worker_pool(self, addr, None, move |server, listener| {
             let tls_acceptor = tls_acceptor.clone();
-            async move {
-                server.serve_https(listener, (*tls_acceptor).clone()).await
-            }
-        }).await?;
+            async move { server.serve_https(listener, (*tls_acceptor).clone()).await }
+        })
+        .await?;
 
         Ok(())
     }
@@ -435,7 +436,8 @@ where
         cert_pem: String,
         key_pem: String,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.start_all_inner(tls_addr, cleartext_addr, cert_pem, key_pem).await
+        self.start_all_inner(tls_addr, cleartext_addr, cert_pem, key_pem)
+            .await
     }
 
     /// Starts the server with **automatic Let's Encrypt certificate management**.
@@ -448,15 +450,15 @@ where
     ///
     /// 1. Creates an [`AcmeManager`] for the given `domains` and `email`.
     /// 2. Starts the ACME background renewal loop.
-    /// 3. Binds an HTTP listener on `http_addr` that:
+    /// 3. Binds an HTTP listener on `cleartext_addr` that:
     ///    - Serves ACME HTTP-01 challenge responses (required for cert issuance).
     ///    - Redirects all other requests to HTTPS with `308 Permanent Redirect`.
     /// 4. Once the first certificate is ready, starts the TLS listener.
     /// 5. Optionally starts HTTP/3 QUIC listener (if the `http3` feature is enabled).
     ///
     /// # Arguments
-    /// - `https_addr`: Address to bind for HTTPS (e.g., `"0.0.0.0:443"`).
-    /// - `http_addr`: Address to bind for HTTP and ACME challenges (e.g., `"0.0.0.0:80"`).
+    /// - `tls_addr`: Address to bind for HTTPS (e.g., `"0.0.0.0:443"`).
+    /// - `cleartext_addr`: Address to bind for HTTP and ACME challenges (e.g., `"0.0.0.0:80"`).
     ///   **Port 80 must be publicly reachable** for Let's Encrypt HTTP-01 challenges to work.
     /// - `domains`: Domain names to include in the certificate (must all resolve to this server).
     /// - `email`: Contact email for Let's Encrypt account registration and expiry notices.
@@ -489,32 +491,9 @@ where
     ///             )
     ///             .await?;
     ///     }
-    /// Starts the server with **automatic Let's Encrypt certificate management**.
-    ///
-    /// This is the simplest way to deploy a production HTTPS server with Tachyon.
-    /// It combines [`AcmeManager`] (certificate issuance and renewal) with [`start_all`]
-    /// (multi-protocol serving) into a single call.
-    ///
-    /// # What this does
-    ///
-    /// 1. Creates an [`AcmeManager`] for the given `domains` and `email`.
-    /// 2. Starts the ACME background renewal loop.
-    /// 3. Binds an HTTP listener on `cleartext_addr` that:
-    ///    - Serves ACME HTTP-01 challenge responses (required for cert issuance).
-    ///    - Redirects all other requests to HTTPS with `308 Permanent Redirect`.
-    /// 4. Once the first certificate is ready, starts the TLS listener.
-    /// 5. Optionally starts HTTP/3 QUIC listener (if the `http3` feature is enabled).
-    ///
-    /// # Arguments
-    /// - `tls_addr`: Address to bind for HTTPS (e.g., `"0.0.0.0:443"`).
-    /// - `cleartext_addr`: Address to bind for HTTP and ACME challenges (e.g., `"0.0.0.0:80"`).
-    ///   **Port 80 must be publicly reachable** for Let's Encrypt HTTP-01 challenges to work.
-    /// - `domains`: Domain names to include in the certificate (must all resolve to this server).
-    /// - `email`: Contact email for Let's Encrypt account registration and expiry notices.
-    /// - `cache_dir`: Directory to store credentials and the certificate on disk.
-    ///   Must be writable. Survives server restarts — this prevents hitting rate limits.
-    /// - `staging`: If `true`, uses the Let's Encrypt **staging** environment.
-    ///   Recommended for testing; staging issues untrusted certs but has much higher rate limits.
+    ///     Ok(())
+    /// }
+    /// ```
     ///
     /// # Errors
     /// Returns an error if:
@@ -611,12 +590,17 @@ where
         let redirect_addr: std::net::SocketAddr = cleartext_addr
             .parse()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        run_worker_pool(self, addr, Some((redirect_addr, https_port)), move |server, listener| {
-            let tls_acceptor = tls_acceptor.clone();
-            async move {
-                server.serve_https(listener, (*tls_acceptor).clone()).await
-            }
-        }).await?;
+        let https_port = parse_port(tls_addr, 443);
+        run_worker_pool(
+            self,
+            addr,
+            Some((redirect_addr, https_port)),
+            move |server, listener| {
+                let tls_acceptor = tls_acceptor.clone();
+                async move { server.serve_https(listener, (*tls_acceptor).clone()).await }
+            },
+        )
+        .await?;
 
         Ok(())
     }
@@ -626,6 +610,7 @@ where
     /// # Errors
     /// Returns an error if address binding, TLS configuration, or certificate parsing fails.
     #[cfg(feature = "cert-gen")]
+    #[allow(clippy::too_many_lines)]
     async fn start_all_inner(
         self,
         tls_addr: &str,
@@ -638,8 +623,9 @@ where
         enforce_fips_compliance()?;
 
         let mut cert_reader = std::io::BufReader::new(cert_pem.as_bytes());
-        let cert_chain: Vec<CertificateDer<'static>> =
-            certs(&mut cert_reader).filter_map(std::result::Result::ok).collect();
+        let cert_chain: Vec<CertificateDer<'static>> = certs(&mut cert_reader)
+            .filter_map(std::result::Result::ok)
+            .collect();
 
         let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
         let key_der: PrivateKeyDer<'static> = private_key(&mut key_reader)
@@ -650,7 +636,10 @@ where
                 )
             })?
             .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "No private key found in PEM")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "No private key found in PEM",
+                )
             })?;
 
         let provider = self.get_crypto_provider();
@@ -736,10 +725,9 @@ where
         let tls_acceptor = Arc::new(tls_acceptor);
         run_worker_pool(self, addr, redirect_info, move |server, listener| {
             let tls_acceptor = tls_acceptor.clone();
-            async move {
-                server.serve_https(listener, (*tls_acceptor).clone()).await
-            }
-        }).await?;
+            async move { server.serve_https(listener, (*tls_acceptor).clone()).await }
+        })
+        .await?;
 
         Ok(())
     }
@@ -803,9 +791,9 @@ pub(crate) fn enforce_fips_compliance() -> Result<(), std::io::Error> {
     #[cfg(feature = "fips")]
     {
         if let Err(e) = aws_lc_rs::try_fips_mode() {
-            return Err(std::io::Error::other(
-                format!("FIPS compliance check failed: {e}. Cryptographic backend is not in FIPS mode!"),
-            ));
+            return Err(std::io::Error::other(format!(
+                "FIPS compliance check failed: {e}. Cryptographic backend is not in FIPS mode!"
+            )));
         }
     }
     Ok(())
@@ -837,11 +825,9 @@ pub(crate) fn is_resource_exhaustion(e: &std::io::Error) -> bool {
 ///    equivalent HTTPS URL. `308` (Permanent Redirect) is preferred over `301` (Moved Permanently)
 ///    because `308` preserves the request method, which is important for `POST` requests.
 #[cfg(feature = "tls")]
-pub async fn serve_http_redirect_and_challenges(
-    listener: TcpListener,
-    https_port: u16,
-) {
-    let builder = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+pub async fn serve_http_redirect_and_challenges(listener: TcpListener, https_port: u16) {
+    let builder =
+        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
 
     loop {
         let (stream, _peer) = match listener.accept().await {
@@ -869,14 +855,15 @@ pub async fn serve_http_redirect_and_challenges(
                             // Serve ACME HTTP-01 challenge response.
                             #[cfg(feature = "lets-encrypt")]
                             if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/")
-                                && let Some(key_auth) = crate::tls::acme::get_challenge(token) {
-                                    let resp = Response::builder()
-                                        .status(200)
-                                        .header("content-type", "text/plain")
-                                        .body(Body::full(bytes::Bytes::from(key_auth)))
-                                        .unwrap_or_else(|_| Response::new(Body::empty()));
-                                    return Ok::<_, std::convert::Infallible>(resp);
-                                }
+                                && let Some(key_auth) = crate::tls::acme::get_challenge(token)
+                            {
+                                let resp = Response::builder()
+                                    .status(200)
+                                    .header("content-type", "text/plain")
+                                    .body(Body::full(bytes::Bytes::from(key_auth)))
+                                    .unwrap_or_else(|_| Response::new(Body::empty()));
+                                return Ok::<_, std::convert::Infallible>(resp);
+                            }
 
                             // 308 Permanent Redirect to HTTPS (preserves method).
                             let host = req
@@ -945,7 +932,6 @@ impl std::fmt::Debug for RustlsConfig {
     }
 }
 
-
 #[cfg(feature = "tls")]
 impl RustlsConfig {
     /// Create a new `RustlsConfig` from PEM-formatted certificate chain and private key bytes.
@@ -958,8 +944,9 @@ impl RustlsConfig {
         use rustls_pemfile::{certs, private_key};
 
         let mut cert_reader = std::io::BufReader::new(cert.as_slice());
-        let cert_chain: Vec<CertificateDer<'static>> =
-            certs(&mut cert_reader).filter_map(std::result::Result::ok).collect();
+        let cert_chain: Vec<CertificateDer<'static>> = certs(&mut cert_reader)
+            .filter_map(std::result::Result::ok)
+            .collect();
 
         let mut key_reader = std::io::BufReader::new(key.as_slice());
         let key_der: PrivateKeyDer<'static> = private_key(&mut key_reader)
@@ -1045,33 +1032,33 @@ impl HttpsServer {
             let quic_tls = s2n_quic::provider::tls::rustls::Server::from(tls_config_arc);
             let quic_limits = s2n_quic::provider::limits::Limits::new()
                 .with_data_window(1_048_576)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .map_err(std::io::Error::other)?
                 .with_bidirectional_local_data_window(1_048_576)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .map_err(std::io::Error::other)?
                 .with_bidirectional_remote_data_window(1_048_576)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .map_err(std::io::Error::other)?
                 .with_initial_round_trip_time(Duration::from_millis(100))
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .map_err(std::io::Error::other)?
                 .with_max_open_remote_bidirectional_streams(4096)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .map_err(std::io::Error::other)?
                 .with_ack_elicitation_interval(4)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .map_err(std::io::Error::other)?
                 .with_active_connection_migration(false)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .map_err(std::io::Error::other)?
                 .with_max_active_connection_ids(2)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .map_err(std::io::Error::other)?
                 .with_max_handshake_duration(Duration::from_secs(5))
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                .map_err(std::io::Error::other)?;
 
             let quic_server = s2n_quic::Server::builder()
                 .with_tls(quic_tls)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .map_err(std::io::Error::other)?
                 .with_limits(quic_limits)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .map_err(std::io::Error::other)?
                 .with_io(self.addr)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+                .map_err(std::io::Error::other)?
                 .start()
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                .map_err(std::io::Error::other)?;
 
             let server_h3 = server.clone();
             tokio::spawn(async move {

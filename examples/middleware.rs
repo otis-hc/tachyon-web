@@ -3,15 +3,11 @@
 //! 2. Custom execution ordering via `hoop_at`.
 //! 3. Shared application state access inside middlewares via `next.state()`.
 
-use tachyon_web::http::header::AUTHORIZATION;
-use tachyon_web::http::{Request, StatusCode};
 use std::net::SocketAddr;
 use std::time::Instant;
-use tachyon_web::{
-    Next, Router, MiddlewarePosition,
-    response::IntoResponse,
-    routing::get,
-};
+use tachyon_web::http::header::AUTHORIZATION;
+use tachyon_web::http::{Request, StatusCode};
+use tachyon_web::{MiddlewarePosition, Next, Router, response::IntoResponse, routing::get};
 
 // ─── Shared State ────────────────────────────────────────────────────────────
 
@@ -28,9 +24,13 @@ async fn request_timer(req: Request<bytes::Bytes>, next: Next<AppState>) -> impl
     let start = Instant::now();
     let path = req.uri().path().to_owned();
 
-    println!("⏱️  [Timer Middleware] Entering for path: {}", path);
+    println!("⏱️  [Timer Middleware] Entering for path: {path}");
     let response = next.run(req).await;
-    println!("⏱️  [Timer Middleware] Exiting for path: {}: took {:?}", path, start.elapsed());
+    println!(
+        "⏱️  [Timer Middleware] Exiting for path: {}: took {:?}",
+        path,
+        start.elapsed()
+    );
 
     response
 }
@@ -39,7 +39,7 @@ async fn request_timer(req: Request<bytes::Bytes>, next: Next<AppState>) -> impl
 /// Applied only on the secure nested router to protect specific endpoints.
 async fn mock_auth(req: Request<bytes::Bytes>, next: Next<AppState>) -> impl IntoResponse {
     let path = req.uri().path().to_owned();
-    println!("🔑 [Auth Middleware] Checking authorization for: {}", path);
+    println!("🔑 [Auth Middleware] Checking authorization for: {path}");
 
     // Retrieve state safely and quickly using `next.state()`.
     let state = next.state();
@@ -49,14 +49,18 @@ async fn mock_auth(req: Request<bytes::Bytes>, next: Next<AppState>) -> impl Int
         .headers()
         .get(AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
-        .map_or(false, |val| val == expected_auth_header);
+        .is_some_and(|val| val == expected_auth_header);
 
     if is_authorized {
         println!("🔑 [Auth Middleware] Authorized successfully!");
         next.run(req).await
     } else {
         println!("🔑 [Auth Middleware] Authorization failed!");
-        (StatusCode::UNAUTHORIZED, "Missing or invalid authorization token").into_response()
+        (
+            StatusCode::UNAUTHORIZED,
+            "Missing or invalid authorization token",
+        )
+            .into_response()
     }
 }
 
@@ -96,11 +100,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with_state(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
-    println!("🚀 Stateful & Ordered Scoped Middleware server running at http://{}", addr);
-    println!("  - Visit public endpoint (bypasses auth, runs only timer): http://{}", addr);
-    println!("  - Visit secure endpoint (returns 401, runs timer + auth): http://{}/secure/data", addr);
+    println!("🚀 Stateful & Ordered Scoped Middleware server running at http://{addr}");
+    println!("  - Visit public endpoint (bypasses auth, runs only timer): http://{addr}");
+    println!("  - Visit secure endpoint (returns 401, runs timer + auth): http://{addr}/secure/data");
     println!("  - Test with valid token via curl (runs timer + auth):");
-    println!("    curl -H \"Authorization: Bearer secret-token-123\" http://{}/secure/data", addr);
+    println!("    curl -H \"Authorization: Bearer secret-token-123\" http://{addr}/secure/data");
 
     // Bind listener and run the server
     let listener = tokio::net::TcpListener::bind(addr).await?;

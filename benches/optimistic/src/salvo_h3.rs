@@ -1,8 +1,8 @@
 #![allow(missing_docs)]
 #![allow(clippy::unwrap_used)]
 
-use salvo::conn::rustls::{Keycert, RustlsConfig};
 use salvo::conn::quinn::QuinnListener;
+use salvo::conn::rustls::{Keycert, RustlsConfig};
 use salvo::prelude::*;
 use serde::Serialize;
 
@@ -29,8 +29,12 @@ async fn main() {
         .get(plaintext)
         .push(Router::with_path("json").get(json));
 
-    let certs = tachyon_web::tls::generate_self_signed_cert(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
-    
+    let certs = tachyon_web::tls::generate_self_signed_cert(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+    ])
+    .unwrap();
+
     let config = RustlsConfig::new(
         Keycert::new()
             .cert(certs.cert_pem.as_bytes())

@@ -87,7 +87,7 @@ where
 {
     /// Create a new empty `MethodRouter`.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             handlers: [None, None, None, None, None, None, None, None],
         }
@@ -98,9 +98,9 @@ where
         H: Handler<T, S>,
         T: 'static,
     {
-        self.handlers[idx] = Some(middleware::MethodHandler::new(Arc::new(move |req, state| {
-            handler.clone().call(req, state)
-        })));
+        self.handlers[idx] = Some(middleware::MethodHandler::new(Arc::new(
+            move |req, state| handler.clone().call(req, state),
+        )));
         self
     }
 
@@ -182,8 +182,9 @@ where
     /// Builds the string with a single pre-sized allocation and avoids
     /// an intermediate `Vec` — called only on 405 responses.
     fn allow_header(&self) -> String {
-        const NAMES: [&str; METHOD_COUNT] =
-            ["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE"];
+        const NAMES: [&str; METHOD_COUNT] = [
+            "GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE",
+        ];
         let mut out = String::with_capacity(48);
         for (i, name) in NAMES.iter().enumerate() {
             if self.handlers[i].is_some() {
@@ -211,7 +212,11 @@ where
 
     /// Apply a middleware handler to all endpoints registered in this `MethodRouter` at a specific position (First/Last).
     #[must_use]
-    pub fn hoop_at<F, Fut, Res>(mut self, position: middleware::MiddlewarePosition, middleware: F) -> Self
+    pub fn hoop_at<F, Fut, Res>(
+        mut self,
+        position: middleware::MiddlewarePosition,
+        middleware: F,
+    ) -> Self
     where
         F: Fn(Request<Bytes>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Res> + Send + 'static,
@@ -219,7 +224,9 @@ where
     {
         let boxed: middleware::BoxedMiddleware<S> = Arc::new(move |req, next| {
             let fut = middleware(req, next);
-            crate::routing::handler::ResponseFuture::Boxed(Box::pin(async move { fut.await.into_response() }))
+            crate::routing::handler::ResponseFuture::Boxed(Box::pin(async move {
+                fut.await.into_response()
+            }))
         });
         for i in 0..METHOD_COUNT {
             if let Some(handler) = &mut self.handlers[i] {
@@ -253,18 +260,16 @@ where
         S2: Clone + Send + Sync + 'static,
         S: Clone + Send + Sync + 'static,
     {
-        let mut new_handlers: [Option<middleware::MethodHandler<S2>>; METHOD_COUNT] = [
-            None, None, None, None, None, None, None, None,
-        ];
+        let mut new_handlers: [Option<middleware::MethodHandler<S2>>; METHOD_COUNT] =
+            [None, None, None, None, None, None, None, None];
         for (i, opt_handler) in self.handlers.iter().enumerate() {
             if let Some(handler) = opt_handler {
                 let mut compiled_h = handler.clone();
                 compiled_h.compile_in_place();
                 let compiled_raw = compiled_h.compiled.unwrap_or(compiled_h.raw);
                 let state = state.clone();
-                let new_h: BoxedHandler<S2> = Arc::new(move |req, _parent_state| {
-                    compiled_raw(req, state.clone())
-                });
+                let new_h: BoxedHandler<S2> =
+                    Arc::new(move |req, _parent_state| compiled_raw(req, state.clone()));
                 new_handlers[i] = Some(middleware::MethodHandler::new(new_h));
             }
         }
@@ -427,16 +432,17 @@ where
     #[must_use]
     pub fn with_state(self, state: S) -> Router<()> {
         let state_arc = Arc::new(state);
-        
-        let new_routes = self.routes.into_iter().map(|(path, method_router)| {
-            (path, method_router.with_state(&state_arc))
-        }).collect();
+
+        let new_routes = self
+            .routes
+            .into_iter()
+            .map(|(path, method_router)| (path, method_router.with_state(&state_arc)))
+            .collect();
 
         let new_fallback = self.fallback.map(|fallback| {
             let state_arc = state_arc.clone();
-            let new_handler: BoxedHandler<()> = Arc::new(move |req, _parent_state| {
-                fallback(req, state_arc.clone())
-            });
+            let new_handler: BoxedHandler<()> =
+                Arc::new(move |req, _parent_state| fallback(req, state_arc.clone()));
             new_handler
         });
 
@@ -614,7 +620,11 @@ where
 
     /// Apply a middleware handler at a specific position (First/Last) to ALL routes and the fallback.
     #[must_use]
-    pub fn hoop_at<F, Fut, Res>(mut self, position: middleware::MiddlewarePosition, middleware: F) -> Self
+    pub fn hoop_at<F, Fut, Res>(
+        mut self,
+        position: middleware::MiddlewarePosition,
+        middleware: F,
+    ) -> Self
     where
         F: Fn(Request<Bytes>, middleware::Next<S>) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Res> + Send + 'static,
@@ -634,7 +644,9 @@ where
                     state,
                 };
                 let fut = mw(req, next);
-                crate::routing::handler::ResponseFuture::Boxed(Box::pin(async move { fut.await.into_response() }))
+                crate::routing::handler::ResponseFuture::Boxed(Box::pin(async move {
+                    fut.await.into_response()
+                }))
             }));
         }
 
@@ -644,8 +656,9 @@ where
     /// Route an incoming request directly, compiling the router on the fly.
     /// Primarily useful for testing.
     ///
-    /// # Errors
-    /// Panics if router compilation fails.
+    /// # Panics
+    /// Panics if router compilation fails (e.g. a duplicate route was registered).
+    #[allow(clippy::expect_used)]
     pub async fn handle_request(&self, req: Request<Bytes>) -> Response<Body>
     where
         S: Default,
@@ -784,7 +797,9 @@ where
         #[cfg(feature = "lets-encrypt")]
         if path.starts_with("/.well-known/acme-challenge/") {
             use hyper::StatusCode;
-            let token = path.strip_prefix("/.well-known/acme-challenge/").unwrap_or("");
+            let token = path
+                .strip_prefix("/.well-known/acme-challenge/")
+                .unwrap_or("");
             if let Some(key_auth) = crate::tls::acme::get_challenge(token) {
                 return Response::builder()
                     .status(StatusCode::OK)
@@ -794,7 +809,9 @@ where
             }
         }
 
-        let (method_router, params): RouteResolution<'_, S> = if let Some(r) = self.resolve(path) { r } else {
+        let (method_router, params): RouteResolution<'_, S> = if let Some(r) = self.resolve(path) {
+            r
+        } else {
             // Try with trailing slash toggled: strip if ends with /, else add /
             let alt = if path.ends_with('/') && path.len() > 1 {
                 std::borrow::Cow::Borrowed(&path[..path.len() - 1])
@@ -1171,7 +1188,11 @@ mod tests {
 
         // 7. Nest empty nested_path
         let sub = Router::new().route("/", get(dummy));
-        let nested_empty = Router::new().nest("", sub).with_state(()).compile().unwrap();
+        let nested_empty = Router::new()
+            .nest("", sub)
+            .with_state(())
+            .compile()
+            .unwrap();
         let resp_nested = nested_empty.handle_request(make_req("GET", "/")).await;
         assert_eq!(resp_nested.status(), StatusCode::OK);
 

@@ -11,14 +11,20 @@ fn find_next_tag(html: &[u8], start: usize) -> Option<(usize, usize, usize)> {
     let len = html.len();
     while i < len {
         if html[i] == b'<' {
-            if i + 7 <= len && &html[i..i+7] == b"<script"
-                && (i + 7 == len || matches!(html[i + 7], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
-                    return Some((i, i + 7, 0));
-                }
-            if i + 6 <= len && &html[i..i+6] == b"<style"
-                && (i + 6 == len || matches!(html[i + 6], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
-                    return Some((i, i + 6, 1));
-                }
+            if i + 7 <= len
+                && &html[i..i + 7] == b"<script"
+                && (i + 7 == len
+                    || matches!(html[i + 7], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'))
+            {
+                return Some((i, i + 7, 0));
+            }
+            if i + 6 <= len
+                && &html[i..i + 6] == b"<style"
+                && (i + 6 == len
+                    || matches!(html[i + 6], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'))
+            {
+                return Some((i, i + 6, 1));
+            }
         }
         i += 1;
     }
@@ -346,14 +352,15 @@ impl CspManager {
                     let d = digest::digest(&digest::SHA512, content);
                     let mut b64_buf = [0u8; 88];
                     if let Ok(len) = BASE64_STANDARD.encode_slice(d.as_ref(), &mut b64_buf)
-                        && let Ok(b64) = std::str::from_utf8(&b64_buf[..len]) {
-                            let hash_str = format!("'sha512-{b64}'");
-                            if is_script {
-                                script_hashes.push(hash_str);
-                            } else {
-                                style_hashes.push(hash_str);
-                            }
+                        && let Ok(b64) = std::str::from_utf8(&b64_buf[..len])
+                    {
+                        let hash_str = format!("'sha512-{b64}'");
+                        if is_script {
+                            script_hashes.push(hash_str);
+                        } else {
+                            style_hashes.push(hash_str);
                         }
+                    }
                 }
                 cursor = absolute_close + closing_tag.len();
             } else {

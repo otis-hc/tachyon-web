@@ -348,7 +348,8 @@ fn decode_query_param(s: &str) -> std::borrow::Cow<'_, str> {
             }
         }
     }
-    String::from_utf8(decoded).map_or_else(|_| std::borrow::Cow::Borrowed(s), std::borrow::Cow::Owned)
+    String::from_utf8(decoded)
+        .map_or_else(|_| std::borrow::Cow::Borrowed(s), std::borrow::Cow::Owned)
 }
 
 /// Extractor for URI path parameters.
@@ -715,7 +716,10 @@ impl<S> FromRequestParts<S> for OriginalUri {
         parts: &mut hyper::http::request::Parts,
         _state: &S,
     ) -> Result<Self, Self::Rejection> {
-        let uri = parts.extensions.get::<Self>().map_or_else(|| parts.uri.clone(), |ou| ou.0.clone());
+        let uri = parts
+            .extensions
+            .get::<Self>()
+            .map_or_else(|| parts.uri.clone(), |ou| ou.0.clone());
         Ok(Self(uri))
     }
 }

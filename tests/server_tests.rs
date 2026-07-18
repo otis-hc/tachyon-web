@@ -41,8 +41,7 @@ async fn test_start_all_invalid_address() {
 
 #[tokio::test(start_paused = true)]
 async fn test_server_request_timeout() {
-    let router = Router::new()
-        .route("/", post(|| async { "ok" }));
+    let router = Router::new().route("/", post(|| async { "ok" }));
     let server = Server::new(router);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

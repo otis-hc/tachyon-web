@@ -31,7 +31,8 @@ async fn test_server_https_and_h3() {
         .with_state(AppState::default());
 
     // Generate self signed cert
-    let certs = generate_self_signed_cert(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
+    let certs =
+        generate_self_signed_cert(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
 
     // Find a free port before starting the unified server
     let https_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind https");

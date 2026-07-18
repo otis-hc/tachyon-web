@@ -393,9 +393,7 @@ async fn test_oversized_body_returns_413() {
     async fn handler(tachyon_web::Json(_p): tachyon_web::Json<Payload>) -> &'static str {
         "ok"
     }
-    let app = Router::new()
-        .route("/upload", post(handler))
-        .with_state(());
+    let app = Router::new().route("/upload", post(handler)).with_state(());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let _h = tokio::spawn(async move {

@@ -31,7 +31,9 @@ where
     }
 
     async fn handle_h3_connection(self: Arc<Self>, conn: s2n_quic::Connection) {
-        let Ok(peer) = conn.remote_addr() else { return; };
+        let Ok(peer) = conn.remote_addr() else {
+            return;
+        };
 
         let h3_conn = s2n_quic_h3::Connection::new(conn);
         let Ok(mut h3_server) = h3::server::Connection::new(h3_conn).await else {
@@ -138,13 +140,13 @@ where
         peer: std::net::SocketAddr,
     ) {
         let resolve_res = tokio::time::timeout(REQUEST_TIMEOUT, resolver.resolve_request()).await;
-        
+
         let Ok(Ok((req, mut stream))) = resolve_res else {
             return;
         };
 
         let (parts, ()) = req.into_parts();
-        
+
         let body_bytes = match self.read_h3_body(&parts, &mut stream).await {
             Ok(bytes) => bytes,
             Err(status) => {
@@ -163,8 +165,12 @@ where
 
         let mut rebuild_req = Request::from_parts(parts, body_bytes);
         let orig_uri = rebuild_req.uri().clone();
-        rebuild_req.extensions_mut().insert(crate::routing::extract::OriginalUri(orig_uri));
-        rebuild_req.extensions_mut().insert(crate::routing::extract::ConnectInfo(peer));
+        rebuild_req
+            .extensions_mut()
+            .insert(crate::routing::extract::OriginalUri(orig_uri));
+        rebuild_req
+            .extensions_mut()
+            .insert(crate::routing::extract::ConnectInfo(peer));
 
         let full_resp = self.router.handle_request(rebuild_req).await;
 

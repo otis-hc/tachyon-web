@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 #![allow(clippy::unwrap_used)]
 
-use actix_web::{get, post, patch, delete, App, HttpServer, Responder, HttpResponse, web};
+use actix_web::{App, HttpResponse, HttpServer, Responder, delete, get, patch, post, web};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]

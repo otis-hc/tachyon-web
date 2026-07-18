@@ -1,7 +1,8 @@
 #![allow(missing_docs)]
 #![allow(clippy::unwrap_used)]
 
-#[macro_use] extern crate rocket;
+#[macro_use]
+extern crate rocket;
 use rocket::serde::json::Json;
 use serde::{Deserialize, Serialize};
 
@@ -153,10 +154,7 @@ fn patch_user(id: u64, body: Json<PatchUser>) -> Json<PatchUserResp> {
 
 #[delete("/api/v1/users/<id>")]
 fn delete_user(id: u64) -> Json<Deleted> {
-    Json(Deleted {
-        id,
-        deleted: true,
-    })
+    Json(Deleted { id, deleted: true })
 }
 
 #[get("/api/v1/search?<q..>")]
@@ -202,14 +200,17 @@ fn rocket() -> _ {
         .merge(("port", 8083))
         .merge(("address", "127.0.0.1"))
         .merge(("log_level", rocket::config::LogLevel::Off));
-    rocket::custom(config).mount("/", routes![
-        health,
-        get_user,
-        get_user_posts,
-        create_user,
-        patch_user,
-        delete_user,
-        search_users,
-        get_metrics,
-    ])
+    rocket::custom(config).mount(
+        "/",
+        routes![
+            health,
+            get_user,
+            get_user_posts,
+            create_user,
+            patch_user,
+            delete_user,
+            search_users,
+            get_metrics,
+        ],
+    )
 }

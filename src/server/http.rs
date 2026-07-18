@@ -1,5 +1,5 @@
 use crate::http::response::Body;
-use crate::server::{REQUEST_TIMEOUT, TLS_HANDSHAKE_TIMEOUT, Server, IS_LOCAL_WORKER};
+use crate::server::{IS_LOCAL_WORKER, REQUEST_TIMEOUT, Server, TLS_HANDSHAKE_TIMEOUT};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
 use hyper::service::service_fn;
@@ -145,11 +145,12 @@ where
             let state = state.clone();
 
             let serve_fut = async move {
-                let Ok(Ok(tls_stream)) = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream))
-                    .await else {
-                        drop(permit);
-                        return;
-                    };
+                let Ok(Ok(tls_stream)) =
+                    tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream)).await
+                else {
+                    drop(permit);
+                    return;
+                };
 
                 // Inspect TLS connection ALPN before consuming the stream.
                 // Copy bytes out so the borrow ends before the move.
@@ -172,7 +173,7 @@ where
                         .max_frame_size(16384)
                         .max_concurrent_streams(200)
                         .keep_alive_timeout(REQUEST_TIMEOUT);
-                    
+
                     if let Err(e) = builder.serve_connection(io, svc).await {
                         tracing::debug!("[https] HTTP/2 Connection error: {}", e);
                     }
@@ -187,7 +188,7 @@ where
                     .header_read_timeout(REQUEST_TIMEOUT)
                     .keep_alive(true)
                     .max_buf_size(8192);
-                
+
                 if let Err(e) = builder.serve_connection(io, svc).await {
                     tracing::debug!("[https] HTTP/1.1 Connection error: {}", e);
                 }
@@ -239,7 +240,9 @@ where
         match tokio::time::timeout(REQUEST_TIMEOUT, limited_body.collect()).await {
             Ok(Ok(collected)) => collected.to_bytes(),
             Ok(Err(e)) => {
-                let is_limit = e.downcast_ref::<http_body_util::LengthLimitError>().is_some();
+                let is_limit = e
+                    .downcast_ref::<http_body_util::LengthLimitError>()
+                    .is_some();
                 let status = if is_limit {
                     StatusCode::PAYLOAD_TOO_LARGE
                 } else {
@@ -261,8 +264,12 @@ where
 
     let mut rebuild_req = Request::from_parts(parts, body_bytes);
     let orig_uri = rebuild_req.uri().clone();
-    rebuild_req.extensions_mut().insert(crate::routing::extract::OriginalUri(orig_uri));
-    rebuild_req.extensions_mut().insert(crate::routing::extract::ConnectInfo(peer));
+    rebuild_req
+        .extensions_mut()
+        .insert(crate::routing::extract::OriginalUri(orig_uri));
+    rebuild_req
+        .extensions_mut()
+        .insert(crate::routing::extract::ConnectInfo(peer));
 
     let resp = state.router.handle_request(rebuild_req).await;
     Ok(resp)

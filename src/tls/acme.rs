@@ -26,13 +26,30 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
-use instant_acme::{Account, AccountCredentials, ChallengeType, Identifier, NewAccount, NewOrder, OrderStatus};
+use instant_acme::{
+    Account, AccountCredentials, ChallengeType, Identifier, NewAccount, NewOrder, OrderStatus,
+};
 use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tracing::{error, info, warn};
 use x509_parser::prelude::parse_x509_certificate;
+
+/// Restricts a cache file (private key or account credentials) to owner-only
+/// read/write access (`0600`) on Unix. No-op on non-Unix platforms.
+fn restrict_file_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
 
 // ─── Global challenge store ──────────────────────────────────────────────────
 
@@ -72,7 +89,10 @@ pub fn unregister_challenge(token: &str) {
 #[inline]
 #[must_use]
 pub fn get_challenge(token: &str) -> Option<String> {
-    challenges().read().ok().and_then(|map| map.get(token).cloned())
+    challenges()
+        .read()
+        .ok()
+        .and_then(|map| map.get(token).cloned())
 }
 
 // ─── AcmeResolver ────────────────────────────────────────────────────────────
@@ -288,7 +308,10 @@ impl AcmeManager {
     ) -> Arc<Self> {
         let cache_dir = cache_dir.into();
         if let Err(e) = fs::create_dir_all(&cache_dir) {
-            error!("[acme] Failed to create cache directory {:?}: {e}", cache_dir);
+            error!(
+                "[acme] Failed to create cache directory {:?}: {e}",
+                cache_dir
+            );
         }
         Arc::new(Self {
             domains,
@@ -373,7 +396,10 @@ impl AcmeManager {
                         }
                     }
                     Err(e) => {
-                        error!("[acme] Certificate provisioning failed: {e}. Retrying in {:?}", backoff);
+                        error!(
+                            "[acme] Certificate provisioning failed: {e}. Retrying in {:?}",
+                            backoff
+                        );
                         tokio::time::sleep(backoff).await;
                         // Exponential backoff, capped at BACKOFF_MAX.
                         backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -447,8 +473,8 @@ impl AcmeManager {
             .collect();
 
         let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
-        let key = rustls_pemfile::private_key(&mut key_reader)?
-            .ok_or(AcmeError::MissingPrivateKey)?;
+        let key =
+            rustls_pemfile::private_key(&mut key_reader)?.ok_or(AcmeError::MissingPrivateKey)?;
 
         Ok((certs, key))
     }
@@ -458,9 +484,14 @@ impl AcmeManager {
     /// Both files are written independently; if the key write fails the cert file is
     /// still present. On next startup the loader will fail to parse the key and
     /// re-provision — no data corruption risk.
+    ///
+    /// The private key is written with owner-only permissions (`0600` on Unix) so it
+    /// is never left world- or group-readable on disk.
     fn save_certs_and_key(&self, cert_pem: &str, key_pem: &str) -> Result<(), AcmeError> {
         fs::write(self.cache_dir.join("domain.crt"), cert_pem)?;
-        fs::write(self.cache_dir.join("domain.key"), key_pem)?;
+        let key_path = self.cache_dir.join("domain.key");
+        fs::write(&key_path, key_pem)?;
+        restrict_file_permissions(&key_path)?;
         Ok(())
     }
 
@@ -512,11 +543,11 @@ impl AcmeManager {
             let mut auths = order.authorizations();
             while let Some(auth_res) = auths.next().await {
                 let mut auth = auth_res?;
-                let mut challenge = auth
-                    .challenge(ChallengeType::Http01)
-                    .ok_or_else(|| AcmeError::Io(std::io::Error::other(
+                let mut challenge = auth.challenge(ChallengeType::Http01).ok_or_else(|| {
+                    AcmeError::Io(std::io::Error::other(
                         "No HTTP-01 challenge offered by CA — ensure port 80 is reachable",
-                    )))?;
+                    ))
+                })?;
 
                 let key_auth = challenge.key_authorization().as_str().to_string();
                 let token = challenge.token.clone();
@@ -530,7 +561,9 @@ impl AcmeManager {
         }
 
         // 4. Poll until the order is valid (or failed).
-        let status = order.poll_ready(&instant_acme::RetryPolicy::default()).await?;
+        let status = order
+            .poll_ready(&instant_acme::RetryPolicy::default())
+            .await?;
 
         // Unregister all challenge tokens regardless of outcome.
         for token in &tokens_to_unregister {
@@ -565,8 +598,8 @@ impl AcmeManager {
             .collect();
 
         let mut key_reader = std::io::BufReader::new(private_key_pem.as_bytes());
-        let key = rustls_pemfile::private_key(&mut key_reader)?
-            .ok_or(AcmeError::MissingPrivateKey)?;
+        let key =
+            rustls_pemfile::private_key(&mut key_reader)?.ok_or(AcmeError::MissingPrivateKey)?;
 
         Ok((certs, key))
     }
@@ -583,21 +616,25 @@ impl AcmeManager {
 
         if account_path.exists() {
             match fs::read(&account_path) {
-                Ok(mut creds_bytes) => match simd_json::from_slice::<AccountCredentials>(&mut creds_bytes) {
-                    Ok(creds) => {
-                        let builder = Account::builder()?;
-                        match builder.from_credentials(creds).await {
-                            Ok(account) => {
-                                info!("[acme] Reusing cached ACME account ({env_suffix})");
-                                return Ok(account);
-                            }
-                            Err(e) => {
-                                warn!("[acme] Cached account credentials invalid, creating new: {e}");
+                Ok(mut creds_bytes) => {
+                    match simd_json::from_slice::<AccountCredentials>(&mut creds_bytes) {
+                        Ok(creds) => {
+                            let builder = Account::builder()?;
+                            match builder.from_credentials(creds).await {
+                                Ok(account) => {
+                                    info!("[acme] Reusing cached ACME account ({env_suffix})");
+                                    return Ok(account);
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "[acme] Cached account credentials invalid, creating new: {e}"
+                                    );
+                                }
                             }
                         }
+                        Err(e) => warn!("[acme] Failed to parse cached account credentials: {e}"),
                     }
-                    Err(e) => warn!("[acme] Failed to parse cached account credentials: {e}"),
-                },
+                }
                 Err(e) => warn!("[acme] Failed to read account credentials file: {e}"),
             }
         }
@@ -624,6 +661,8 @@ impl AcmeManager {
         let creds_bytes = simd_json::to_vec(&creds)?;
         if let Err(e) = fs::write(&account_path, &creds_bytes) {
             warn!("[acme] Failed to cache account credentials: {e}");
+        } else if let Err(e) = restrict_file_permissions(&account_path) {
+            warn!("[acme] Failed to restrict permissions on account credentials: {e}");
         }
 
         Ok(account)

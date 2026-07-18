@@ -74,9 +74,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with_state(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
-    println!("🚀 Stateful server running at http://{}", addr);
-    println!("  - http://{}/status   [Accesses full AppState via Arc]", addr);
-    println!("  - http://{}/visit    [Accesses counter sub-state via FromRef]", addr);
+    println!("🚀 Stateful server running at http://{addr}");
+    println!("  - http://{addr}/status   [Accesses full AppState via Arc]");
+    println!("  - http://{addr}/visit    [Accesses counter sub-state via FromRef]");
 
     // Bind listener and run the server
     let listener = tokio::net::TcpListener::bind(addr).await?;

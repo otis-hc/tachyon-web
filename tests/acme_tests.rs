@@ -24,7 +24,9 @@
 use bytes::Bytes;
 use hyper::{Request, StatusCode};
 use tachyon_web::routing::Router;
-use tachyon_web::tls::acme::{AcmeError, AcmeManager, AcmeResolver, get_challenge, register_challenge, unregister_challenge};
+use tachyon_web::tls::acme::{
+    AcmeError, AcmeManager, AcmeResolver, get_challenge, register_challenge, unregister_challenge,
+};
 
 // ─── 1. Challenge store: basic register / lookup / unregister ─────────────────
 
@@ -36,7 +38,7 @@ async fn test_challenge_register_and_retrieve() {
     register_challenge(token.clone(), auth.clone());
     assert_eq!(
         get_challenge(&token),
-        Some(auth.clone()),
+        Some(auth),
         "registered challenge must be retrievable"
     );
 
@@ -207,9 +209,7 @@ async fn test_router_normal_routes_not_affected_by_acme() {
         "index"
     }
 
-    let router = Router::new()
-        .route("/", get(index))
-        .with_state(());
+    let router = Router::new().route("/", get(index)).with_state(());
 
     let req = Request::builder()
         .uri("http://localhost/")
@@ -236,9 +236,7 @@ async fn test_acme_challenge_served_over_http() {
         "ok"
     }
 
-    let app = Router::new()
-        .route("/ping", get(dummy))
-        .with_state(());
+    let app = Router::new().route("/ping", get(dummy)).with_state(());
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -249,9 +247,7 @@ async fn test_acme_challenge_served_over_http() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let url = format!(
-        "http://127.0.0.1:{port}/.well-known/acme-challenge/{token}"
-    );
+    let url = format!("http://127.0.0.1:{port}/.well-known/acme-challenge/{token}");
     let resp = Client::new().get(&url).send().await.unwrap();
 
     assert_eq!(resp.status(), 200);
@@ -290,9 +286,8 @@ fn test_acme_resolver_update_cert_makes_has_certificate_true() {
     let cert = params.self_signed(&key_pair).unwrap();
 
     let cert_der = CertificateDer::from(cert.der().to_vec());
-    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-        key_pair.serialize_der(),
-    ));
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
 
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let signing_key = provider.key_provider.load_private_key(key_der).unwrap();
@@ -380,7 +375,10 @@ async fn test_acme_manager_loads_valid_cached_cert() {
     let _ = manager.resolver(); // returns Arc<AcmeResolver>
     // The resolver has no cert yet until `start()` fires — that requires a network call.
     // We just verify the manager was created and the resolver is accessible.
-    assert!(!resolver.has_certificate(), "resolver has no cert before background loop fires");
+    assert!(
+        !resolver.has_certificate(),
+        "resolver has no cert before background loop fires"
+    );
 }
 
 // ─── 9. AcmeManager: missing cache returns Ok(false) ─────────────────────────

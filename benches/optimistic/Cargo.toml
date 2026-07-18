@@ -50,12 +50,12 @@ path = "src/salvo_h3.rs"
 
 [dependencies]
 tachyon-web = { path = "../..", features = ["tls", "cert-gen", "http3"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
-serde = { version = "1", features = ["derive"] }
-axum = "0.8"
-axum-server = { version = "0.8", features = ["tls-rustls"] }
-actix-web = { version = "4", features = ["rustls-0_23"] }
-rocket = { version = "0.5", features = ["json"] }
-salvo = { version = "0.93", features = ["rustls", "quinn"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
-rustls-pki-types = "1"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
+serde = { workspace = true, features = ["derive"] }
+axum = { workspace = true }
+axum-server = { workspace = true, features = ["tls-rustls"] }
+actix-web = { workspace = true, features = ["rustls-0_23"] }
+rocket = { workspace = true, features = ["json"] }
+salvo = { workspace = true, features = ["rustls", "quinn"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+rustls-pki-types = { workspace = true }

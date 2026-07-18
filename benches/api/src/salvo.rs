@@ -151,10 +151,7 @@ async fn patch_user(req: &mut Request, res: &mut Response) {
 #[handler]
 async fn delete_user(req: &mut Request, res: &mut Response) {
     let id = req.param::<u64>("id").unwrap_or(0);
-    res.render(Json(Deleted {
-        id,
-        deleted: true,
-    }));
+    res.render(Json(Deleted { id, deleted: true }));
 }
 
 #[handler]
@@ -199,10 +196,12 @@ async fn get_metrics(res: &mut Response) {
 async fn main() {
     let router = Router::new()
         .push(Router::with_path("health").get(health))
-        .push(Router::with_path("api/v1/users/{id}")
-            .get(get_user)
-            .patch(patch_user)
-            .delete(delete_user))
+        .push(
+            Router::with_path("api/v1/users/{id}")
+                .get(get_user)
+                .patch(patch_user)
+                .delete(delete_user),
+        )
         .push(Router::with_path("api/v1/users/{id}/posts").get(get_user_posts))
         .push(Router::with_path("api/v1/users").post(create_user))
         .push(Router::with_path("api/v1/search").get(search_users))

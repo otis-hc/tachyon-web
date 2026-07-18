@@ -1,6 +1,6 @@
+use crate::http::response::Body;
 use crate::routing::handler::BoxedHandler;
 use hyper::{Request, Response};
-use crate::http::response::Body;
 use std::sync::Arc;
 
 /// The continuation for the next handler or middleware in the chain.
@@ -28,6 +28,7 @@ impl<S: Send + Sync + 'static> Next<S> {
 
     /// Access the shared application state from within a middleware.
     #[inline]
+    #[must_use]
     pub fn state(&self) -> &S {
         &self.state
     }
@@ -35,9 +36,7 @@ impl<S: Send + Sync + 'static> Next<S> {
 
 /// A boxed middleware closure.
 pub type BoxedMiddleware<S> = Arc<
-    dyn Fn(Request<bytes::Bytes>, Next<S>) -> crate::routing::handler::BoxedFuture
-        + Send
-        + Sync,
+    dyn Fn(Request<bytes::Bytes>, Next<S>) -> crate::routing::handler::BoxedFuture + Send + Sync,
 >;
 
 /// Position of the middleware in the execution chain.
@@ -62,12 +61,12 @@ impl<S> std::fmt::Debug for MethodHandler<S> {
         f.debug_struct("MethodHandler")
             .field("middlewares_count", &self.middlewares.len())
             .field("compiled", &self.compiled.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl<S: Send + Sync + 'static> MethodHandler<S> {
-    /// Create a new MethodHandler.
+    /// Create a new `MethodHandler`.
     pub fn new(raw: BoxedHandler<S>) -> Self {
         Self {
             raw,
