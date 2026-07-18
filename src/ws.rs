@@ -13,9 +13,11 @@
 //!
 //! ```rust,no_run
 //! use tachyon_web::ws::{WebSocket, WebSocketUpgrade};
-//! use tachyon_web::{Router, get, response::Response};
+//! use tachyon_web::http::Response;
+//! use tachyon_web::http::response::Body;
+//! use tachyon_web::{Router, get};
 //!
-//! async fn handler(ws: WebSocketUpgrade) -> Response {
+//! async fn handler(ws: WebSocketUpgrade) -> Response<Body> {
 //!     ws.on_upgrade(handle_socket)
 //! }
 //!
@@ -57,6 +59,8 @@ pub struct WebSocketUpgrade<F = DefaultOnFailedUpgrade> {
     on_upgrade: hyper::upgrade::OnUpgrade,
     on_failed_upgrade: F,
     sec_websocket_protocol: Vec<HeaderValue>,
+    origin: Option<HeaderValue>,
+    allowed_origins: Option<Vec<Cow<'static, str>>>,
 }
 
 impl<F> std::fmt::Debug for WebSocketUpgrade<F> {
@@ -140,6 +144,59 @@ impl<F> WebSocketUpgrade<F> {
         self.protocol.as_ref()
     }
 
+    /// The `Origin` header sent by the client, if any.
+    ///
+    /// Present for browser clients (and absent for most non-browser WebSocket clients).
+    /// Exposed for handlers that want to make their own origin decision inline; see
+    /// [`allowed_origins`](Self::allowed_origins) for a built-in, opt-in mitigation.
+    #[must_use]
+    pub const fn origin(&self) -> Option<&HeaderValue> {
+        self.origin.as_ref()
+    }
+
+    /// Opt-in cross-site WebSocket hijacking (CSWSH) mitigation: reject the upgrade
+    /// with `403 Forbidden` unless the request's `Origin` header exactly matches one
+    /// of `origins`.
+    ///
+    /// **Not enabled by default** — like Axum, `tachyon-web` leaves `Origin` validation
+    /// to the application by default, since some WebSocket endpoints are intentionally
+    /// public or authenticated some other way (token in the URL or first message). Call
+    /// this one method to turn on allow-list enforcement for endpoints that authenticate
+    /// via cookies/session state, where CSWSH is a real concern:
+    ///
+    /// ```rust,no_run
+    /// # use tachyon_web::ws::{WebSocket, WebSocketUpgrade};
+    /// # use tachyon_web::http::Response;
+    /// # use tachyon_web::http::response::Body;
+    /// async fn handler(ws: WebSocketUpgrade) -> Response<Body> {
+    ///     ws.allowed_origins(["https://example.com"])
+    ///         .on_upgrade(|socket: WebSocket| async move { drop(socket); })
+    /// }
+    /// ```
+    ///
+    /// A request with no `Origin` header at all is rejected once this is set, since
+    /// legitimate browser WebSocket clients always send one.
+    pub fn allowed_origins<I>(mut self, origins: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<Cow<'static, str>>,
+    {
+        self.allowed_origins = Some(origins.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Returns `true` if this request's `Origin` satisfies the policy configured via
+    /// [`allowed_origins`](Self::allowed_origins) — always `true` when unconfigured.
+    fn origin_allowed(&self) -> bool {
+        let Some(allowed) = &self.allowed_origins else {
+            return true;
+        };
+        self.origin
+            .as_ref()
+            .and_then(|o| o.to_str().ok())
+            .is_some_and(|o| allowed.iter().any(|a| a == o))
+    }
+
     /// Provide a callback invoked if completing the (background) connection upgrade fails.
     ///
     /// By default, failures are silently ignored.
@@ -154,6 +211,8 @@ impl<F> WebSocketUpgrade<F> {
             on_upgrade: self.on_upgrade,
             on_failed_upgrade: callback,
             sec_websocket_protocol: self.sec_websocket_protocol,
+            origin: self.origin,
+            allowed_origins: self.allowed_origins,
         }
     }
 
@@ -169,6 +228,13 @@ impl<F> WebSocketUpgrade<F> {
         Fut: Future<Output = ()> + Send + 'static,
         F: OnFailedUpgrade,
     {
+        if !self.origin_allowed() {
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Body::empty())
+                .unwrap_or_else(|_| Response::new(Body::empty()));
+        }
+
         let on_upgrade = self.on_upgrade;
         let config = self.config;
         let on_failed_upgrade = self.on_failed_upgrade;
@@ -323,6 +389,8 @@ impl WebSocketUpgrade<DefaultOnFailedUpgrade> {
             .filter_map(|proto| HeaderValue::from_bytes(proto.trim_ascii()).ok())
             .collect();
 
+        let origin = parts.headers.get(header::ORIGIN).cloned();
+
         Ok(Self {
             config: WebSocketConfig::default(),
             protocol: None,
@@ -330,6 +398,8 @@ impl WebSocketUpgrade<DefaultOnFailedUpgrade> {
             on_upgrade,
             on_failed_upgrade: DefaultOnFailedUpgrade,
             sec_websocket_protocol,
+            origin,
+            allowed_origins: None,
         })
     }
 }

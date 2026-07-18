@@ -97,6 +97,55 @@ async fn test_ws_protocol_negotiation() {
 }
 
 #[tokio::test]
+async fn test_ws_allowed_origins_rejects_mismatch() {
+    let app = Router::new().route(
+        "/ws",
+        get(|ws: WebSocketUpgrade| async move {
+            ws.allowed_origins(["https://good.example"])
+                .on_upgrade(echo_socket)
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::new(app);
+    tokio::spawn(async move {
+        let _ = server.serve_http(listener).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Mismatched Origin is rejected with 403, no upgrade occurs.
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let req = tungstenite::client::ClientRequestBuilder::new(
+        format!("ws://{addr}/ws").parse().unwrap(),
+    )
+    .with_header("Origin", "https://evil.example");
+    let err = tokio_tungstenite::client_async(req, tcp).await.unwrap_err();
+    match err {
+        tungstenite::Error::Http(resp) => assert_eq!(resp.status(), 403),
+        other => panic!("expected HTTP 403 rejection, got {other:?}"),
+    }
+
+    // Missing Origin is also rejected once `allowed_origins` is configured.
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let url = format!("ws://{addr}/ws");
+    let err = tokio_tungstenite::client_async(url, tcp).await.unwrap_err();
+    match err {
+        tungstenite::Error::Http(resp) => assert_eq!(resp.status(), 403),
+        other => panic!("expected HTTP 403 rejection, got {other:?}"),
+    }
+
+    // Matching Origin upgrades successfully.
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let req = tungstenite::client::ClientRequestBuilder::new(
+        format!("ws://{addr}/ws").parse().unwrap(),
+    )
+    .with_header("Origin", "https://good.example");
+    let (_ws_stream, response) = tokio_tungstenite::client_async(req, tcp).await.unwrap();
+    assert_eq!(response.status(), 101);
+}
+
+#[tokio::test]
 async fn test_ws_upgrade_rejects_non_get() {
     use hyper::{Method, Request};
     use tachyon_web::http::response::Body;

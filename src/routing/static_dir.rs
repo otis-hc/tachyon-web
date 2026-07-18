@@ -245,6 +245,24 @@ impl ServeDir {
         let mut entries = fs::read_dir(current).await?;
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
+
+            // Guard against symlinks planted under the served directory that point
+            // outside `base` (e.g. `ln -s /etc app/static/etc`). Unlike the dynamic
+            // disk-serving path, preloaded assets are served straight from the
+            // in-memory cache with no per-request traversal check, so this has to be
+            // enforced once, here, at crawl time — otherwise a symlink escape would
+            // get cached under an innocuous-looking key and served on every request.
+            match fs::canonicalize(&path).await {
+                Ok(real) if real.starts_with(base) => {}
+                _ => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "Skipping cache entry that resolves outside the served directory"
+                    );
+                    continue;
+                }
+            }
+
             if path.is_dir() {
                 #[cfg(feature = "csp")]
                 Box::pin(Self::crawl_dir(

@@ -644,7 +644,7 @@ where
     {
         let handler = tower_compat::ServiceHandler {
             service,
-            strip_prefix: false,
+            strip_prefix: None,
         };
         self.route(path, all_methods(handler))
     }
@@ -672,7 +672,7 @@ where
         let wildcard = format!("{prefix}/*__tachyon_nest_rest");
         let handler = tower_compat::ServiceHandler {
             service,
-            strip_prefix: true,
+            strip_prefix: Some(Arc::from(prefix)),
         };
         self.route(exact, all_methods(handler.clone()))
             .route(&wildcard, all_methods(handler))
@@ -697,7 +697,7 @@ where
     {
         let handler = tower_compat::ServiceHandler {
             service,
-            strip_prefix: false,
+            strip_prefix: None,
         };
         self.fallback = Some(Arc::new(move |req, state| handler.clone().call(req, state)));
         self

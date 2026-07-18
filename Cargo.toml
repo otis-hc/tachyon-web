@@ -55,7 +55,7 @@ core_affinity = "0.8"
 # Optional Tower interop (see the `tower` feature) — not used on the native hot path.
 tower = { version = "0.5", default-features = false, features = ["util"], optional = true }
 # Optional WebSocket support (see the `ws` feature).
-tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"], optional = true }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 
 [dev-dependencies]

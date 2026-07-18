@@ -14,7 +14,7 @@
 //!    extractors (`Path`, `Query`, `Json`, `State`) in handler functions — the same ergonomic
 //!    patterns you already know.
 //!
-//! 2. **Drop-in replacement for 90% of Axum workloads**: Most `axum` handlers compile against
+//! 2. **Drop-in replacement for of Axum workloads**: Most `axum` handlers compile against
 //!    `tachyon-web` without modification. The main incompatibility is Tower middleware layers,
 //!    which Tachyon does not use — by design, to eliminate the overhead Tower introduces.
 //!

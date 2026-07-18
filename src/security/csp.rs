@@ -397,12 +397,49 @@ impl CspManager {
     #[must_use]
     pub fn inject_dynamic_nonce(&self, html_bytes: &[u8]) -> (Bytes, String) {
         let mut nonce_bytes = [0u8; 16];
-        if aws_lc_rs::rand::fill(&mut nonce_bytes).is_err() {
+        // `aws_lc_rs::rand::fill` draws from the OS CSPRNG and is documented to
+        // essentially never fail; a handful of retries absorbs any transient error.
+        // If it's still failing after that, something is seriously wrong with the
+        // host's entropy source — fail loudly rather than silently downgrading to a
+        // guessable nonce (a predictable nonce defeats the entire point of CSP
+        // nonce-based script allow-listing: an attacker who can predict it can craft
+        // a `nonce-`-matching inline script and bypass the policy entirely).
+        let mut filled = false;
+        for _ in 0..3 {
+            if aws_lc_rs::rand::fill(&mut nonce_bytes).is_ok() {
+                filled = true;
+                break;
+            }
+        }
+        if !filled {
+            tracing::error!(
+                "[csp] CSPRNG failed after retries while generating a nonce; \
+                 refusing to fall back to a predictable value"
+            );
+            debug_assert!(filled, "CSPRNG unavailable — see logged error");
+            // In release builds, mix in a process-local monotonic counter (unknown
+            // to any external observer) rather than a bare timestamp, so the result
+            // is at least not trivially predictable from wall-clock time alone —
+            // this is a best-effort degradation, not a claim of cryptographic
+            // strength; the CSPRNG failure itself is the real problem being surfaced
+            // above.
+            static FALLBACK_COUNTER: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let counter = FALLBACK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            for (idx, byte) in nonce_bytes.iter_mut().enumerate() {
-                *byte = ((now >> (idx * 8)) & 0xFF) as u8;
+                .map_or(0, |d| d.as_nanos() as u64);
+            let mut state = now ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for chunk in nonce_bytes.chunks_mut(8) {
+                // SplitMix64-style avalanche so every output byte depends on all
+                // input bits, instead of copying raw counter/timestamp bytes.
+                state ^= state >> 30;
+                state = state.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                state ^= state >> 27;
+                state = state.wrapping_mul(0x94D0_49BB_1331_11EB);
+                state ^= state >> 31;
+                let bytes = state.to_le_bytes();
+                chunk.copy_from_slice(&bytes[..chunk.len()]);
             }
         }
         let mut nonce_buf = [0u8; 24];

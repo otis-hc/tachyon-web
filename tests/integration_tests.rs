@@ -254,7 +254,10 @@ async fn test_json_extractor_wrong_content_type_415() {
 }
 
 #[tokio::test]
-async fn test_json_extractor_malformed_422() {
+async fn test_json_extractor_syntax_error_400() {
+    // Matches Axum's `JsonRejection`: invalid JSON *syntax* is a 400 Bad Request,
+    // distinct from valid JSON that doesn't match the target type's shape (422 —
+    // see `test_json_extractor_data_error_422` below).
     async fn handler(tachyon_web::Json(p): tachyon_web::Json<Payload>) -> Json<Payload> {
         Json(p)
     }
@@ -266,7 +269,29 @@ async fn test_json_extractor_malformed_422() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 422, "malformed json must return 422");
+    assert_eq!(res.status(), 400, "malformed JSON syntax must return 400");
+}
+
+#[tokio::test]
+async fn test_json_extractor_data_error_422() {
+    // Well-formed JSON that doesn't match the target type (missing required field)
+    // is a 422 Unprocessable Entity, matching Axum.
+    async fn handler(tachyon_web::Json(p): tachyon_web::Json<Payload>) -> Json<Payload> {
+        Json(p)
+    }
+    let (port, _h) = spawn_server(Router::new().route("/echo", post(handler))).await;
+    let res = client()
+        .post(format!("http://127.0.0.1:{}/echo", port))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        422,
+        "valid JSON with the wrong shape must return 422"
+    );
 }
 
 // ─── Form extractor ───────────────────────────────────────────────────────────

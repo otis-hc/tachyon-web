@@ -177,7 +177,13 @@ pub struct Server<S> {
     pub(crate) router: CompiledRouter<S>,
     /// Maximum permitted request body size in bytes (default: 10 MiB).
     pub max_body_size: usize,
-    /// Maximum number of concurrent active TCP connections.
+    /// Maximum number of concurrent active TCP connections **per worker thread**.
+    ///
+    /// Tachyon runs one worker (with its own `SO_REUSEPORT` listener and connection
+    /// semaphore) per CPU core, so the effective process-wide ceiling is
+    /// `max_connections × number of cores`, not a single global cap. Size this
+    /// accordingly if you're relying on it for downstream resource planning (e.g.
+    /// a connection-pooled database sized to the server's max concurrency).
     pub max_connections: usize,
     #[cfg(feature = "tls")]
     pub(crate) custom_crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
@@ -238,7 +244,9 @@ where
         self
     }
 
-    /// Overrides the maximum number of concurrent connections (default: 10,000).
+    /// Overrides the maximum number of concurrent connections **per worker thread**
+    /// (default: 10,000 — see [`Server::max_connections`] for why this isn't a
+    /// single process-wide cap).
     #[must_use]
     pub const fn max_connections(mut self, limit: usize) -> Self {
         self.max_connections = limit;

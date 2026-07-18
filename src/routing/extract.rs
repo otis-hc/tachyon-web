@@ -737,12 +737,25 @@ where
         }
         let limit = max_body_size(req.extensions());
         let body = req.into_body().collect_bytes(limit).await?;
-        serde_json::from_slice::<T>(&body)
-            .map(Json)
-            .map_err(|e| Error::Rejection {
-                status: StatusCode::UNPROCESSABLE_ENTITY,
+        serde_json::from_slice::<T>(&body).map(Json).map_err(|e| {
+            // Matches Axum's `JsonRejection`: malformed JSON (unbalanced braces,
+            // trailing commas, invalid escapes, truncated input, ...) is a client
+            // syntax error (`400`), while well-formed JSON that doesn't match the
+            // target type's shape (wrong field types, missing required fields) is
+            // `422` — the payload was understood but semantically rejected.
+            let status = match e.classify() {
+                serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {
+                    StatusCode::BAD_REQUEST
+                }
+                serde_json::error::Category::Data | serde_json::error::Category::Io => {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                }
+            };
+            Error::Rejection {
+                status,
                 message: format!("Failed to deserialize JSON payload: {e}"),
-            })
+            }
+        })
     }
 }
 
@@ -805,6 +818,31 @@ impl<S: Sync> FromRequest<S> for String {
 #[derive(Debug, Clone)]
 pub struct Form<T>(pub T);
 
+impl<S, T> FromRequestParts<S> for Form<T>
+where
+    T: DeserializeOwned + Send + Sync + 'static,
+{
+    type Rejection = Error;
+
+    /// Deserializes from the URL query string — matches Axum's `Form` extractor,
+    /// which reads `GET`/`HEAD` requests from the query string rather than the
+    /// (typically absent) body. See [`FromRequest`] for the `POST`/body path.
+    fn from_request_parts(
+        parts: &mut hyper::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let query_str = parts.uri.query().unwrap_or("");
+        let iter = QueryIter { input: query_str };
+        let map_de = serde::de::value::MapDeserializer::new(iter);
+        T::deserialize(map_de)
+            .map(Form)
+            .map_err(|e: serde::de::value::Error| Error::Rejection {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                message: format!("Failed to deserialize form payload: {e}"),
+            })
+    }
+}
+
 impl<S, T> FromRequest<S> for Form<T>
 where
     S: Sync,
@@ -812,14 +850,23 @@ where
 {
     type Rejection = Error;
 
-    async fn from_request(req: hyper::Request<Body>, _state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request(req: hyper::Request<Body>, state: &S) -> Result<Self, Self::Rejection> {
+        // Matches Axum: `GET`/`HEAD` requests are read from the query string (no
+        // body/Content-Type expected — this is the common "search form" pattern);
+        // every other method reads and deserializes the request body.
+        if req.method() == hyper::Method::GET || req.method() == hyper::Method::HEAD {
+            let (mut parts, _body) = req.into_parts();
+            return Self::from_request_parts(&mut parts, state);
+        }
+
         // Validate Content-Type: must be application/x-www-form-urlencoded.
         let ct = req
             .headers()
             .get(hyper::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if !ct.starts_with("application/x-www-form-urlencoded") {
+        let essence = ct.split(';').next().unwrap_or("").trim();
+        if !essence.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
             return Err(Error::Rejection {
                 status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 message: format!(

@@ -35,10 +35,18 @@ pub struct TowerServiceMarker;
 #[derive(Debug, Clone)]
 pub struct ServiceHandler<Svc> {
     pub(crate) service: Svc,
-    /// When `Some`, the request URI's path is rewritten to strip this many
-    /// leading bytes (used by `nest_service`, matching Axum's nested-service
-    /// path rewriting).
-    pub(crate) strip_prefix: bool,
+    /// When `Some(prefix)`, the request URI's path is rewritten to strip this
+    /// exact leading byte sequence (used by `nest_service`, matching Axum's
+    /// nested-service path rewriting).
+    ///
+    /// The prefix is stripped directly from the request's raw (still
+    /// percent-encoded) `path()` string, and the original query string is
+    /// carried over untouched — this deliberately avoids reconstructing the
+    /// URI from a percent-*decoded* path segment, which would let a client
+    /// smuggle a `?`/`#` past routing by percent-encoding it (e.g.
+    /// `/api/foo%3Fadmin=1` decoding into a synthesized `?admin=1` query that
+    /// the router never evaluated as one).
+    pub(crate) strip_prefix: Option<Arc<str>>,
 }
 
 impl<Svc, RespBody, S> Handler<TowerServiceMarker, S> for ServiceHandler<Svc>
@@ -51,22 +59,19 @@ where
     RespBody::Error: Into<Error>,
 {
     fn call(self, mut req: Request<Body>, _state: Arc<S>) -> BoxedFuture {
-        if self.strip_prefix
-            && let Some(rest) = req
-                .extensions()
-                .get::<crate::routing::extract::PathParams>()
-                .and_then(|p| {
-                    p.0.iter()
-                        .find(|(k, _)| k == "__tachyon_nest_rest")
-                        .map(|(_, v)| v.clone())
-                })
-        {
-            let mut parts = req.uri().clone().into_parts();
-            let path_and_query = if rest.is_empty() {
-                "/".to_string()
+        if let Some(prefix) = &self.strip_prefix {
+            let path = req.uri().path();
+            let stripped = path.strip_prefix(prefix.as_ref()).unwrap_or(path);
+            let new_path = if stripped.starts_with('/') {
+                stripped.to_string()
             } else {
-                format!("/{rest}")
+                format!("/{stripped}")
             };
+            let path_and_query = match req.uri().query() {
+                Some(q) if !q.is_empty() => format!("{new_path}?{q}"),
+                _ => new_path,
+            };
+            let mut parts = req.uri().clone().into_parts();
             if let Ok(pq) = path_and_query.parse() {
                 parts.path_and_query = Some(pq);
             }

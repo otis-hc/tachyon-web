@@ -36,19 +36,29 @@ use rustls::sign::CertifiedKey;
 use tracing::{error, info, warn};
 use x509_parser::prelude::parse_x509_certificate;
 
-/// Restricts a cache file (private key or account credentials) to owner-only
-/// read/write access (`0600`) on Unix. No-op on non-Unix platforms.
-fn restrict_file_permissions(path: &std::path::Path) -> std::io::Result<()> {
+/// Writes `contents` to `path` with owner-only read/write access (`0600` on Unix)
+/// from the moment the file is created — never leaving a window where the file
+/// briefly exists with the process's default (often world/group-readable) umask
+/// permissions, unlike a `write()` followed by a separate `chmod()`.
+///
+/// Used for private keys and ACME account credentials, both of which are
+/// sensitive enough that even a brief on-disk exposure to other local users is
+/// worth closing.
+fn write_private_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?
+    };
     #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
+    let mut file = fs::File::create(path)?;
+    file.write_all(contents)
 }
 
 // ─── Global challenge store ──────────────────────────────────────────────────
@@ -426,6 +436,15 @@ impl AcmeManager {
             return Ok(false);
         };
 
+        if !Self::cert_matches_domains(&certs, &self.domains) {
+            warn!(
+                "[acme] Cached certificate in {:?} does not cover the configured domain set {:?} \
+                 — discarding stale cache and re-provisioning",
+                self.cache_dir, self.domains
+            );
+            return Ok(false);
+        }
+
         let now = SystemTime::now();
         let time_remaining = expiry.duration_since(now).unwrap_or(Duration::ZERO);
 
@@ -455,6 +474,41 @@ impl AcmeManager {
             .ok()?;
         let not_after = cert.validity().not_after;
         Some(not_after.to_datetime().into())
+    }
+
+    /// Verifies that every domain this manager is configured for is covered by the
+    /// certificate's Subject Alternative Names.
+    ///
+    /// A cached certificate is only safe to reuse if it was actually issued for the
+    /// domain set this instance is managing — an expiry check alone isn't enough: a
+    /// still-valid cert left behind by a previous configuration (different domains
+    /// pointed at the same `cache_dir`) would otherwise be silently activated for the
+    /// wrong hostname.
+    fn cert_matches_domains(certs: &[CertificateDer<'static>], domains: &[String]) -> bool {
+        let Some(first) = certs.first() else {
+            return false;
+        };
+        let Ok((_, cert)) = parse_x509_certificate(first.as_ref()) else {
+            return false;
+        };
+        let san_names: Vec<String> = match cert.subject_alternative_name() {
+            Ok(Some(ext)) => ext
+                .value
+                .general_names
+                .iter()
+                .filter_map(|name| match name {
+                    x509_parser::extensions::GeneralName::DNSName(s) => {
+                        Some((*s).to_ascii_lowercase())
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        !san_names.is_empty()
+            && domains
+                .iter()
+                .all(|d| san_names.contains(&d.to_ascii_lowercase()))
     }
 
     /// Reads PEM-encoded cert and key from `<cache_dir>/domain.crt` and `domain.key`.
@@ -490,8 +544,7 @@ impl AcmeManager {
     fn save_certs_and_key(&self, cert_pem: &str, key_pem: &str) -> Result<(), AcmeError> {
         fs::write(self.cache_dir.join("domain.crt"), cert_pem)?;
         let key_path = self.cache_dir.join("domain.key");
-        fs::write(&key_path, key_pem)?;
-        restrict_file_permissions(&key_path)?;
+        write_private_file(&key_path, key_pem.as_bytes())?;
         Ok(())
     }
 
@@ -659,10 +712,8 @@ impl AcmeManager {
         // Persist credentials. If this fails, warn but don't fail the overall flow —
         // provisioning can still succeed; we'll just re-register next restart.
         let creds_bytes = simd_json::to_vec(&creds)?;
-        if let Err(e) = fs::write(&account_path, &creds_bytes) {
+        if let Err(e) = write_private_file(&account_path, &creds_bytes) {
             warn!("[acme] Failed to cache account credentials: {e}");
-        } else if let Err(e) = restrict_file_permissions(&account_path) {
-            warn!("[acme] Failed to restrict permissions on account credentials: {e}");
         }
 
         Ok(account)
