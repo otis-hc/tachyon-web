@@ -60,6 +60,11 @@ const fn method_index(m: &Method) -> Option<usize> {
 #[derive(Clone)]
 pub struct MethodRouter<S> {
     handlers: [Option<middleware::MethodHandler<S>>; METHOD_COUNT],
+    /// Path-parameter names for this route, in declaration order, populated by
+    /// `Router::compile()`. Cloning an `Arc<str>` per request into `PathParams`
+    /// is a refcount bump, avoiding a fresh heap allocation for every param name
+    /// on every request (the names are fixed once the route is compiled).
+    param_names: Arc<[Arc<str>]>,
 }
 
 impl<S> std::fmt::Debug for MethodRouter<S> {
@@ -71,6 +76,7 @@ impl<S> std::fmt::Debug for MethodRouter<S> {
         for (i, name) in methods.iter().enumerate() {
             let _ = dbg.field(name, &self.handlers[i].is_some());
         }
+        let _ = dbg.field("param_names", &self.param_names);
         dbg.finish()
     }
 }
@@ -90,9 +96,10 @@ where
 {
     /// Create a new empty `MethodRouter`.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             handlers: [None, None, None, None, None, None, None, None],
+            param_names: Arc::from([]),
         }
     }
 
@@ -278,6 +285,7 @@ where
         }
         MethodRouter {
             handlers: new_handlers,
+            param_names: self.param_names,
         }
     }
 }
@@ -871,6 +879,7 @@ where
                 return Err(RouterError::DuplicateRoute(path));
             }
             method_router.compile_in_place();
+            method_router.param_names = extract_param_names(&path);
             matcher.insert(path, method_router)?;
         }
 
@@ -932,6 +941,29 @@ impl<S> std::fmt::Debug for CompiledRouter<S> {
             )
             .finish_non_exhaustive()
     }
+}
+
+/// Parses the `{name}` / `{*name}` placeholders out of a compiled route
+/// pattern, in declaration order, matching the order `matchit` yields them
+/// in `Match::params`. Computed once per route at `compile()` time so the
+/// hot path (`resolve()`) never has to allocate a `String` for a param key.
+fn extract_param_names(path: &str) -> Arc<[Arc<str>]> {
+    let mut names = Vec::new();
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{'
+            && let Some(end) = path[i + 1..].find('}')
+        {
+            let inner = &path[i + 1..i + 1 + end];
+            let name = inner.strip_prefix('*').unwrap_or(inner);
+            names.push(Arc::from(name));
+            i += 1 + end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    Arc::from(names)
 }
 
 /// Zero-allocation percent-decoding helper for path parameters.
@@ -1073,10 +1105,14 @@ where
         let params = if m.params.is_empty() {
             Vec::new()
         } else {
+            // Param names are precomputed once at `compile()` time and cloning an
+            // `Arc<str>` is a refcount bump, not a heap allocation — only the
+            // decoded value needs to be freshly allocated per request.
+            let names = &m.value.param_names;
             let mut p = Vec::with_capacity(m.params.len());
-            for (k, v) in m.params.iter() {
+            for (name, (_, v)) in names.iter().zip(m.params.iter()) {
                 let decoded = percent_decode(v)?.into_owned();
-                p.push((k.to_string(), decoded));
+                p.push((name.clone(), decoded));
             }
             p
         };
@@ -1085,7 +1121,7 @@ where
 }
 
 /// Type alias for matched route results to keep signatures clean.
-pub type RouteResolution<'a, S> = (&'a MethodRouter<S>, Vec<(String, String)>);
+pub type RouteResolution<'a, S> = (&'a MethodRouter<S>, Vec<(Arc<str>, String)>);
 
 // ─── Unit tests ───────────────────────────────────────────────────────────────
 

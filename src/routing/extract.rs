@@ -394,13 +394,13 @@ pub struct Path<T>(pub T);
 
 /// Internal path parameters container stored in request extensions.
 #[derive(Debug, Clone)]
-pub struct PathParams(pub Vec<(String, String)>);
+pub struct PathParams(pub Vec<(std::sync::Arc<str>, String)>);
 
 /// A `serde::Deserializer` over route path parameters that supports scalar,
 /// tuple, and map/struct deserialization targets, mirroring Axum's `Path`
 /// extractor semantics.
 struct PathDeserializer<'de> {
-    params: &'de [(String, String)],
+    params: &'de [(std::sync::Arc<str>, String)],
 }
 
 impl<'de> PathDeserializer<'de> {
@@ -429,7 +429,7 @@ impl<'de> PathDeserializer<'de> {
     > {
         serde::de::value::MapDeserializer::new(self.params.iter().map(|(k, v)| {
             (
-                std::borrow::Cow::Borrowed(k.as_str()),
+                std::borrow::Cow::Borrowed(k.as_ref()),
                 CoercingCowDeserializer {
                     val: std::borrow::Cow::Borrowed(v.as_str()),
                 },
@@ -439,7 +439,7 @@ impl<'de> PathDeserializer<'de> {
 }
 
 struct PathParamsSeqAccess<'de> {
-    iter: std::slice::Iter<'de, (String, String)>,
+    iter: std::slice::Iter<'de, (std::sync::Arc<str>, String)>,
 }
 
 impl<'de> serde::de::SeqAccess<'de> for PathParamsSeqAccess<'de> {

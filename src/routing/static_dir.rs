@@ -6,10 +6,14 @@ use hyper::{
     Response, StatusCode,
     header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, ETAG, IF_NONE_MATCH, VARY},
 };
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs;
+
+/// Hash map keyed by asset path, using `FxHash` instead of the default
+/// `SipHash`: the key set is fixed after `preload()`/`crawl_dir()`, so the
+/// DoS-resistance `SipHash` provides buys nothing here, only lookup latency.
+type HashMap<K, V> = rustc_hash::FxHashMap<K, V>;
 
 /// Configuration for in-memory file caching.
 ///
@@ -206,7 +210,7 @@ impl ServeDir {
         if !self.cache_config.enabled {
             return Ok(self);
         }
-        let mut cache = HashMap::new();
+        let mut cache = HashMap::default();
         let mut current_total = 0usize;
         Self::crawl_dir(
             &self.base_path.clone(),
@@ -566,7 +570,7 @@ impl ServeDir {
                 let file_path = path_ext
                     .and_then(|p| {
                         p.0.iter()
-                            .find(|(k, _)| *k == "path" || *k == "*path")
+                            .find(|(k, _)| k.as_ref() == "path" || k.as_ref() == "*path")
                             .map(|(_, v)| v.as_str())
                     })
                     .unwrap_or_else(|| req.uri().path());
@@ -752,7 +756,7 @@ mod tests {
     async fn test_crawl_dir_edge_cases() {
         let dir = tempfile::tempdir().unwrap();
         // Crawl non-existent path
-        let mut cache = HashMap::new();
+        let mut cache = HashMap::default();
         let mut current_total = 0usize;
         #[cfg(feature = "csp")]
         let res = ServeDir::crawl_dir(

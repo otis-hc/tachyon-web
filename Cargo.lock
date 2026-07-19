@@ -4405,6 +4405,7 @@ dependencies = [
  "pin-project-lite",
  "rcgen",
  "reqwest",
+ "rustc-hash",
  "rustls",
  "rustls-pemfile",
  "s2n-quic",
