@@ -1,4 +1,4 @@
-//! A complete, premium-quality example demonstrating Synchronous (Sync) Handlers in Tachyon-Web.
+//! A complete example demonstrating synchronous (sync) handlers in Tachyon-Web.
 //!
 //! This example shows:
 //! 1. How to use synchronous handlers to achieve true zero-allocation (heap-free) routing.

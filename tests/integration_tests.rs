@@ -441,6 +441,83 @@ async fn test_oversized_body_returns_413() {
     assert_eq!(res.status(), 413, "oversized body must return 413");
 }
 
+#[tokio::test]
+async fn test_default_body_limit_override_is_stricter_than_server_default() {
+    use tachyon_web::routing::extract::DefaultBodyLimit;
+
+    async fn handler(tachyon_web::Json(_p): tachyon_web::Json<Payload>) -> &'static str {
+        "ok"
+    }
+
+    // Server-wide limit is generous (1 MiB); the route overrides it down to 10 bytes.
+    let app = Router::new()
+        .route("/upload", post(handler))
+        .hoop(DefaultBodyLimit::max(10).into_middleware())
+        .with_state(());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _h = tokio::spawn(async move {
+        Server::new(app)
+            .max_body_size(1024 * 1024)
+            .serve_http(listener)
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let res = client()
+        .post(format!("http://127.0.0.1:{}/upload", port))
+        .header("content-type", "application/json")
+        .body("{\"value\":\"this is well under 1 MiB\"}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        413,
+        "route-level DefaultBodyLimit::max(10) must override the server's 1 MiB default"
+    );
+}
+
+#[tokio::test]
+async fn test_default_body_limit_disable_allows_large_body() {
+    use tachyon_web::routing::extract::DefaultBodyLimit;
+
+    async fn handler(tachyon_web::Json(_p): tachyon_web::Json<Payload>) -> &'static str {
+        "ok"
+    }
+
+    // Server-wide limit is tiny; the route disables it entirely.
+    let app = Router::new()
+        .route("/upload", post(handler))
+        .hoop(DefaultBodyLimit::disable().into_middleware())
+        .with_state(());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _h = tokio::spawn(async move {
+        Server::new(app)
+            .max_body_size(10)
+            .serve_http(listener)
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let big_value = "x".repeat(2000);
+    let res = client()
+        .post(format!("http://127.0.0.1:{}/upload", port))
+        .header("content-type", "application/json")
+        .body(format!("{{\"value\":\"{big_value}\"}}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        200,
+        "DefaultBodyLimit::disable() must lift the server's 10-byte default"
+    );
+}
+
 // ─── Trailing slash normalisation ─────────────────────────────────────────────
 
 #[tokio::test]

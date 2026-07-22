@@ -34,7 +34,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tracing::{error, info, warn};
-use x509_parser::prelude::parse_x509_certificate;
+use webpki::EndEntityCert;
 
 /// Writes `contents` to `path` with owner-only read/write access (`0600` on Unix)
 /// from the moment the file is created — never leaving a window where the file
@@ -184,7 +184,7 @@ pub enum AcmeError {
     /// A certificate generation error from `rcgen`.
     CertGen(rcgen::Error),
     /// JSON serialization / deserialization error for stored credentials.
-    Json(simd_json::Error),
+    Json(serde_json::Error),
     /// The ACME order was rejected by the CA (challenge failed).
     OrderInvalid,
     /// No private key was found in the PEM data on disk.
@@ -227,8 +227,8 @@ impl From<rcgen::Error> for AcmeError {
         Self::CertGen(e)
     }
 }
-impl From<simd_json::Error> for AcmeError {
-    fn from(e: simd_json::Error) -> Self {
+impl From<serde_json::Error> for AcmeError {
+    fn from(e: serde_json::Error) -> Self {
         Self::Json(e)
     }
 }
@@ -467,13 +467,14 @@ impl AcmeManager {
     }
 
     /// Parses the `notAfter` field from the first DER certificate in the chain.
+    ///
+    /// Uses the small hand-rolled DER walker in [`min_der`] rather than a general-purpose
+    /// X.509 parsing crate — see that module's docs for why.
     fn check_cert_expiry(certs: &[CertificateDer<'static>]) -> Option<SystemTime> {
         let first = certs.first()?;
-        let (_, cert) = parse_x509_certificate(first.as_ref())
-            .map_err(|e| warn!("[acme] Failed to parse cached certificate: {e}"))
-            .ok()?;
-        let not_after = cert.validity().not_after;
-        Some(not_after.to_datetime().into())
+        min_der::parse_not_after(first.as_ref())
+            .inspect_err(|e| warn!("[acme] Failed to parse cached certificate: {e}"))
+            .ok()
     }
 
     /// Verifies that every domain this manager is configured for is covered by the
@@ -488,23 +489,10 @@ impl AcmeManager {
         let Some(first) = certs.first() else {
             return false;
         };
-        let Ok((_, cert)) = parse_x509_certificate(first.as_ref()) else {
+        let Ok(cert) = EndEntityCert::try_from(first) else {
             return false;
         };
-        let san_names: Vec<String> = match cert.subject_alternative_name() {
-            Ok(Some(ext)) => ext
-                .value
-                .general_names
-                .iter()
-                .filter_map(|name| match name {
-                    x509_parser::extensions::GeneralName::DNSName(s) => {
-                        Some((*s).to_ascii_lowercase())
-                    }
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+        let san_names: Vec<String> = cert.valid_dns_names().map(str::to_ascii_lowercase).collect();
         !san_names.is_empty()
             && domains
                 .iter()
@@ -669,8 +657,8 @@ impl AcmeManager {
 
         if account_path.exists() {
             match fs::read(&account_path) {
-                Ok(mut creds_bytes) => {
-                    match simd_json::from_slice::<AccountCredentials>(&mut creds_bytes) {
+                Ok(creds_bytes) => {
+                    match serde_json::from_slice::<AccountCredentials>(&creds_bytes) {
                         Ok(creds) => {
                             let builder = Account::builder()?;
                             match builder.from_credentials(creds).await {
@@ -711,11 +699,288 @@ impl AcmeManager {
 
         // Persist credentials. If this fails, warn but don't fail the overall flow —
         // provisioning can still succeed; we'll just re-register next restart.
-        let creds_bytes = simd_json::to_vec(&creds)?;
+        let creds_bytes = serde_json::to_vec(&creds)?;
         if let Err(e) = write_private_file(&account_path, &creds_bytes) {
             warn!("[acme] Failed to cache account credentials: {e}");
         }
 
         Ok(account)
+    }
+}
+
+/// Minimal, purpose-built DER reader for extracting a certificate's `notAfter`
+/// timestamp — nothing else.
+///
+/// # Why this exists instead of a general X.509-parsing crate
+///
+/// The only certificate this module ever parses is one this process itself wrote to
+/// `<cache_dir>/domain.crt` after a successful ACME order (see
+/// [`AcmeManager::provision_cert`]) — never arbitrary, unauthenticated network input.
+/// Pulling in a full X.509/ASN.1 parsing stack (`x509-parser`, plus its own
+/// `der-parser`/`asn1-rs`/`nom`/`oid-registry`/`num-bigint` dependency tree — over a
+/// dozen extra crates) just to read one timestamp field out of our own
+/// previously-issued certificate was disproportionate. This walks the handful of DER
+/// TLVs needed to reach `TBSCertificate.validity.notAfter` and nothing else; SAN
+/// parsing (a genuinely more involved structure) is instead delegated to
+/// [`cert_matches_domains`] via `rustls-webpki`'s public, already-linked-through-`rustls`
+/// `EndEntityCert::valid_dns_names()`.
+///
+/// X.509 certificates are always definite-length DER (never indefinite-length BER),
+/// so this only needs to handle short- and long-form DER lengths — no indefinite
+/// length, no BER quirks.
+mod min_der {
+    use std::time::{Duration, SystemTime};
+
+    /// Reads one DER TLV starting at `pos`, returning `(tag, content, end)` where
+    /// `end` is the offset in `buf` just past the whole TLV (header + content).
+    fn read_tlv(buf: &[u8], pos: usize) -> Result<(u8, &[u8], usize), &'static str> {
+        let tag = *buf.get(pos).ok_or("truncated DER: missing tag")?;
+        let len_byte = *buf.get(pos + 1).ok_or("truncated DER: missing length")?;
+        let (len, header_len) = if len_byte & 0x80 == 0 {
+            (usize::from(len_byte), 2usize)
+        } else {
+            // Long form: low 7 bits count the number of following length bytes.
+            // Real certificates never need more than a couple of these (a cert
+            // would have to be >16 MiB to need a 3rd byte); cap at 4 bytes (up
+            // to a 4 GiB length) purely as a sanity bound against malformed input.
+            let n = usize::from(len_byte & 0x7f);
+            if n == 0 || n > 4 {
+                return Err("unsupported DER length encoding");
+            }
+            let start = pos + 2;
+            let bytes = buf
+                .get(start..start + n)
+                .ok_or("truncated DER: missing length bytes")?;
+            let mut len = 0usize;
+            for &b in bytes {
+                len = len
+                    .checked_shl(8)
+                    .and_then(|v| v.checked_add(usize::from(b)))
+                    .ok_or("DER length overflow")?;
+            }
+            (len, 2 + n)
+        };
+        let content_start = pos + header_len;
+        let content_end = content_start
+            .checked_add(len)
+            .ok_or("DER length overflow")?;
+        let content = buf
+            .get(content_start..content_end)
+            .ok_or("truncated DER: content shorter than declared length")?;
+        Ok((tag, content, content_end))
+    }
+
+    const TAG_SEQUENCE: u8 = 0x30;
+    const TAG_INTEGER: u8 = 0x02;
+    const TAG_CONTEXT_0: u8 = 0xA0;
+    const TAG_UTC_TIME: u8 = 0x17;
+    const TAG_GENERALIZED_TIME: u8 = 0x18;
+
+    /// Extracts `TBSCertificate.validity.notAfter` from a DER-encoded X.509 certificate.
+    pub(super) fn parse_not_after(cert_der: &[u8]) -> Result<SystemTime, &'static str> {
+        // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+        let (tag, cert_content, _) = read_tlv(cert_der, 0)?;
+        if tag != TAG_SEQUENCE {
+            return Err("not a DER SEQUENCE (Certificate)");
+        }
+        // TBSCertificate ::= SEQUENCE { version?, serialNumber, signature, issuer, validity, ... }
+        let (tag, tbs, _) = read_tlv(cert_content, 0)?;
+        if tag != TAG_SEQUENCE {
+            return Err("not a DER SEQUENCE (TBSCertificate)");
+        }
+
+        // Optional `[0] EXPLICIT Version` — present on v3 certs, absent on v1.
+        let (tag, _, next) = read_tlv(tbs, 0)?;
+        let pos = if tag == TAG_CONTEXT_0 { next } else { 0 };
+
+        // serialNumber INTEGER
+        let (tag, _, pos) = read_tlv(tbs, pos)?;
+        if tag != TAG_INTEGER {
+            return Err("expected serialNumber INTEGER");
+        }
+        // signature AlgorithmIdentifier ::= SEQUENCE
+        let (tag, _, pos) = read_tlv(tbs, pos)?;
+        if tag != TAG_SEQUENCE {
+            return Err("expected signature AlgorithmIdentifier SEQUENCE");
+        }
+        // issuer Name ::= SEQUENCE
+        let (tag, _, pos) = read_tlv(tbs, pos)?;
+        if tag != TAG_SEQUENCE {
+            return Err("expected issuer Name SEQUENCE");
+        }
+        // validity Validity ::= SEQUENCE { notBefore, notAfter }
+        let (tag, validity, _) = read_tlv(tbs, pos)?;
+        if tag != TAG_SEQUENCE {
+            return Err("expected validity SEQUENCE");
+        }
+
+        // notBefore Time — skip.
+        let (_, _, pos) = read_tlv(validity, 0)?;
+        // notAfter Time — decode.
+        let (tag, time, _) = read_tlv(validity, pos)?;
+        match tag {
+            TAG_UTC_TIME => parse_utc_time(time),
+            TAG_GENERALIZED_TIME => parse_generalized_time(time),
+            _ => Err("notAfter is neither UTCTime nor GeneralizedTime"),
+        }
+    }
+
+    fn parse_utc_time(b: &[u8]) -> Result<SystemTime, &'static str> {
+        // UTCTime, RFC 5280 profile: `YYMMDDHHMMSSZ` — always UTC, always seconds, always `Z`.
+        if b.len() != 13 || b[12] != b'Z' {
+            return Err("malformed UTCTime");
+        }
+        // RFC 5280's Y2K pivot rule: YY >= 50 means 19YY, otherwise 20YY.
+        let yy = two_digits(&b[0..2])?;
+        let year = i64::from(if yy >= 50 { 1900 + yy } else { 2000 + yy });
+        ymdhms_to_system_time(
+            year,
+            two_digits(&b[2..4])?,
+            two_digits(&b[4..6])?,
+            two_digits(&b[6..8])?,
+            two_digits(&b[8..10])?,
+            two_digits(&b[10..12])?,
+        )
+    }
+
+    fn parse_generalized_time(b: &[u8]) -> Result<SystemTime, &'static str> {
+        // GeneralizedTime, RFC 5280 profile: `YYYYMMDDHHMMSSZ` — no fractional seconds.
+        if b.len() != 15 || b[14] != b'Z' {
+            return Err("malformed GeneralizedTime");
+        }
+        let year = i64::from(two_digits(&b[0..2])?) * 100 + i64::from(two_digits(&b[2..4])?);
+        ymdhms_to_system_time(
+            year,
+            two_digits(&b[4..6])?,
+            two_digits(&b[6..8])?,
+            two_digits(&b[8..10])?,
+            two_digits(&b[10..12])?,
+            two_digits(&b[12..14])?,
+        )
+    }
+
+    fn two_digits(b: &[u8]) -> Result<u32, &'static str> {
+        let [hi, lo] = *b else {
+            return Err("expected two ASCII digits");
+        };
+        if !hi.is_ascii_digit() || !lo.is_ascii_digit() {
+            return Err("expected two ASCII digits");
+        }
+        Ok(u32::from(hi - b'0') * 10 + u32::from(lo - b'0'))
+    }
+
+    /// Converts a UTC calendar date/time (as decoded from DER) into a `SystemTime`,
+    /// using the standard proleptic-Gregorian civil-calendar-to-days-since-epoch
+    /// formula (Howard Hinnant's `days_from_civil`, a widely published public-domain
+    /// algorithm — not copied from any particular implementation).
+    fn ymdhms_to_system_time(
+        year: i64,
+        month: u32,
+        day: u32,
+        hour: u32,
+        minute: u32,
+        second: u32,
+    ) -> Result<SystemTime, &'static str> {
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return Err("month/day out of range");
+        }
+        if hour > 23 || minute > 59 || second > 60 {
+            return Err("time-of-day out of range");
+        }
+        let days = days_from_civil(year, i64::from(month), i64::from(day));
+        let secs_of_day = i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
+        let total_secs = days
+            .checked_mul(86_400)
+            .and_then(|d| d.checked_add(secs_of_day))
+            .ok_or("date arithmetic overflow")?;
+        // Certificates with a notAfter before 1970 aren't something we can (or need
+        // to) support: we only ever compare this against `SystemTime::now()`.
+        let total_secs = u64::try_from(total_secs).map_err(|_| "date before the Unix epoch")?;
+        Ok(SystemTime::UNIX_EPOCH + Duration::from_secs(total_secs))
+    }
+
+    /// Days since 1970-01-01 for a given proleptic-Gregorian civil date.
+    const fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = (if y >= 0 { y } else { y - 399 }) / 400;
+        let yoe = y - era * 400; // [0, 399]
+        let mp = (m + 9) % 12; // [0, 11], Mar=0 .. Feb=11
+        let doy = (153 * mp + 2) / 5 + d - 1; // [0, 365]
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+        era * 146_097 + doe - 719_468
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #![allow(clippy::unwrap_used)]
+        use super::*;
+
+        #[test]
+        fn epoch_day_zero() {
+            assert_eq!(days_from_civil(1970, 1, 1), 0);
+        }
+
+        #[test]
+        fn known_dates() {
+            // 2024-01-01 is 19723 days after the epoch.
+            assert_eq!(days_from_civil(2024, 1, 1), 19723);
+            // Leap-day handling: 2024 is a leap year, so 2024-02-29 exists.
+            assert_eq!(
+                days_from_civil(2024, 3, 1) - days_from_civil(2024, 2, 29),
+                1
+            );
+        }
+
+        #[test]
+        fn utc_time_roundtrip() {
+            let t = parse_utc_time(b"991231235959Z").unwrap();
+            let secs = t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+            // 1999-12-31 23:59:59 UTC
+            assert_eq!(secs, 946_684_799);
+        }
+
+        #[test]
+        fn utc_time_y2k_pivot() {
+            // "49" -> 2049 (post-epoch, decodable); "50" -> 1950 (pre-epoch, rejected
+            // by design — see `ymdhms_to_system_time`).
+            assert!(parse_utc_time(b"490101000000Z").is_ok());
+            assert!(parse_utc_time(b"500101000000Z").is_err());
+        }
+
+        #[test]
+        fn generalized_time_roundtrip() {
+            let t = parse_generalized_time(b"20991231235959Z").unwrap();
+            let secs = t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+            assert_eq!(secs, 4_102_444_799);
+        }
+
+        #[test]
+        fn rejects_malformed_input() {
+            assert!(parse_utc_time(b"not-a-time!!!").is_err());
+            assert!(parse_generalized_time(b"short").is_err());
+            assert!(parse_not_after(b"").is_err());
+            assert!(parse_not_after(&[0x30, 0x00]).is_err());
+        }
+
+        /// End-to-end: generate a real cert with `rcgen` (already a dependency of
+        /// the `cert-gen` feature that `lets-encrypt` requires) and confirm the
+        /// full DER walk (`SEQUENCE` -> `TBSCertificate` -> ... -> `Validity` ->
+        /// `notAfter`) lands on a sane result.
+        #[test]
+        #[cfg(feature = "cert-gen")]
+        fn parses_notafter_from_a_real_certificate() {
+            use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
+
+            let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+            let params = CertificateParams::new(vec!["example.com".to_string()]).unwrap();
+            let cert = params.self_signed(&key_pair).unwrap();
+
+            // rcgen's default `not_after` is far in the future (year 4096) — check
+            // we land somewhere plausible rather than pinning the exact instant, so
+            // this test isn't fragile to rcgen ever changing its default.
+            let parsed = parse_not_after(cert.der().as_ref()).unwrap();
+            let year_2170 = SystemTime::UNIX_EPOCH + Duration::from_secs(60 * 60 * 24 * 365 * 200);
+            assert!(parsed > year_2170, "expected a far-future notAfter, got {parsed:?}");
+        }
     }
 }

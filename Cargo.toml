@@ -36,12 +36,11 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 aws-lc-rs = { version = "1.17", optional = true }
 rustls-pemfile = { version = "2", optional = true }
 instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "aws-lc-rs"], optional = true }
-x509-parser = { version = "0.18", optional = true }
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"], optional = true }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-simd-json = "0.17"
 
 # Utilities & Performance
 bytes = "1"
@@ -58,6 +57,9 @@ tower = { version = "0.5", default-features = false, features = ["util"], option
 # Optional WebSocket support (see the `ws` feature).
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+# Optional Server-Sent Events support (see the `sse` feature) — just the `Stream`
+# trait definition, not the much heavier `futures`/`futures-util` combinator crates.
+futures-core = { version = "0.3", default-features = false, optional = true }
 
 [dev-dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "cookies", "form"] }
@@ -67,17 +69,18 @@ tokio = { version = "1", features = ["test-util"] }
 futures = "0.3"
 
 [features]
-default = ["tls", "http2", "http3", "csp", "cert-gen", "tls1.3-only"]
+default = ["tls", "http2", "csp", "cert-gen", "tls1.3-only"]
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:aws-lc-rs"]
 cert-gen = ["dep:rcgen", "dep:rustls-pemfile", "tls"]
 http2 = ["hyper/http2", "hyper-util/http2", "tls"]
 http3 = ["dep:s2n-quic", "dep:h3", "dep:s2n-quic-h3", "tls"]
 csp = ["dep:base64", "dep:aws-lc-rs"]
 fips = ["aws-lc-rs?/fips", "rustls?/fips", "instant-acme?/fips", "rcgen?/fips", "tls"]
-lets-encrypt = ["dep:instant-acme", "tls", "cert-gen", "dep:x509-parser"]
+lets-encrypt = ["dep:instant-acme", "tls", "cert-gen", "dep:webpki"]
 "tls1.3-only" = ["tls"]
 tower = ["dep:tower"]
 ws = ["dep:tokio-tungstenite", "dep:futures-util"]
+sse = ["dep:futures-core"]
 
 [workspace]
 members = [
@@ -85,6 +88,7 @@ members = [
     "benches/optimistic",
     "benches/static",
     "benches/api",
+    "parity-tests",
 ]
 
 [workspace.dependencies]
@@ -120,3 +124,6 @@ expect_used = "deny"
 panic = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+[package.metadata.docs.rs]
+all-features = true

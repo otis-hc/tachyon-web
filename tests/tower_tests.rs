@@ -60,7 +60,7 @@ async fn test_nest_service_preserves_query_string() {
     };
     let router = Router::new()
         .nest_service("/api", svc)
-        .with_state(())
+        .with_state::<()>(())
         .compile()
         .expect("compile");
 
@@ -84,7 +84,7 @@ async fn test_nest_service_no_query_string() {
     };
     let router = Router::new()
         .nest_service("/api", svc)
-        .with_state(())
+        .with_state::<()>(())
         .compile()
         .expect("compile");
 
@@ -111,7 +111,7 @@ async fn test_nest_service_does_not_synthesize_query_from_encoded_path() {
     };
     let router = Router::new()
         .nest_service("/api", svc)
-        .with_state(())
+        .with_state::<()>(())
         .compile()
         .expect("compile");
 
@@ -130,4 +130,34 @@ async fn test_nest_service_does_not_synthesize_query_from_encoded_path() {
 
     let body = body_to_string(resp.into_body()).await;
     assert_eq!(body, "/foo%3Fadmin=1");
+}
+
+/// The idiomatic Axum testing pattern — `app.oneshot(request).await` via
+/// `tower::ServiceExt` — must work unchanged against a compiled tachyon
+/// router, since `CompiledRouter` implements `tower::Service`.
+#[tokio::test]
+async fn test_compiled_router_oneshot() {
+    use tachyon_web::get;
+    use tower::ServiceExt;
+
+    async fn hello() -> &'static str {
+        "hello from oneshot"
+    }
+
+    let router = Router::new()
+        .route("/", get(hello))
+        .with_state::<()>(())
+        .compile()
+        .expect("compile");
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/")
+        .body(Body::empty())
+        .unwrap();
+
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_to_string(resp.into_body()).await;
+    assert_eq!(body, "hello from oneshot");
 }

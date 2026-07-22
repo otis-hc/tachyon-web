@@ -271,3 +271,19 @@ async fn test_wss_echo_over_tls() {
 
     ws_stream.close(None).await.unwrap();
 }
+
+/// Axum's WebSocket types live at `axum::extract::ws::*` (and
+/// `axum::extract::WebSocketUpgrade` as a flattened re-export). Confirms both
+/// equivalent tachyon-web paths resolve to the exact same types as the
+/// `tachyon_web::ws::*` path used throughout this file — if they didn't, this
+/// wouldn't type-check.
+#[test]
+fn test_extract_ws_path_matches_axum_layout() {
+    fn takes_via_extract_path(_: tachyon_web::extract::ws::WebSocketUpgrade) {}
+    fn takes_via_flat_path(_: tachyon_web::extract::WebSocketUpgrade) {}
+    fn takes_via_ws_path(u: tachyon_web::ws::WebSocketUpgrade) {
+        takes_via_extract_path(u);
+    }
+    let _ = takes_via_ws_path;
+    let _ = takes_via_flat_path;
+}

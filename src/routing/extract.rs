@@ -1,5 +1,16 @@
 //! Type-safe request extractors.
 
+/// WebSocket upgrade extractor and connection types (`WebSocketUpgrade`,
+/// `WebSocket`, `Message`, ...) — re-exported here at the same path Axum uses
+/// (`axum::extract::ws`), so `use tachyon_web::extract::ws::*;` matches
+/// `use axum::extract::ws::*;` verbatim. See [`crate::ws`] for the full docs.
+/// Requires the `ws` feature.
+#[cfg(feature = "ws")]
+pub use crate::ws;
+/// Flattened re-export matching `axum::extract::WebSocketUpgrade`.
+#[cfg(feature = "ws")]
+pub use crate::ws::WebSocketUpgrade;
+
 use crate::http::error::Error;
 use crate::http::response::Body;
 use bytes::Bytes;
@@ -54,7 +65,11 @@ pub trait FromRequest<S: Sync>: Sized + Send {
 /// present on the request — e.g. when calling [`crate::routing::CompiledRouter::handle_request`]
 /// directly rather than through [`crate::server::Server`], which always sets it
 /// from `Server::max_body_size`.
-pub(crate) const DEFAULT_MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
+///
+/// 2 MiB, matching Axum's `DefaultBodyLimit` default exactly (Axum: "for
+/// security reasons, `Bytes` will, by default, not accept bodies larger than
+/// 2MB"). Override per-deployment via [`crate::server::Server::max_body_size`].
+pub(crate) const DEFAULT_MAX_BODY_SIZE: usize = 2 * 1024 * 1024;
 
 /// Internal: the configured maximum request-body size, threaded through request
 /// extensions (by the connection layer) so body-buffering extractors can enforce
@@ -67,6 +82,75 @@ pub(crate) fn max_body_size(extensions: &hyper::http::Extensions) -> usize {
         .get::<MaxBodySize>()
         .map_or(DEFAULT_MAX_BODY_SIZE, |m| m.0)
 }
+
+/// Overrides the request-body size limit enforced by the `Bytes`/`String`/
+/// `Json`/`Form` extractors, for a specific set of routes. Mirrors
+/// `axum::extract::DefaultBodyLimit`.
+///
+/// # Applying it
+///
+/// Axum applies this as a `tower::Layer`: `.layer(DefaultBodyLimit::max(n))`.
+/// Tachyon's body-size check is a plain extension read rather than a
+/// byte-buffering Tower layer (buffering happens lazily, only when an
+/// extractor that needs the body actually runs) — bridging this through
+/// `.layer()` would buffer the body under the *old* limit before the layer
+/// ever got a chance to install the new one, silently defeating the override.
+/// Apply it the native way instead, via [`DefaultBodyLimit::into_middleware`]
+/// and [`crate::routing::Router::hoop`]/[`crate::routing::MethodRouter::hoop`]:
+///
+/// ```rust,no_run
+/// use tachyon_web::extract::DefaultBodyLimit;
+/// use tachyon_web::{Router, get};
+///
+/// async fn upload() -> &'static str { "ok" }
+///
+/// let _app: Router<()> = Router::new()
+///     .route("/upload", get(upload))
+///     .hoop(DefaultBodyLimit::max(50 * 1024 * 1024).into_middleware());
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct DefaultBodyLimit {
+    /// `None` means disabled (`usize::MAX`).
+    limit: Option<usize>,
+}
+
+impl DefaultBodyLimit {
+    /// Sets the maximum accepted request-body size, in bytes, for the routes
+    /// this is applied to.
+    #[must_use]
+    pub const fn max(limit: usize) -> Self {
+        Self { limit: Some(limit) }
+    }
+
+    /// Disables the body-size limit entirely for the routes this is applied
+    /// to. Matches `axum::extract::DefaultBodyLimit::disable`.
+    #[must_use]
+    pub const fn disable() -> Self {
+        Self { limit: None }
+    }
+
+    /// Turns this into native middleware, for use with `.hoop()`/`.hoop_at()`.
+    pub fn into_middleware<S>(
+        self,
+    ) -> impl Fn(hyper::Request<Body>, crate::routing::middleware::Next<S>) -> BoxedResponseFuture
+    + Clone
+    + Send
+    + Sync
+    + 'static
+    where
+        S: Send + Sync + 'static,
+    {
+        let limit = self.limit.unwrap_or(usize::MAX);
+        move |mut req: hyper::Request<Body>, next: crate::routing::middleware::Next<S>| {
+            let _ = req.extensions_mut().insert(MaxBodySize(limit));
+            Box::pin(next.run(req)) as BoxedResponseFuture
+        }
+    }
+}
+
+/// A boxed future resolving to an HTTP response, used by
+/// [`DefaultBodyLimit::into_middleware`]'s returned closure.
+type BoxedResponseFuture = std::pin::Pin<Box<dyn Future<Output = hyper::Response<Body>> + Send>>;
 
 /// Helper trait to obtain sub-state from app state.
 pub trait FromRef<S> {
@@ -696,6 +780,23 @@ where
     }
 }
 
+/// Extracts the raw, un-deserialized query string (`None` if the request has
+/// none), matching `axum::extract::RawQuery`. Infallible — unlike [`Query`],
+/// this never rejects, since it does no parsing at all.
+#[derive(Debug, Clone)]
+pub struct RawQuery(pub Option<String>);
+
+impl<S> FromRequestParts<S> for RawQuery {
+    type Rejection = std::convert::Infallible;
+
+    fn from_request_parts(
+        parts: &mut hyper::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(parts.uri.query().map(str::to_string)))
+    }
+}
+
 /// Returns `true` if `content_type` denotes a JSON media type, matching Axum's check:
 /// the type must be `application` and the subtype must be `json` or end in `+json`
 /// (e.g. `application/json`, `application/json; charset=utf-8`, `application/vnd.api+json`).
@@ -1072,6 +1173,42 @@ impl<S> FromRequestParts<S> for OriginalUri {
     }
 }
 
+/// Extractor for the matched route pattern (e.g. `/users/{id}`), as registered
+/// via `Router::route`, rather than the literal request path (`/users/1`).
+///
+/// Matches `axum::extract::MatchedPath` — commonly used to label metrics/traces
+/// by route template instead of by concrete path (which would otherwise create
+/// one time series per distinct resource ID). Only available for requests that
+/// matched a registered route; unmatched requests (404s) have no `MatchedPath`.
+#[derive(Debug, Clone)]
+pub struct MatchedPath(pub(crate) std::sync::Arc<str>);
+
+impl MatchedPath {
+    /// The matched route pattern, e.g. `/users/{id}`.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<S> FromRequestParts<S> for MatchedPath {
+    type Rejection = Error;
+
+    fn from_request_parts(
+        parts: &mut hyper::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<Self>()
+            .cloned()
+            .ok_or_else(|| Error::Rejection {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: "No matched path found in request extensions".to_string(),
+            })
+    }
+}
+
 /// Extractor for network connection info.
 #[derive(Debug, Clone, Copy)]
 pub struct ConnectInfo<T>(pub T);
@@ -1129,12 +1266,14 @@ macro_rules! impl_from_request_via_parts {
     };
 }
 
+impl_from_request_via_parts!(RawQuery);
 impl_from_request_via_parts!(HeaderMap);
 impl_from_request_via_parts!(Method);
 impl_from_request_via_parts!(Uri);
 impl_from_request_via_parts!(Cookies);
 impl_from_request_via_parts!(Host);
 impl_from_request_via_parts!(OriginalUri);
+impl_from_request_via_parts!(MatchedPath);
 
 #[cfg(test)]
 mod tests {

@@ -31,6 +31,14 @@
 //!
 //! let _app: Router<()> = Router::new().route("/ws", get(handler));
 //! ```
+//!
+//! # Cross-site WebSocket hijacking (CSWSH)
+//!
+//! For endpoints that authenticate via cookies/session state, set an `Origin`
+//! allow-list — either per-route with [`WebSocketUpgrade::allowed_origins`], or
+//! once for every WS route in the app with
+//! [`crate::routing::Router::ws_allowed_origins`]. See
+//! [`WebSocketUpgrade::allowed_origins`] for why this isn't on by default.
 
 use crate::http::error::Error;
 use crate::http::response::Body;
@@ -176,6 +184,14 @@ impl<F> WebSocketUpgrade<F> {
     ///
     /// A request with no `Origin` header at all is rejected once this is set, since
     /// legitimate browser WebSocket clients always send one.
+    ///
+    /// If every WebSocket route in the app should be protected the same way, prefer
+    /// setting the allow-list **once** for the whole router with
+    /// [`crate::routing::Router::ws_allowed_origins`] instead of calling this method
+    /// on every handler — that way a new WS route added later is covered
+    /// automatically instead of silently defaulting to "no origin check" until
+    /// someone remembers to add it here. A call to this method always overrides the
+    /// router-wide default for that one route.
     pub fn allowed_origins<I>(mut self, origins: I) -> Self
     where
         I: IntoIterator,
@@ -391,6 +407,15 @@ impl WebSocketUpgrade<DefaultOnFailedUpgrade> {
 
         let origin = parts.headers.get(header::ORIGIN).cloned();
 
+        // Seed the allow-list from the router-wide default configured via
+        // `Router::ws_allowed_origins`, if any — a later `.allowed_origins(...)`
+        // call on the returned value (done by the handler, after this point)
+        // overwrites this, so a per-route override always wins.
+        let allowed_origins = parts
+            .extensions
+            .get::<WsAllowedOrigins>()
+            .map(|policy| policy.0.iter().cloned().collect());
+
         Ok(Self {
             config: WebSocketConfig::default(),
             protocol: None,
@@ -399,10 +424,18 @@ impl WebSocketUpgrade<DefaultOnFailedUpgrade> {
             on_failed_upgrade: DefaultOnFailedUpgrade,
             sec_websocket_protocol,
             origin,
-            allowed_origins: None,
+            allowed_origins,
         })
     }
 }
+
+/// App-wide default `Origin` allow-list configured via
+/// [`crate::routing::Router::ws_allowed_origins`], threaded through request
+/// extensions by [`crate::routing::CompiledRouter::handle_request`] so every
+/// [`WebSocketUpgrade`] can enforce it without each route having to call
+/// [`WebSocketUpgrade::allowed_origins`] individually.
+#[derive(Debug, Clone)]
+pub(crate) struct WsAllowedOrigins(pub(crate) std::sync::Arc<[Cow<'static, str>]>);
 
 /// An established WebSocket connection.
 ///
@@ -487,5 +520,90 @@ impl WebSocket {
             sink.sink_map_err(|e| Error::Internal(e.to_string())),
             stream.map(|r| r.map_err(|e| Error::Internal(e.to_string()))),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use hyper::Request;
+    use std::sync::Arc;
+
+    /// Builds a well-formed WebSocket-upgrade `Parts`, with a placeholder
+    /// `OnUpgrade` (this never drives a real upgrade in these tests, it only
+    /// needs to satisfy `WebSocketUpgrade::from_request_parts`'s extraction).
+    fn make_ws_parts() -> Parts {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/ws")
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(())
+            .unwrap();
+        let on_upgrade = hyper::upgrade::on(&mut req);
+        let (mut parts, ()) = req.into_parts();
+        let _ = parts.extensions.insert(on_upgrade);
+        parts
+    }
+
+    #[test]
+    fn router_wide_origin_policy_is_enforced_with_no_per_route_override() {
+        let mut parts = make_ws_parts();
+        let _ = parts.extensions.insert(WsAllowedOrigins(Arc::from([
+            Cow::Borrowed("https://good.example"),
+        ])));
+        let _ = parts.headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+
+        let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap();
+        assert!(!upgrade.origin_allowed());
+    }
+
+    #[test]
+    fn router_wide_origin_policy_allows_a_matching_origin() {
+        let mut parts = make_ws_parts();
+        let _ = parts.extensions.insert(WsAllowedOrigins(Arc::from([
+            Cow::Borrowed("https://good.example"),
+        ])));
+        let _ = parts.headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://good.example"),
+        );
+
+        let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap();
+        assert!(upgrade.origin_allowed());
+    }
+
+    #[test]
+    fn per_route_override_wins_over_router_wide_policy() {
+        let mut parts = make_ws_parts();
+        let _ = parts.extensions.insert(WsAllowedOrigins(Arc::from([
+            Cow::Borrowed("https://router-wide.example"),
+        ])));
+        let _ = parts.headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://per-route.example"),
+        );
+
+        let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &())
+            .unwrap()
+            .allowed_origins(["https://per-route.example"]);
+        assert!(upgrade.origin_allowed());
+    }
+
+    #[test]
+    fn no_policy_configured_allows_any_origin() {
+        let mut parts = make_ws_parts();
+        let _ = parts.headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://anything.example"),
+        );
+        let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap();
+        assert!(upgrade.origin_allowed());
     }
 }

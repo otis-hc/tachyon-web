@@ -131,17 +131,20 @@ pub mod ws;
 
 pub use http::error::{Error, Result};
 pub use http::response;
-pub use http::response::{Html, IntoResponse, IntoResponseParts, Redirect, ResponseParts};
+pub use http::response::{
+    AppendHeaders, Html, IntoResponse, IntoResponseParts, Redirect, ResponseParts,
+};
 pub use routing::extract;
 pub use routing::extract::{
     ConnectInfo, Cookies, Extension, Form, FromRef, FromRequest, FromRequestParts, Host, Json,
-    OriginalUri, Path, Query, State,
+    OriginalUri, Path, Query, RawQuery, State,
 };
 pub use routing::handler::{BoxedFuture, BoxedHandler, Handler};
 pub use routing::middleware::{MiddlewarePosition, Next};
 pub use routing::static_dir::ServeDir;
 pub use routing::{
-    MethodRouter, Router, RouterError, delete, get, head, options, patch, post, put, trace,
+    MethodRouter, Router, RouterError, any, connect, delete, get, head, options, patch, post,
+    put, trace,
 };
 #[cfg(feature = "tls")]
 pub use server::{HttpsServer, RustlsConfig, bind_rustls};

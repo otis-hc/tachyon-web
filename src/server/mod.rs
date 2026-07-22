@@ -175,7 +175,8 @@ where
 #[derive(Debug)]
 pub struct Server<S> {
     pub(crate) router: CompiledRouter<S>,
-    /// Maximum permitted request body size in bytes (default: 10 MiB).
+    /// Maximum permitted request body size in bytes (default: 2 MiB, matching
+    /// Axum's `DefaultBodyLimit` default).
     pub max_body_size: usize,
     /// Maximum number of concurrent active TCP connections **per worker thread**.
     ///
@@ -215,8 +216,8 @@ impl Server<()> {
         let compiled = router.compile().expect("Router compilation failed");
         Self {
             router: compiled,
-            max_body_size: 10 * 1024 * 1024, // 10 MiB
-            max_connections: 10000,          // 10,000 max concurrent connections
+            max_body_size: 2 * 1024 * 1024, // 2 MiB (matches Axum's `DefaultBodyLimit` default)
+            max_connections: 10000,        // 10,000 max concurrent connections
             #[cfg(feature = "tls")]
             custom_crypto_provider: None,
         }
@@ -230,7 +231,8 @@ where
     /// Overrides the maximum request body size (in bytes).
     ///
     /// Requests whose body exceeds this limit are rejected with `413 Content Too Large`
-    /// before the body bytes are fully buffered. The default is **10 MiB**.
+    /// before the body bytes are fully buffered. The default is **2 MiB**, matching
+    /// Axum's `DefaultBodyLimit` default.
     ///
     /// # Example
     /// ```rust,no_run
@@ -1027,6 +1029,7 @@ impl HttpsServer {
     /// Returns an error if compiling the router or running the server fails.
     pub async fn serve(self, router: crate::routing::Router<()>) -> Result<(), std::io::Error> {
         let server = Server::new(router);
+        #[cfg_attr(not(feature = "http3"), allow(unused_mut))]
         let mut rustls_config = (*self.config.server_config).clone();
 
         #[cfg(feature = "http3")]

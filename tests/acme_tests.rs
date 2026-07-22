@@ -149,7 +149,7 @@ async fn test_router_intercepts_acme_challenge() {
     let auth = "router-intercept-auth".to_string();
     register_challenge(token.clone(), auth.clone());
 
-    let router = Router::new().with_state(());
+    let router = Router::new().with_state::<()>(());
 
     let req = Request::builder()
         .uri(format!(
@@ -186,7 +186,7 @@ async fn test_router_intercepts_acme_challenge() {
 
 #[tokio::test]
 async fn test_router_challenge_not_registered_falls_through_to_404() {
-    let router = Router::new().with_state(());
+    let router = Router::new().with_state::<()>(());
 
     let req = Request::builder()
         .uri("http://localhost/.well-known/acme-challenge/unregistered-token")
@@ -210,7 +210,7 @@ async fn test_router_normal_routes_not_affected_by_acme() {
         "index"
     }
 
-    let router = Router::new().route("/", get(index)).with_state(());
+    let router = Router::new().route("/", get(index)).with_state::<()>(());
 
     let req = Request::builder()
         .uri("http://localhost/")
@@ -237,7 +237,7 @@ async fn test_acme_challenge_served_over_http() {
         "ok"
     }
 
-    let app = Router::new().route("/ping", get(dummy)).with_state(());
+    let app = Router::new().route("/ping", get(dummy)).with_state::<()>(());
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -433,8 +433,8 @@ fn test_acme_error_from_io() {
 
 #[test]
 fn test_acme_error_from_json() {
-    let mut bad_json = b"{{invalid}}".to_vec();
-    let json_err = simd_json::from_slice::<simd_json::OwnedValue>(&mut bad_json).unwrap_err();
+    let bad_json = b"{{invalid}}";
+    let json_err = serde_json::from_slice::<serde_json::Value>(bad_json).unwrap_err();
     let acme_err: AcmeError = json_err.into();
     assert!(acme_err.to_string().contains("JSON error"));
 }
@@ -444,7 +444,7 @@ fn test_acme_error_from_json() {
 #[tokio::test]
 async fn test_challenge_empty_token_not_served() {
     // An empty token after stripping the prefix should not match a registered challenge.
-    let router = Router::new().with_state(());
+    let router = Router::new().with_state::<()>(());
 
     let req = Request::builder()
         .uri("http://localhost/.well-known/acme-challenge/")
@@ -467,7 +467,7 @@ async fn test_challenge_path_prefix_not_intercepted_as_challenge() {
     }
     let router = Router::new()
         .route("/.well-known/acme-challenge/custom", get(custom))
-        .with_state(());
+        .with_state::<()>(());
 
     // Register a different token to ensure it doesn't collide.
     register_challenge("other-token".to_string(), "other-auth".to_string());

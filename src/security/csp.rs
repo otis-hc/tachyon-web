@@ -2,29 +2,95 @@ use aws_lc_rs::digest;
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use bytes::{BufMut, Bytes, BytesMut};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Process-local counter mixed into the (never-expected-to-run) CSPRNG-failure
+/// fallback path in [`CspManager::inject_dynamic_nonce`]. Module-level so the
+/// `static` declaration doesn't land after other statements in that function.
+static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // ─── Custom, zero-allocation tag parser ──────────────────────────────────────
+//
+// This is deliberately *not* a general HTML tokenizer — it recognizes exactly
+// enough structure to locate `<script`/`<style` start tags for CSP hashing and
+// nonce injection, and nothing else, so it stays a single linear (O(n),
+// zero-allocation) pass over the document. See `find_tag_close` below for the
+// one piece of real tag-boundary parsing this does need to get right.
 
+/// Finds the next real (i.e. not inside an HTML comment) `<script` or
+/// `<style` start-tag opener in `html`, beginning the search at byte offset
+/// `start`.
+///
+/// Tag names are matched **case-insensitively** — HTML tag names are ASCII
+/// case-insensitive, so `<SCRIPT>`/`<Script>` are exactly as live as
+/// `<script>` and must be treated identically. `<!-- ... -->` comment bodies
+/// are skipped over entirely so a `<script`/`<style` substring inside
+/// commented-out markup is never mistaken for a live tag (and never
+/// needlessly hashed/nonce-injected).
+///
+/// Returns `(tag_start, tag_end, pattern_id)`, where `tag_end` is the offset
+/// just past the tag name (`<script`/`<style`, before any attributes) and
+/// `pattern_id` is `0` for `script`, `1` for `style`.
 #[inline]
 fn find_next_tag(html: &[u8], start: usize) -> Option<(usize, usize, usize)> {
     let mut i = start;
     let len = html.len();
     while i < len {
         if html[i] == b'<' {
+            if html[i..].starts_with(b"<!--") {
+                // Skip past the comment body so anything inside it (including a
+                // literal `<script`/`<style`) is never treated as a live tag.
+                i = html[i + 4..]
+                    .windows(3)
+                    .position(|w| w == b"-->")
+                    .map_or(len, |p| i + 4 + p + 3);
+                continue;
+            }
             if i + 7 <= len
-                && &html[i..i + 7] == b"<script"
+                && html[i + 1..i + 7].eq_ignore_ascii_case(b"script")
                 && (i + 7 == len
                     || matches!(html[i + 7], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'))
             {
                 return Some((i, i + 7, 0));
             }
             if i + 6 <= len
-                && &html[i..i + 6] == b"<style"
+                && html[i + 1..i + 6].eq_ignore_ascii_case(b"style")
                 && (i + 6 == len
                     || matches!(html[i + 6], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'))
             {
                 return Some((i, i + 6, 1));
             }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds the `>` that closes a start tag's opening `<tag ...>`, starting the
+/// search right after the tag name at `start`.
+///
+/// This is quote-aware: a `>` inside a single- or double-quoted attribute
+/// value (e.g. `<script data-config="a>b">`) is legal, unescaped HTML and
+/// must **not** be mistaken for the tag's real closing `>` — doing so would
+/// misplace `content_start` in [`CspManager::compute_static_csp_header`] and
+/// hash the wrong byte range, silently breaking the CSP for a perfectly valid
+/// inline script. Still a single linear pass, no allocation.
+///
+/// Returns `None` if the tag is never closed before the end of the document.
+#[inline]
+fn find_tag_close(html: &[u8], start: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < html.len() {
+        let b = html[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
         }
         i += 1;
     }
@@ -325,15 +391,10 @@ impl CspManager {
 
         let mut cursor = 0usize;
         while let Some((tag_start, tag_end, pattern_id)) = find_next_tag(html_bytes, cursor) {
-            let mut end_tag_idx = tag_end;
-
-            // Find the closing `>` of the opening tag (skips attributes).
-            while end_tag_idx < html_bytes.len() && html_bytes[end_tag_idx] != b'>' {
-                end_tag_idx += 1;
-            }
-            if end_tag_idx >= html_bytes.len() {
+            // Find the closing `>` of the opening tag (skips attributes, quote-aware).
+            let Some(end_tag_idx) = find_tag_close(html_bytes, tag_end) else {
                 break;
-            }
+            };
             let content_start = end_tag_idx + 1;
 
             let is_script = pattern_id == 0;
@@ -423,12 +484,10 @@ impl CspManager {
             // this is a best-effort degradation, not a claim of cryptographic
             // strength; the CSPRNG failure itself is the real problem being surfaced
             // above.
-            static FALLBACK_COUNTER: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
-            let counter = FALLBACK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let counter = FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos() as u64);
+                .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
             let mut state = now ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             for chunk in nonce_bytes.chunks_mut(8) {
                 // SplitMix64-style avalanche so every output byte depends on all
@@ -481,6 +540,29 @@ mod tests {
 
     fn base_csp() -> CspManager {
         CspManager::new()
+    }
+
+    // ── low-level scanner behavior ─────────────────────────────────────────────
+
+    #[test]
+    fn test_find_next_tag_rejects_word_boundary_false_positive() {
+        // `<scripts>` is a made-up tag name, not `<script` + attributes.
+        let html = b"<scripts>not a real script tag</scripts>";
+        assert_eq!(find_next_tag(html, 0), None);
+    }
+
+    #[test]
+    fn test_find_tag_close_unterminated_quote() {
+        // A `>` inside an attribute value whose quote is never closed: there is no
+        // real tag-closing `>` to find before EOF.
+        let html = b"<script data-x=\"never closed";
+        assert_eq!(find_tag_close(html, 7), None);
+    }
+
+    #[test]
+    fn test_find_tag_close_no_attributes() {
+        let html = b"<script>x</script>";
+        assert_eq!(find_tag_close(html, 7), Some(7));
     }
 
     // ── static hash computation ────────────────────────────────────────────────
@@ -536,6 +618,64 @@ mod tests {
         // Count occurrences of 'sha512-
         let count = header.matches("'sha512-").count();
         assert_eq!(count, 2, "expected 2 hashes, got: {header}");
+    }
+
+    #[test]
+    fn test_quoted_gt_in_attribute_does_not_confuse_tag_boundary() {
+        // A literal `>` inside a quoted attribute value is legal, unescaped HTML —
+        // the real opening tag ends at the *second* `>`, not the first.
+        let html = b"<html><script data-config=\"a>b\">console.log(1)</script></html>";
+        let header = base_csp().compute_static_csp_header(html);
+        assert!(header.contains("script-src 'sha512-"), "header: {header}");
+        assert!(
+            !header.contains("script-src 'none'"),
+            "script-src must not be 'none': {header}"
+        );
+    }
+
+    #[test]
+    fn test_single_quoted_gt_in_attribute() {
+        let html = b"<html><style data-x='a>b'>body{color:red}</style></html>";
+        let header = base_csp().compute_static_csp_header(html);
+        assert!(header.contains("style-src 'sha512-"), "header: {header}");
+    }
+
+    #[test]
+    fn test_uppercase_tags_are_recognized() {
+        let html = b"<html><SCRIPT>var x = 1;</SCRIPT></html>";
+        let header = base_csp().compute_static_csp_header(html);
+        assert!(header.contains("script-src 'sha512-"), "header: {header}");
+    }
+
+    #[test]
+    fn test_mixed_case_tags_are_recognized() {
+        let html = b"<html><Style>body{}</Style></html>";
+        let header = base_csp().compute_static_csp_header(html);
+        assert!(header.contains("style-src 'sha512-"), "header: {header}");
+    }
+
+    #[test]
+    fn test_commented_out_script_is_not_hashed() {
+        // A `<script>` inside an HTML comment is dead markup — it must not be
+        // treated as a live tag (and must not produce a hash).
+        let html = b"<html><!-- <script>evil()</script> --></html>";
+        let header = base_csp().compute_static_csp_header(html);
+        assert!(header.contains("script-src 'none'"), "header: {header}");
+    }
+
+    #[test]
+    fn test_real_script_after_comment_still_found() {
+        let html = b"<html><!-- <script>dead()</script> --><script>alive()</script></html>";
+        let header = base_csp().compute_static_csp_header(html);
+        let count = header.matches("'sha512-").count();
+        assert_eq!(count, 1, "expected exactly 1 hash, got: {header}");
+    }
+
+    #[test]
+    fn test_unterminated_comment_does_not_hang() {
+        let html = b"<html><!-- <script>dead()</script>";
+        let header = base_csp().compute_static_csp_header(html);
+        assert!(header.contains("script-src 'none'"), "header: {header}");
     }
 
     #[test]

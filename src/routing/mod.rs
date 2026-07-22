@@ -37,7 +37,12 @@ const IDX_OPTIONS: usize = 4;
 const IDX_HEAD: usize = 5;
 const IDX_PATCH: usize = 6;
 const IDX_TRACE: usize = 7;
-const METHOD_COUNT: usize = 8;
+const IDX_CONNECT: usize = 8;
+const METHOD_COUNT: usize = 9;
+
+const METHOD_NAMES: [&str; METHOD_COUNT] = [
+    "GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE", "CONNECT",
+];
 
 #[inline]
 const fn method_index(m: &Method) -> Option<usize> {
@@ -50,6 +55,7 @@ const fn method_index(m: &Method) -> Option<usize> {
         Method::HEAD => Some(IDX_HEAD),
         Method::PATCH => Some(IDX_PATCH),
         Method::TRACE => Some(IDX_TRACE),
+        Method::CONNECT => Some(IDX_CONNECT),
         _ => None,
     }
 }
@@ -65,18 +71,28 @@ pub struct MethodRouter<S> {
     /// is a refcount bump, avoiding a fresh heap allocation for every param name
     /// on every request (the names are fixed once the route is compiled).
     param_names: Arc<[Arc<str>]>,
+    /// The compiled route pattern this handler is registered under (e.g.
+    /// `/users/{id}`), populated by `Router::compile()`. Exposed to handlers via
+    /// the [`crate::routing::extract::MatchedPath`] extractor, matching Axum.
+    matched_path: Arc<str>,
+    /// When this route was reached through one or more `Router::nest()` calls,
+    /// the accumulated prefix to strip from the request `Uri` before dispatch —
+    /// matching Axum's nested-router URI rewriting (see `Router::nest`).
+    nest_prefix: Option<Arc<str>>,
 }
 
 impl<S> std::fmt::Debug for MethodRouter<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let methods = [
-            "GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE",
+            "GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE", "CONNECT",
         ];
         let mut dbg = f.debug_struct("MethodRouter");
         for (i, name) in methods.iter().enumerate() {
             let _ = dbg.field(name, &self.handlers[i].is_some());
         }
         let _ = dbg.field("param_names", &self.param_names);
+        let _ = dbg.field("matched_path", &self.matched_path);
+        let _ = dbg.field("nest_prefix", &self.nest_prefix);
         dbg.finish()
     }
 }
@@ -98,8 +114,10 @@ where
     #[must_use]
     pub fn new() -> Self {
         Self {
-            handlers: [None, None, None, None, None, None, None, None],
+            handlers: [None, None, None, None, None, None, None, None, None],
             param_names: Arc::from([]),
+            matched_path: Arc::from(""),
+            nest_prefix: None,
         }
     }
 
@@ -186,17 +204,23 @@ where
     {
         self.set(IDX_TRACE, handler)
     }
+    /// Add a handler for HTTP CONNECT requests.
+    #[must_use]
+    pub fn connect<H, T>(self, handler: H) -> Self
+    where
+        H: Handler<T, S>,
+        T: 'static,
+    {
+        self.set(IDX_CONNECT, handler)
+    }
 
     /// Returns the `Allow` header value listing all registered HTTP methods.
     ///
     /// Builds the string with a single pre-sized allocation and avoids
     /// an intermediate `Vec` — called only on 405 responses.
     fn allow_header(&self) -> String {
-        const NAMES: [&str; METHOD_COUNT] = [
-            "GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE",
-        ];
         let mut out = String::with_capacity(48);
-        for (i, name) in NAMES.iter().enumerate() {
+        for (i, name) in METHOD_NAMES.iter().enumerate() {
             if self.handlers[i].is_some() {
                 if !out.is_empty() {
                     out.push_str(", ");
@@ -205,6 +229,37 @@ where
             }
         }
         out
+    }
+
+    /// Merges `other`'s method handlers into `self`, matching Axum's
+    /// `Router::route` semantics where registering the same path twice with
+    /// non-overlapping methods combines into a single route — e.g.
+    /// `.route("/x", get(a)).route("/x", post(b))` yields one route that
+    /// answers both `GET` and `POST` on `/x`, rather than tachyon-web's
+    /// previous behavior of rejecting *any* repeated path outright.
+    ///
+    /// # Errors
+    /// Returns [`RouterError::MethodOverlap`] if `other` defines a method
+    /// already present in `self` — matching Axum, which panics with
+    /// "Overlapping method route" for the same situation.
+    fn merge(mut self, mut other: Self, path: &str) -> Result<Self, RouterError> {
+        for (i, (mine, theirs)) in self
+            .handlers
+            .iter_mut()
+            .zip(other.handlers.iter_mut())
+            .enumerate()
+        {
+            if let Some(handler) = theirs.take() {
+                if mine.is_some() {
+                    return Err(RouterError::MethodOverlap {
+                        method: METHOD_NAMES[i],
+                        path: path.to_string(),
+                    });
+                }
+                *mine = Some(handler);
+            }
+        }
+        Ok(self)
     }
 
     /// Apply a middleware handler to all endpoints registered in this `MethodRouter`.
@@ -271,7 +326,7 @@ where
         S: Clone + Send + Sync + 'static,
     {
         let mut new_handlers: [Option<middleware::MethodHandler<S2>>; METHOD_COUNT] =
-            [None, None, None, None, None, None, None, None];
+            [None, None, None, None, None, None, None, None, None];
         for (i, opt_handler) in self.handlers.iter().enumerate() {
             if let Some(handler) = opt_handler {
                 let mut compiled_h = handler.clone();
@@ -286,6 +341,8 @@ where
         MethodRouter {
             handlers: new_handlers,
             param_names: self.param_names,
+            matched_path: self.matched_path,
+            nest_prefix: self.nest_prefix,
         }
     }
 }
@@ -372,6 +429,37 @@ where
     MethodRouter::new().trace(handler)
 }
 
+/// Helper to construct a CONNECT-only route.
+pub fn connect<H, T, S>(handler: H) -> MethodRouter<S>
+where
+    H: Handler<T, S>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    MethodRouter::new().connect(handler)
+}
+
+/// Helper to construct a route that dispatches to `handler` for **every** HTTP
+/// method (`GET`, `POST`, `PUT`, `DELETE`, `OPTIONS`, `HEAD`, `PATCH`, `TRACE`,
+/// `CONNECT`). Matches `axum::routing::any`.
+pub fn any<H, T, S>(handler: H) -> MethodRouter<S>
+where
+    H: Handler<T, S>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    MethodRouter::new()
+        .get(handler.clone())
+        .post(handler.clone())
+        .put(handler.clone())
+        .delete(handler.clone())
+        .options(handler.clone())
+        .head(handler.clone())
+        .patch(handler.clone())
+        .trace(handler.clone())
+        .connect(handler)
+}
+
 // ─── Router ──────────────────────────────────────────────────────────────────
 
 /// Axum-like routing table using `matchit` under the hood.
@@ -381,6 +469,18 @@ pub struct Router<S = ()> {
     fallback: Option<BoxedHandler<S>>,
     method_not_allowed_fallback: Option<BoxedHandler<S>>,
     state: Option<Arc<S>>,
+    #[cfg(feature = "ws")]
+    ws_allowed_origins: Option<Arc<[std::borrow::Cow<'static, str>]>>,
+    /// Lazily populated the first time this exact `Router` is driven as a
+    /// `tower::Service` (see the `impl Service<...> for Router<S>` below) —
+    /// lets `Router` be used as a drop-in `tower::Service`/`.oneshot()`
+    /// target exactly like `axum::Router`, with no separate `.compile()`
+    /// call the caller has to remember, while still only ever building the
+    /// `matchit` tree once rather than per request. Reset to `None` by every
+    /// route-table-mutating builder method, so building/serving/mutating
+    /// out of order can't silently dispatch against a stale tree.
+    #[cfg(feature = "tower")]
+    compiled: Option<CompiledRouter<S>>,
 }
 
 impl<S> std::fmt::Debug for Router<S> {
@@ -439,15 +539,7 @@ where
     H: Handler<tower_compat::TowerServiceMarker, S>,
     S: Clone + Send + Sync + 'static,
 {
-    MethodRouter::new()
-        .get(handler.clone())
-        .post(handler.clone())
-        .put(handler.clone())
-        .delete(handler.clone())
-        .options(handler.clone())
-        .head(handler.clone())
-        .patch(handler.clone())
-        .trace(handler)
+    any(handler)
 }
 
 impl<S> Router<S>
@@ -462,12 +554,58 @@ where
             fallback: None,
             method_not_allowed_fallback: None,
             state: None,
+            #[cfg(feature = "ws")]
+            ws_allowed_origins: None,
+            #[cfg(feature = "tower")]
+            compiled: None,
         }
     }
 
-    /// Set the application state for this router.
+    /// Configure a single, app-wide `Origin` allow-list applied to **every**
+    /// [`crate::ws::WebSocketUpgrade`] handled by this router — closing
+    /// cross-site WebSocket hijacking (CSWSH) for the whole app in one call,
+    /// instead of relying on each handler remembering to call
+    /// [`WebSocketUpgrade::allowed_origins`](crate::ws::WebSocketUpgrade::allowed_origins)
+    /// individually (easy to forget on just one of several WS routes in a
+    /// larger app).
+    ///
+    /// A route that calls `WebSocketUpgrade::allowed_origins(...)` itself
+    /// always overrides this app-wide default for that one route — this only
+    /// sets the fallback used by routes that don't configure their own.
+    ///
+    /// Requests without a matching `Origin` header are rejected with `403
+    /// Forbidden`, matching `WebSocketUpgrade::allowed_origins`'s semantics.
+    /// Requires the `ws` feature.
+    #[cfg(feature = "ws")]
     #[must_use]
-    pub fn with_state(self, state: S) -> Router<()> {
+    pub fn ws_allowed_origins<I>(mut self, origins: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<std::borrow::Cow<'static, str>>,
+    {
+        self.ws_allowed_origins = Some(origins.into_iter().map(Into::into).collect());
+        #[cfg(feature = "tower")]
+        {
+            self.compiled = None;
+        }
+        self
+    }
+
+    /// Set the application state for this router, transitioning it to
+    /// another (typically `()`) state type — matching Axum's
+    /// `Router<S>::with_state<S2>(self, state: S) -> Router<S2>` signature.
+    ///
+    /// `S2` is almost always inferred as `()` since a fully-stated router is
+    /// normally handed straight to a `Server`, but leaving it generic (rather
+    /// than hardcoding `Router<()>`) matches Axum's nested-router pattern,
+    /// where an inner router's state is supplied by an outer router before
+    /// the two are merged/nested and the outer router still has its own,
+    /// different state type to resolve later.
+    #[must_use]
+    pub fn with_state<S2>(self, state: S) -> Router<S2>
+    where
+        S2: Clone + Send + Sync + 'static,
+    {
         let state_arc = Arc::new(state);
 
         let new_routes = self
@@ -476,7 +614,7 @@ where
             .map(|(path, method_router)| (path, method_router.with_state(&state_arc)))
             .collect();
 
-        let rebind = |handler: BoxedHandler<S>| -> BoxedHandler<()> {
+        let rebind = |handler: BoxedHandler<S>| -> BoxedHandler<S2> {
             let state_arc = state_arc.clone();
             Arc::new(move |req, _parent_state| handler(req, state_arc.clone()))
         };
@@ -488,17 +626,51 @@ where
             fallback: new_fallback,
             method_not_allowed_fallback: new_method_not_allowed_fallback,
             state: None,
+            #[cfg(feature = "ws")]
+            ws_allowed_origins: self.ws_allowed_origins,
+            #[cfg(feature = "tower")]
+            compiled: None,
+        }
+    }
+
+    /// Inserts `method_router` at `path`, merging it into an already-registered
+    /// `MethodRouter` for the same path (combining non-overlapping methods
+    /// into one route) rather than always appending a new entry.
+    ///
+    /// # Panics
+    /// Panics if `method_router` defines an HTTP method already registered
+    /// for `path` — matching Axum's `Router::route`, which panics with
+    /// "Overlapping method route" in the same situation. This is a
+    /// deliberate, direct port of that panic-on-programmer-error behavior
+    /// (a route conflict is a build-time bug, not a runtime condition to
+    /// recover from), not an oversight.
+    #[allow(clippy::panic)]
+    fn push_or_merge_route(&mut self, path: String, method_router: MethodRouter<S>) {
+        #[cfg(feature = "tower")]
+        {
+            self.compiled = None;
+        }
+        if let Some(pos) = self.routes.iter().position(|(p, _)| *p == path) {
+            let (_, existing) = self.routes.remove(pos);
+            let merged = existing
+                .merge(method_router, &path)
+                .unwrap_or_else(|e| panic!("{e}"));
+            self.routes.insert(pos, (path, merged));
+        } else {
+            self.routes.push((path, method_router));
         }
     }
 
     /// Add a route to the router.
     ///
-    /// If the same path is registered twice, the second registration wins
-    /// (it replaces the first during `compile()`).
+    /// Registering the same path more than once merges the method routers —
+    /// e.g. `.route("/x", get(a)).route("/x", post(b))` yields one route that
+    /// answers both `GET` and `POST` — matching Axum. Registering the *same*
+    /// method for the same path twice panics, also matching Axum.
     #[must_use]
     pub fn route(mut self, path: &str, method_router: MethodRouter<S>) -> Self {
         let normalized = normalize_route_pattern(path);
-        self.routes.push((normalized, method_router));
+        self.push_or_merge_route(normalized, method_router);
         self
     }
 
@@ -511,6 +683,12 @@ where
 
     /// Serve an entire directory as static files — the simplest, Nginx-like API.
     ///
+    /// Do not point `dir_path` at a directory that can ever contain files an
+    /// untrusted user chose the bytes of (e.g. an upload folder mixed into the
+    /// served tree) — see [`static_dir::ServeDir`]'s docs for why (in short: a
+    /// user-supplied `.svg` served this way can carry an executable
+    /// `<script>`).
+    ///
     /// # Example
     /// ```rust,no_run
     /// use tachyon_web::Router;
@@ -518,7 +696,7 @@ where
     /// // Serve ./public/ at /, with index.html as the default.
     /// let router = Router::new()
     ///     .serve_static("./public");
-    /// # let _ = router.with_state(());
+    /// # let _ = router.with_state::<()>(());
     /// ```
     #[must_use]
     pub fn serve_static(self, dir_path: impl AsRef<std::path::Path>) -> Self {
@@ -529,7 +707,9 @@ where
     /// Serve an entire static directory under a URL prefix with full configuration control.
     ///
     /// Registers both an exact route (`prefix`) and a wildcard route (`prefix/*path`).
-    /// Use `serve_static()` for the common case of serving a dir at `/`.
+    /// Use `serve_static()` for the common case of serving a dir at `/`. See
+    /// [`static_dir::ServeDir`]'s docs for the upload-safety warning before
+    /// serving a directory that can contain user-supplied files.
     #[must_use]
     pub fn serve_dir(mut self, prefix: &str, serve_dir: static_dir::ServeDir) -> Self {
         let prefix = prefix.trim_end_matches('/');
@@ -603,10 +783,17 @@ where
     /// Nest another router under a given path prefix.
     ///
     /// Seamlessly merges all routes from the sub-router into this router.
+    ///
+    /// Matches Axum: handlers inside the nested router see a request `Uri` with
+    /// `prefix` stripped (e.g. a request to `/api/users/1` nested under `/api`
+    /// sees `/users/1`), while [`crate::routing::extract::OriginalUri`] recovers
+    /// the pre-strip, full path. Nesting is resolved once at `compile()` time —
+    /// there's no per-request recursive dispatch — so this is exactly as fast as
+    /// a flat route table; only the one matched route's prefix is ever stripped.
     #[must_use]
     pub fn nest(mut self, prefix: &str, mut router: Self) -> Self {
         let prefix = prefix.trim_end_matches('/');
-        for (path, method_router) in router.routes.drain(..) {
+        for (path, mut method_router) in router.routes.drain(..) {
             let nested_path = if path == "/" || path.is_empty() {
                 prefix.to_string()
             } else {
@@ -617,16 +804,28 @@ where
             } else {
                 nested_path
             };
-            self.routes.push((final_path, method_router));
+            // Accumulate the strip prefix across multiple levels of nesting
+            // (e.g. `.nest("/api", Router::new().nest("/v1", inner))` strips
+            // `/api/v1`, not just `/v1`).
+            let accumulated = method_router
+                .nest_prefix
+                .as_ref()
+                .map_or_else(|| prefix.to_string(), |existing| format!("{prefix}{existing}"));
+            method_router.nest_prefix = Some(Arc::from(accumulated));
+            self.push_or_merge_route(final_path, method_router);
         }
         self
     }
 
     /// Merge another router's routes into this router.
+    ///
+    /// # Panics
+    /// Panics if `other` defines a method for a path already registered in
+    /// `self` — matching Axum's `Router::merge`.
     #[must_use]
     pub fn merge(mut self, mut other: Self) -> Self {
         for (path, method_router) in other.routes.drain(..) {
-            self.routes.push((path, method_router));
+            self.push_or_merge_route(path, method_router);
         }
         self
     }
@@ -708,6 +907,7 @@ where
             strip_prefix: None,
         };
         self.fallback = Some(Arc::new(move |req, state| handler.clone().call(req, state)));
+        self.compiled = None;
         self
     }
 
@@ -756,6 +956,7 @@ where
             let old_mr = std::mem::take(method_router);
             *method_router = old_mr.hoop_at(middleware::MiddlewarePosition::Last, m);
         }
+        self.compiled = None;
         self
     }
 
@@ -770,6 +971,10 @@ where
             let handler = handler.clone();
             handler.call(req, state)
         }));
+        #[cfg(feature = "tower")]
+        {
+            self.compiled = None;
+        }
         self
     }
 
@@ -786,6 +991,10 @@ where
             let handler = handler.clone();
             handler.call(req, state)
         }));
+        #[cfg(feature = "tower")]
+        {
+            self.compiled = None;
+        }
         self
     }
 
@@ -812,6 +1021,10 @@ where
         Fut: Future<Output = Res> + Send + 'static,
         Res: IntoResponse + Send + 'static,
     {
+        #[cfg(feature = "tower")]
+        {
+            self.compiled = None;
+        }
         for (_path, method_router) in &mut self.routes {
             let mw = middleware.clone();
             let old_mr = std::mem::take(method_router);
@@ -866,7 +1079,11 @@ where
     /// Build and compile the routing tree, returning a `CompiledRouter`.
     ///
     /// # Errors
-    /// Returns `RouterError::DuplicateRoute` if the same path is registered twice.
+    /// Returns `RouterError::DuplicateRoute` if the same literal path somehow
+    /// reaches `compile()` twice. In practice this can't happen through the
+    /// public API — `route()`/`nest()`/`merge()` all merge same-path entries
+    /// (panicking on overlapping methods, matching Axum) — this is an
+    /// internal invariant check, not a condition callers need to handle.
     pub fn compile(self) -> Result<CompiledRouter<S>, RouterError>
     where
         S: Default,
@@ -880,6 +1097,7 @@ where
             }
             method_router.compile_in_place();
             method_router.param_names = extract_param_names(&path);
+            method_router.matched_path = Arc::from(path.as_str());
             matcher.insert(path, method_router)?;
         }
 
@@ -890,6 +1108,8 @@ where
             fallback: self.fallback,
             method_not_allowed_fallback: self.method_not_allowed_fallback,
             state,
+            #[cfg(feature = "ws")]
+            ws_allowed_origins: self.ws_allowed_origins,
         })
     }
 }
@@ -899,6 +1119,17 @@ where
 pub enum RouterError {
     /// Duplicate route registered.
     DuplicateRoute(String),
+    /// The same path was registered with the same HTTP method more than
+    /// once (via separate `.route()` calls) — matching Axum's "Overlapping
+    /// method route" panic. Registering the same path with *different*
+    /// methods across multiple `.route()` calls is fine and merges into one
+    /// route, exactly like Axum.
+    MethodOverlap {
+        /// The HTTP method that was registered twice.
+        method: &'static str,
+        /// The path it was registered twice for.
+        path: String,
+    },
     /// matchit insert error.
     Insert(matchit::InsertError),
 }
@@ -907,6 +1138,9 @@ impl std::fmt::Display for RouterError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::DuplicateRoute(path) => write!(f, "Duplicate route path registered: '{path}'"),
+            Self::MethodOverlap { method, path } => {
+                write!(f, "Overlapping method route: {method} {path} already exists")
+            }
             Self::Insert(e) => write!(f, "Router insert error: {e}"),
         }
     }
@@ -929,6 +1163,8 @@ pub struct CompiledRouter<S> {
     fallback: Option<BoxedHandler<S>>,
     method_not_allowed_fallback: Option<BoxedHandler<S>>,
     state: Arc<S>,
+    #[cfg(feature = "ws")]
+    ws_allowed_origins: Option<Arc<[std::borrow::Cow<'static, str>]>>,
 }
 
 impl<S> std::fmt::Debug for CompiledRouter<S> {
@@ -997,6 +1233,37 @@ pub(crate) fn percent_decode(s: &str) -> Option<std::borrow::Cow<'_, str>> {
     Some(std::borrow::Cow::Owned(s))
 }
 
+/// Strips `prefix` from `req`'s `Uri` path in place, used by nested routers
+/// (native [`Router::nest`] and [`tower_compat::ServiceHandler`]'s
+/// `nest_service`) to match Axum's nested-router URI rewriting.
+///
+/// The prefix is stripped directly from the request's raw (still
+/// percent-encoded) `path()` string, and the original query string is carried
+/// over untouched — this deliberately avoids reconstructing the URI from a
+/// percent-*decoded* path segment, which would let a client smuggle a `?`/`#`
+/// past routing by percent-encoding it (e.g. `/api/foo%3Fadmin=1` decoding into
+/// a synthesized `?admin=1` query the router never evaluated as one).
+pub(crate) fn strip_uri_prefix(req: &mut Request<Body>, prefix: &str) {
+    let path = req.uri().path();
+    let stripped = path.strip_prefix(prefix).unwrap_or(path);
+    let new_path = if stripped.starts_with('/') {
+        stripped.to_string()
+    } else {
+        format!("/{stripped}")
+    };
+    let path_and_query = match req.uri().query() {
+        Some(q) if !q.is_empty() => format!("{new_path}?{q}"),
+        _ => new_path,
+    };
+    let mut parts = req.uri().clone().into_parts();
+    if let Ok(pq) = path_and_query.parse() {
+        parts.path_and_query = Some(pq);
+    }
+    if let Ok(new_uri) = hyper::Uri::from_parts(parts) {
+        *req.uri_mut() = new_uri;
+    }
+}
+
 impl<S> CompiledRouter<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -1018,6 +1285,14 @@ where
     #[inline]
     pub async fn handle_request(&self, req: Request<Body>) -> Response<Body> {
         let mut req = req;
+
+        #[cfg(feature = "ws")]
+        if let Some(origins) = &self.ws_allowed_origins {
+            let _ = req
+                .extensions_mut()
+                .insert(crate::ws::WsAllowedOrigins(origins.clone()));
+        }
+
         let path = req.uri().path();
 
         #[cfg(feature = "lets-encrypt")]
@@ -1066,6 +1341,24 @@ where
         // Skip the extension insert entirely on parameterless routes (common case).
         if !params.is_empty() {
             let _ = req.extensions_mut().insert(PathParams(params));
+        }
+
+        let _ = req
+            .extensions_mut()
+            .insert(crate::routing::extract::MatchedPath(
+                method_router.matched_path.clone(),
+            ));
+
+        // If this route was reached through `Router::nest()`, strip the
+        // accumulated prefix from the `Uri` the handler sees, preserving the
+        // pre-strip path via `OriginalUri` — matching Axum's nested-router
+        // semantics (see `Router::nest`'s docs).
+        if let Some(prefix) = &method_router.nest_prefix {
+            let original_uri = req.uri().clone();
+            let _ = req
+                .extensions_mut()
+                .insert(crate::routing::extract::OriginalUri(original_uri));
+            strip_uri_prefix(&mut req, prefix);
         }
 
         let method = req.method();
@@ -1165,7 +1458,7 @@ mod tests {
                 "/user/:id",
                 get(handle_id).post(handle_post).delete(handle_delete),
             )
-            .with_state(())
+            .with_state::<()>(())
             .compile()
             .expect("compile router")
     }
@@ -1228,7 +1521,7 @@ mod tests {
         // register route with trailing slash, request without
         let router = Router::new()
             .route("/about/", get(handle_root))
-            .with_state(())
+            .with_state::<()>(())
             .compile()
             .expect("compile");
         let resp = router.handle_request(make_req("GET", "/about")).await;
@@ -1252,7 +1545,7 @@ mod tests {
         let router = Router::new()
             .route("/", get(handle_root))
             .fallback(|_req: Request<Body>| async { (StatusCode::FOUND, "redirected") })
-            .with_state(())
+            .with_state::<()>(())
             .compile()
             .expect("compile");
         let resp = router.handle_request(make_req("GET", "/missing")).await;
@@ -1262,7 +1555,7 @@ mod tests {
     // ── route deduplication ───────────────────────────────────────────────────
 
     #[tokio::test]
-    async fn test_duplicate_routes_fail_compile() {
+    async fn test_overlapping_method_route_panics() {
         async fn v1() -> &'static str {
             "v1"
         }
@@ -1270,14 +1563,51 @@ mod tests {
             "v2"
         }
 
-        let result = Router::new()
-            .route("/dup", get(v1))
-            .route("/dup", get(v2))
-            .with_state(())
-            .compile();
+        // Registering the same method for the same path twice panics,
+        // matching Axum's "Overlapping method route" panic.
+        let result = std::panic::catch_unwind(|| {
+            Router::<()>::new()
+                .route("/dup", get(v1))
+                .route("/dup", get(v2))
+        });
         assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(matches!(err, RouterError::DuplicateRoute(_)));
+    }
+
+    #[tokio::test]
+    async fn test_non_overlapping_methods_on_same_path_merge() {
+        async fn handle_get() -> &'static str {
+            "got"
+        }
+        async fn handle_post() -> &'static str {
+            "posted"
+        }
+
+        // Registering different methods for the same path across separate
+        // `.route()` calls merges into a single route answering both —
+        // matching Axum, not tachyon-web's previous "any repeat path errors"
+        // behavior.
+        let app = Router::new()
+            .route("/x", get(handle_get))
+            .route("/x", post(handle_post))
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        let get_resp = app.handle_request(make_req("GET", "/x")).await;
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_body = http_body_util::BodyExt::collect(get_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&get_body[..], b"got");
+
+        let post_resp = app.handle_request(make_req("POST", "/x")).await;
+        assert_eq!(post_resp.status(), StatusCode::OK);
+        let post_body = http_body_util::BodyExt::collect(post_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&post_body[..], b"posted");
     }
 
     // ── normalize_route_pattern ───────────────────────────────────────────────
@@ -1312,7 +1642,7 @@ mod tests {
         let api = Router::new().route("/status", get(handle_root));
         let app = Router::new()
             .nest("/api/v1", api)
-            .with_state(())
+            .with_state::<()>(())
             .compile()
             .expect("compile");
 
@@ -1325,11 +1655,181 @@ mod tests {
         let api = Router::new().route("/", get(handle_root));
         let app = Router::new()
             .nest("/api", api)
-            .with_state(())
+            .with_state::<()>(())
             .compile()
             .expect("compile");
 
         let resp = app.handle_request(make_req("GET", "/api")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // ── nest() URI stripping (Axum parity) ───────────────────────────────────
+
+    #[tokio::test]
+    async fn test_nest_strips_prefix_from_uri() {
+        use hyper::Uri;
+
+        async fn echo_uri(uri: Uri) -> String {
+            uri.path().to_string()
+        }
+
+        let api = Router::new().route("/users/{id}", get(echo_uri));
+        let app = Router::new()
+            .nest("/api", api)
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        let resp = app
+            .handle_request(make_req("GET", "/api/users/42"))
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        // Matches Axum: the nested handler sees the prefix-stripped path.
+        assert_eq!(&body[..], b"/users/42");
+    }
+
+    #[tokio::test]
+    async fn test_nest_original_uri_preserves_full_path() {
+        use crate::routing::extract::OriginalUri;
+
+        async fn echo_original(OriginalUri(uri): OriginalUri) -> String {
+            uri.path().to_string()
+        }
+
+        let api = Router::new().route("/users/{id}", get(echo_original));
+        let app = Router::new()
+            .nest("/api", api)
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        let resp = app
+            .handle_request(make_req("GET", "/api/users/42"))
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        // OriginalUri recovers the full, pre-strip path.
+        assert_eq!(&body[..], b"/api/users/42");
+    }
+
+    #[tokio::test]
+    async fn test_nest_two_levels_accumulates_prefix() {
+        async fn echo_uri(uri: hyper::Uri) -> String {
+            uri.path().to_string()
+        }
+
+        let innermost = Router::new().route("/users", get(echo_uri));
+        let v1 = Router::new().nest("/v1", innermost);
+        let app = Router::new()
+            .nest("/api", v1)
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        let resp = app.handle_request(make_req("GET", "/api/v1/users")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&body[..], b"/users");
+    }
+
+    #[tokio::test]
+    async fn test_non_nested_route_uri_unaffected() {
+        // A route registered directly (no `.nest()`) must see its Uri untouched.
+        async fn echo_uri(uri: hyper::Uri) -> String {
+            uri.path().to_string()
+        }
+        let app = Router::new()
+            .route("/users/{id}", get(echo_uri))
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        let resp = app.handle_request(make_req("GET", "/users/7")).await;
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&body[..], b"/users/7");
+    }
+
+    // ── MatchedPath ───────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_matched_path_returns_route_pattern() {
+        use crate::routing::extract::MatchedPath;
+
+        async fn handler(path: MatchedPath) -> String {
+            path.as_str().to_string()
+        }
+
+        let app = Router::new()
+            .route("/users/{id}", get(handler))
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        let resp = app.handle_request(make_req("GET", "/users/99")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&body[..], b"/users/{id}");
+    }
+
+    #[tokio::test]
+    async fn test_matched_path_missing_returns_500() {
+        use crate::routing::extract::{FromRequestParts, MatchedPath};
+        // Directly exercising the extractor without going through the router at
+        // all (no `MatchedPath` extension present) must reject with 500.
+        let mut parts = Request::builder().uri("/").body(()).unwrap().into_parts().0;
+        let res = MatchedPath::from_request_parts(&mut parts, &());
+        assert!(res.is_err());
+    }
+
+    // ── any() / CONNECT ───────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_any_dispatches_every_method() {
+        async fn handler() -> &'static str {
+            "any"
+        }
+        let app = Router::new()
+            .route("/x", any(handler))
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        for method in [
+            "GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE",
+        ] {
+            let resp = app.handle_request(make_req(method, "/x")).await;
+            assert_eq!(resp.status(), StatusCode::OK, "method: {method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_connect_route() {
+        async fn handler() -> &'static str {
+            "connected"
+        }
+        let app = Router::new()
+            .route("/tunnel", connect(handler))
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        let resp = app.handle_request(make_req("CONNECT", "/tunnel")).await;
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
@@ -1343,7 +1843,8 @@ mod tests {
         assert_eq!(method_index(&Method::OPTIONS), Some(4));
         assert_eq!(method_index(&Method::HEAD), Some(5));
         assert_eq!(method_index(&Method::TRACE), Some(7));
-        assert_eq!(method_index(&Method::CONNECT), None);
+        assert_eq!(method_index(&Method::CONNECT), Some(8));
+        assert_eq!(method_index(&Method::PATCH), Some(6));
 
         // 2. MethodRouter debug and default
         let mr = MethodRouter::<()>::default();
@@ -1379,7 +1880,7 @@ mod tests {
         let bad_router = Router::new()
             .route("/user/:id", get(dummy))
             .route("/user/*path", get(dummy))
-            .with_state(())
+            .with_state::<()>(())
             .compile();
         assert!(bad_router.is_err());
         let insert_err = bad_router.unwrap_err();
@@ -1390,7 +1891,7 @@ mod tests {
         std::fs::write(dir.path().join("index.html"), "hello static").unwrap();
         let app_static = Router::new()
             .serve_static(dir.path())
-            .with_state(())
+            .with_state::<()>(())
             .compile()
             .unwrap();
         let resp = app_static.handle_request(make_req("GET", "/")).await;
@@ -1401,7 +1902,7 @@ mod tests {
         std::fs::write(&file_path, "hello dynamic").unwrap();
         let app_dynamic = Router::new()
             .serve_file_dynamic("/dyn", file_path.to_str().unwrap())
-            .with_state(())
+            .with_state::<()>(())
             .compile()
             .unwrap();
 
@@ -1411,7 +1912,7 @@ mod tests {
         // serve_file_dynamic error path
         let app_dyn_err = Router::new()
             .serve_file_dynamic("/dyn_err", "/nonexistent/file")
-            .with_state(())
+            .with_state::<()>(())
             .compile()
             .unwrap();
         let resp_dyn_err = app_dyn_err
@@ -1423,7 +1924,7 @@ mod tests {
         let sub = Router::new().route("/", get(dummy));
         let nested_empty = Router::new()
             .nest("", sub)
-            .with_state(())
+            .with_state::<()>(())
             .compile()
             .unwrap();
         let resp_nested = nested_empty.handle_request(make_req("GET", "/")).await;
@@ -1432,7 +1933,7 @@ mod tests {
         // 8. Router merge
         let r1 = Router::new().route("/r1", get(dummy));
         let r2 = Router::new().route("/r2", get(dummy));
-        let merged = r1.merge(r2).with_state(()).compile().unwrap();
+        let merged = r1.merge(r2).with_state::<()>(()).compile().unwrap();
         assert_eq!(
             merged.handle_request(make_req("GET", "/r1")).await.status(),
             StatusCode::OK
@@ -1441,5 +1942,45 @@ mod tests {
             merged.handle_request(make_req("GET", "/r2")).await.status(),
             StatusCode::OK
         );
+    }
+
+    #[cfg(feature = "ws")]
+    #[tokio::test]
+    async fn test_ws_allowed_origins_is_threaded_into_request_extensions() {
+        use crate::routing::extract::Extension;
+        use crate::ws::WsAllowedOrigins;
+
+        async fn reads_ws_policy(Extension(policy): Extension<WsAllowedOrigins>) -> &'static str {
+            if policy.0.iter().any(|o| o == "https://example.com") {
+                "has-policy"
+            } else {
+                "wrong-policy"
+            }
+        }
+
+        let with_policy = Router::new()
+            .route("/ws", get(reads_ws_policy))
+            .ws_allowed_origins(["https://example.com"])
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+        let resp = with_policy.handle_request(make_req("GET", "/ws")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&body[..], b"has-policy");
+
+        // Without configuring `ws_allowed_origins`, no `WsAllowedOrigins` extension
+        // is inserted at all, so the same handler's `Extension` extractor rejects
+        // with 500 — proof the extension is genuinely absent, not just empty.
+        let without_policy = Router::new()
+            .route("/ws", get(reads_ws_policy))
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+        let resp = without_policy.handle_request(make_req("GET", "/ws")).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

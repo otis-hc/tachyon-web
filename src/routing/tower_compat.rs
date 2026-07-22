@@ -35,17 +35,10 @@ pub struct TowerServiceMarker;
 #[derive(Debug, Clone)]
 pub struct ServiceHandler<Svc> {
     pub(crate) service: Svc,
-    /// When `Some(prefix)`, the request URI's path is rewritten to strip this
-    /// exact leading byte sequence (used by `nest_service`, matching Axum's
-    /// nested-service path rewriting).
-    ///
-    /// The prefix is stripped directly from the request's raw (still
-    /// percent-encoded) `path()` string, and the original query string is
-    /// carried over untouched — this deliberately avoids reconstructing the
-    /// URI from a percent-*decoded* path segment, which would let a client
-    /// smuggle a `?`/`#` past routing by percent-encoding it (e.g.
-    /// `/api/foo%3Fadmin=1` decoding into a synthesized `?admin=1` query that
-    /// the router never evaluated as one).
+    /// When `Some(prefix)`, the request URI's path is rewritten via
+    /// [`crate::routing::strip_uri_prefix`] to strip this exact leading byte
+    /// sequence (used by `nest_service`, matching Axum's nested-service path
+    /// rewriting — see that function's docs for the percent-encoding caveat).
     pub(crate) strip_prefix: Option<Arc<str>>,
 }
 
@@ -60,24 +53,7 @@ where
 {
     fn call(self, mut req: Request<Body>, _state: Arc<S>) -> BoxedFuture {
         if let Some(prefix) = &self.strip_prefix {
-            let path = req.uri().path();
-            let stripped = path.strip_prefix(prefix.as_ref()).unwrap_or(path);
-            let new_path = if stripped.starts_with('/') {
-                stripped.to_string()
-            } else {
-                format!("/{stripped}")
-            };
-            let path_and_query = match req.uri().query() {
-                Some(q) if !q.is_empty() => format!("{new_path}?{q}"),
-                _ => new_path,
-            };
-            let mut parts = req.uri().clone().into_parts();
-            if let Ok(pq) = path_and_query.parse() {
-                parts.path_and_query = Some(pq);
-            }
-            if let Ok(new_uri) = hyper::Uri::from_parts(parts) {
-                *req.uri_mut() = new_uri;
-            }
+            crate::routing::strip_uri_prefix(&mut req, prefix);
         }
 
         let mut service = self.service;
@@ -183,5 +159,107 @@ where
                 Err(e) => Into::<Error>::into(e).into_response(),
             }
         }))
+    }
+}
+
+/// Lets a compiled router be driven directly as a `tower::Service` — the
+/// idiomatic Axum testing pattern (`app.oneshot(request).await`, via
+/// `tower::ServiceExt`) works unchanged against a `CompiledRouter`, and a
+/// `CompiledRouter` can be handed to any other Tower/Hyper API expecting a
+/// `Service<Request<B>>`.
+///
+/// Unlike Axum (which only implements this for `Router<()>`, since a
+/// `Router<S>` for `S != ()` hasn't been given its state yet), this is
+/// implemented for `CompiledRouter<S>` for **any** state type: a compiled
+/// router is always fully self-contained (its state was bound at `compile()`
+/// time), so there's no equivalent "not runnable yet" state to restrict this to.
+impl<S, B> Service<Request<B>> for crate::routing::CompiledRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Error>,
+{
+    type Response = Response<Body>;
+    type Error = std::convert::Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: Request<B>) -> Self::Future {
+        let (parts, body) = req.into_parts();
+        let req = Request::from_parts(parts, Body::stream(body));
+        let this = self.clone();
+        Box::pin(async move { Ok(this.handle_request(req).await) })
+    }
+}
+
+/// Lets an uncompiled, stateless [`crate::routing::Router`] be driven
+/// directly as a `tower::Service` — e.g. `Router::new().route(...).oneshot(req)`
+/// — with no separate `.compile()` call, matching `axum::Router`'s drop-in
+/// ergonomics exactly: build with `.route()`/`.nest()`/`.merge()`/`.hoop()`/
+/// etc., then hand the same value straight to `.oneshot()`, a `tower`
+/// server, or anything else expecting a `Service`.
+///
+/// Internally this compiles the `matchit` route tree **once**, the first
+/// time `call()` runs, and caches the result in `Router`'s private
+/// `compiled` field — every builder method that mutates the route table
+/// resets that cache, so it's impossible to silently dispatch against a
+/// stale tree. Every call after the first is exactly as cheap as calling
+/// the already-`CompiledRouter` directly; the split from `axum::Router`
+/// (which has no separate compiled form at all) is now purely internal.
+///
+/// Deliberately restricted to `Router<()>`, matching Axum exactly (Axum only
+/// implements `Service` for `Router<()>` too — a `Router<S>` for `S != ()`
+/// hasn't been given its state yet, so there's nothing meaningful to serve).
+/// This is what makes plain `Router::new().route(...).oneshot(req)` type-check
+/// with no turbofish: `Service` has exactly one impl to unify against, same
+/// as in Axum. A router built with real shared state (`State<T>` extractors)
+/// still needs `.with_state(actual_state)` first, same as Axum — at that
+/// point it's already a `Router<()>` too. For testing a still-generic
+/// `Router<S>`/`CompiledRouter<S>` for `S != ()` directly, use
+/// [`CompiledRouter`](crate::routing::CompiledRouter)'s broader impl above
+/// via an explicit `.compile()`.
+///
+/// ```rust,no_run
+/// use tachyon_web::{Router, get};
+/// use tower::ServiceExt;
+///
+/// async fn handler() -> &'static str { "hi" }
+///
+/// # async fn build() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// let app = Router::new().route("/", get(handler));
+/// let req = hyper::Request::builder().uri("/").body(http_body_util::Full::new(bytes::Bytes::new()))?;
+/// let resp = app.oneshot(req).await?;
+/// # let _ = resp;
+/// # Ok(())
+/// # }
+/// ```
+impl<B> Service<Request<B>> for crate::routing::Router<()>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Error>,
+{
+    type Response = Response<Body>;
+    type Error = std::convert::Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    #[allow(clippy::expect_used)]
+    fn call(&mut self, req: Request<B>) -> Self::Future {
+        if self.compiled.is_none() {
+            let built = std::mem::take(self);
+            self.compiled = Some(
+                built
+                    .compile()
+                    .expect("Router compilation failed (e.g. an overlapping/duplicate route)"),
+            );
+        }
+        let compiled = self.compiled.as_mut().expect("just populated above");
+        Service::call(compiled, req)
     }
 }

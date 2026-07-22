@@ -4,7 +4,10 @@ use bytes::Bytes;
 use hyper::header::CONTENT_SECURITY_POLICY;
 use hyper::{
     Response, StatusCode,
-    header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, ETAG, IF_NONE_MATCH, VARY},
+    header::{
+        CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, ETAG, IF_NONE_MATCH, VARY,
+        X_CONTENT_TYPE_OPTIONS,
+    },
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,6 +41,11 @@ impl Default for CacheConfig {
     }
 }
 
+/// Maps a file extension to a MIME type, by extension only — this never inspects
+/// file content, so a `.svg` is always reported as `image/svg+xml` regardless of
+/// whether it contains a `<script>`. See the `ServeDir` docs' upload-safety
+/// warning before pointing a `ServeDir` at a directory that can contain files an
+/// untrusted user chose the bytes of.
 pub(crate) fn guess_mime_type(path: &Path) -> &'static str {
     let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
         return "application/octet-stream";
@@ -128,13 +136,13 @@ struct StaticAsset {
 ///
 /// ## Nginx-like usage
 ///
-/// ```rust,ignore
+/// ```rust,no_run
 /// use tachyon_web::{Router, ServeDir};
 /// use tachyon_web::security::csp::CspManager;
 ///
 /// # async fn example() -> std::io::Result<()> {
 /// // Simple: serve ./public/ at /, index.html as default
-/// let router = Router::new()
+/// let router: Router = Router::new()
 ///     .serve_static("./public");
 ///
 /// // Advanced: with preloading + CSP auto-hashing
@@ -142,10 +150,40 @@ struct StaticAsset {
 ///     .index("index.html")
 ///     .with_csp(CspManager::new())
 ///     .preload().await?;
-/// let router = Router::new().serve_dir("/", sd);
+/// let router: Router = Router::new().serve_dir("/", sd);
+/// # let _ = router;
 /// # Ok(())
 /// # }
 /// ```
+///
+/// ## ⚠️ Never point this at a directory that accepts user uploads
+///
+/// `ServeDir` serves whatever bytes are on disk with the MIME type derived
+/// from the file extension — it has no way to know
+/// whether a file's *content* actually matches that extension. In particular,
+/// `.svg` is served as `image/svg+xml`, and SVG is allowed to contain
+/// `<script>`: if the served directory (or any subdirectory reachable through
+/// it) can ever contain a file an untrusted user chose the bytes of — an
+/// avatar/logo upload folder mixed into `./public/`, for example — that user
+/// can plant a self-executing script that runs in your origin the moment
+/// anyone views the "image" directly or via `<img>`/`<object>`. Every response
+/// from `ServeDir` sets `X-Content-Type-Options: nosniff`, which stops browsers
+/// from *guessing* a more dangerous type than what's declared, but it does
+/// **not** stop an SVG correctly served as `image/svg+xml` from running the
+/// script embedded inside it — nosniff and inline-SVG script execution are
+/// orthogonal protections.
+///
+/// If a served directory can ever contain user-supplied files:
+/// - Serve that subtree from a **separate route/directory** with
+///   `Content-Disposition: attachment` (forces download, never inline render),
+///   or
+/// - Sanitize/strip `<script>` (and other active content) from SVGs before
+///   they land in the served directory, or
+/// - Attach a CSP via [`with_csp`](Self::with_csp) that constrains
+///   `script-src`/`object-src` for that route — note this only helps for HTML
+///   responses in this crate (the CSP auto-hasher only inspects `text/html`
+///   files), so it does not by itself cover a directly-navigated `.svg`
+///   response.
 #[derive(Clone, Debug)]
 pub struct ServeDir {
     base_path: PathBuf,
@@ -340,6 +378,14 @@ impl ServeDir {
                 CONTENT_TYPE,
                 hyper::header::HeaderValue::from_static(mime_type),
             );
+            // Prevent the browser from MIME-sniffing away from the declared
+            // Content-Type (e.g. treating a misconfigured upload as HTML). See the
+            // module-level docs for why this alone does not make it safe to serve
+            // user-uploaded files (notably `.svg`) from the same directory.
+            let _ = headers.insert(
+                X_CONTENT_TYPE_OPTIONS,
+                hyper::header::HeaderValue::from_static("nosniff"),
+            );
             // Cache-Control: 1 hour for versioned assets; 5 min for HTML.
             let cc = if mime_type.starts_with("text/html") {
                 "public, max-age=300"
@@ -419,6 +465,7 @@ impl ServeDir {
     /// # Errors
     ///
     /// Returns a `StatusCode` if percent decoding fails, traversal is detected, or the file cannot be served.
+    #[allow(clippy::too_many_lines)]
     pub async fn handle_request_with_encoding(
         &self,
         req_path: &str,
@@ -533,6 +580,10 @@ impl ServeDir {
                     CONTENT_TYPE,
                     hyper::header::HeaderValue::from_static(mime_type),
                 );
+                let _ = resp.headers_mut().insert(
+                    X_CONTENT_TYPE_OPTIONS,
+                    hyper::header::HeaderValue::from_static("nosniff"),
+                );
 
                 #[cfg(feature = "csp")]
                 if let Some(val) = csp_val {
@@ -625,6 +676,35 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let ct = resp.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap();
         assert!(ct.contains("text/css"), "ct: {ct}");
+    }
+
+    #[tokio::test]
+    async fn test_nosniff_header_preloaded() {
+        let dir = make_temp_dir();
+        let sd = ServeDir::new(dir.path()).preload().await.unwrap();
+        let resp = sd.handle_request("style.css").await.unwrap();
+        assert_eq!(
+            resp.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_nosniff_header_dynamic() {
+        let dir = make_temp_dir();
+        let sd = ServeDir::new(dir.path());
+        let resp = sd.handle_request("style.css").await.unwrap();
+        assert_eq!(
+            resp.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+    }
+
+    #[test]
+    fn test_svg_mime_type() {
+        // Documented, deliberate behavior: `.svg` is reported by extension only,
+        // never by content — see the `ServeDir` docs' upload-safety warning.
+        assert_eq!(guess_mime_type(Path::new("logo.svg")), "image/svg+xml");
     }
 
     #[tokio::test]

@@ -1,11 +1,17 @@
 //! Response utilities and the `IntoResponse` trait.
 
+/// Server-Sent Events (SSE) — see the module docs for usage. Requires the `sse` feature.
+#[cfg(feature = "sse")]
+pub mod sse;
+#[cfg(feature = "sse")]
+pub use sse::Sse;
+
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use http_body_util::Full;
 use http_body_util::combinators::UnsyncBoxBody as BoxBody;
 use hyper::body::{Body as HyperBody, Frame, SizeHint};
-use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Response, StatusCode};
 use serde::Serialize;
 use std::pin::Pin;
@@ -347,6 +353,45 @@ where
 
     fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
         res.extensions_mut().insert(self.0);
+        Ok(res)
+    }
+}
+
+/// Appends an arbitrary collection of headers to a response without
+/// replacing any existing header of the same name, matching
+/// `axum::response::AppendHeaders`.
+///
+/// A bare `HeaderMap` already appends (see the `IntoResponseParts` impl
+/// above) — this exists for the common case of a small, fixed list of
+/// `(name, value)` pairs (e.g. `[("x-custom", "1"), ("x-other", "2")]`)
+/// without constructing a full `HeaderMap` first.
+#[derive(Debug, Clone, Copy)]
+pub struct AppendHeaders<I>(pub I);
+
+impl<I, K, V> IntoResponseParts for AppendHeaders<I>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: TryInto<HeaderName>,
+    V: TryInto<HeaderValue>,
+{
+    type Error = crate::http::error::Error;
+
+    fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+        for (key, value) in self.0 {
+            let key = key
+                .try_into()
+                .map_err(|_| crate::http::error::Error::Rejection {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    message: "AppendHeaders: invalid header name".to_string(),
+                })?;
+            let value = value
+                .try_into()
+                .map_err(|_| crate::http::error::Error::Rejection {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    message: "AppendHeaders: invalid header value".to_string(),
+                })?;
+            res.headers_mut().append(key, value);
+        }
         Ok(res)
     }
 }

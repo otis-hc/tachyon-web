@@ -1,4 +1,4 @@
-//! A complete, premium-quality example demonstrating basic routing,
+//! A complete example demonstrating basic routing,
 //! path/query parameter extraction, JSON payloads, and custom responses.
 
 use serde::{Deserialize, Serialize};
