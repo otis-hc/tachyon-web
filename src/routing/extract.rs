@@ -196,6 +196,7 @@ where
 }
 
 /// Extractor for path parameters.
+#[cfg(any(feature = "query", feature = "form"))]
 #[derive(Debug, Clone)]
 struct QueryIter<'de> {
     input: &'de str,
@@ -395,6 +396,7 @@ impl<'de> serde::de::IntoDeserializer<'de, serde::de::value::Error>
     }
 }
 
+#[cfg(any(feature = "query", feature = "form"))]
 impl<'de> Iterator for QueryIter<'de> {
     type Item = (std::borrow::Cow<'de, str>, CoercingCowDeserializer<'de>);
 
@@ -432,6 +434,7 @@ impl<'de> Iterator for QueryIter<'de> {
     }
 }
 
+#[cfg(any(feature = "query", feature = "form"))]
 fn decode_query_param(s: &str) -> std::borrow::Cow<'_, str> {
     let bytes = s.as_bytes();
     if !bytes.iter().any(|&b| b == b'%' || b == b'+') {
@@ -741,10 +744,12 @@ where
     }
 }
 
-/// Extractor for query parameters.
+/// Extractor for query parameters. Requires the `query` feature.
+#[cfg(feature = "query")]
 #[derive(Debug, Clone)]
 pub struct Query<T>(pub T);
 
+#[cfg(feature = "query")]
 impl<S, T> FromRequestParts<S> for Query<T>
 where
     T: DeserializeOwned + Send + Sync + 'static,
@@ -767,6 +772,7 @@ where
     }
 }
 
+#[cfg(feature = "query")]
 impl<S, T> FromRequest<S> for Query<T>
 where
     S: Sync,
@@ -800,6 +806,7 @@ impl<S> FromRequestParts<S> for RawQuery {
 /// Returns `true` if `content_type` denotes a JSON media type, matching Axum's check:
 /// the type must be `application` and the subtype must be `json` or end in `+json`
 /// (e.g. `application/json`, `application/json; charset=utf-8`, `application/vnd.api+json`).
+#[cfg(feature = "json")]
 fn is_json_content_type(content_type: &str) -> bool {
     let essence = content_type.split(';').next().unwrap_or("").trim();
     let Some((ty, subtype)) = essence.split_once('/') else {
@@ -811,10 +818,12 @@ fn is_json_content_type(content_type: &str) -> bool {
     subtype.eq_ignore_ascii_case("json") || subtype.to_ascii_lowercase().ends_with("+json")
 }
 
-/// Extractor for JSON payloads.
+/// Extractor for JSON payloads. Requires the `json` feature.
+#[cfg(feature = "json")]
 #[derive(Debug, Clone)]
 pub struct Json<T>(pub T);
 
+#[cfg(feature = "json")]
 impl<S, T> FromRequest<S> for Json<T>
 where
     S: Sync,
@@ -915,10 +924,12 @@ impl<S: Sync> FromRequest<S> for String {
     }
 }
 
-/// Extractor for form-urlencoded payloads.
+/// Extractor for form-urlencoded payloads. Requires the `form` feature.
+#[cfg(feature = "form")]
 #[derive(Debug, Clone)]
 pub struct Form<T>(pub T);
 
+#[cfg(feature = "form")]
 impl<S, T> FromRequestParts<S> for Form<T>
 where
     T: DeserializeOwned + Send + Sync + 'static,
@@ -944,6 +955,7 @@ where
     }
 }
 
+#[cfg(feature = "form")]
 impl<S, T> FromRequest<S> for Form<T>
 where
     S: Sync,
@@ -1154,10 +1166,12 @@ impl<S> FromRequestParts<S> for Host {
     }
 }
 
-/// Extractor for the original URI.
+/// Extractor for the original URI. Requires the `original-uri` feature.
+#[cfg(feature = "original-uri")]
 #[derive(Debug, Clone)]
 pub struct OriginalUri(pub Uri);
 
+#[cfg(feature = "original-uri")]
 impl<S> FromRequestParts<S> for OriginalUri {
     type Rejection = Infallible;
 
@@ -1180,9 +1194,12 @@ impl<S> FromRequestParts<S> for OriginalUri {
 /// by route template instead of by concrete path (which would otherwise create
 /// one time series per distinct resource ID). Only available for requests that
 /// matched a registered route; unmatched requests (404s) have no `MatchedPath`.
+/// Requires the `matched-path` feature.
+#[cfg(feature = "matched-path")]
 #[derive(Debug, Clone)]
 pub struct MatchedPath(pub(crate) std::sync::Arc<str>);
 
+#[cfg(feature = "matched-path")]
 impl MatchedPath {
     /// The matched route pattern, e.g. `/users/{id}`.
     #[must_use]
@@ -1191,6 +1208,7 @@ impl MatchedPath {
     }
 }
 
+#[cfg(feature = "matched-path")]
 impl<S> FromRequestParts<S> for MatchedPath {
     type Rejection = Error;
 
@@ -1272,7 +1290,9 @@ impl_from_request_via_parts!(Method);
 impl_from_request_via_parts!(Uri);
 impl_from_request_via_parts!(Cookies);
 impl_from_request_via_parts!(Host);
+#[cfg(feature = "original-uri")]
 impl_from_request_via_parts!(OriginalUri);
+#[cfg(feature = "matched-path")]
 impl_from_request_via_parts!(MatchedPath);
 
 #[cfg(test)]
@@ -1316,6 +1336,7 @@ mod tests {
         val: Color,
     }
 
+    #[cfg(any(feature = "query", feature = "form"))]
     #[test]
     fn test_coercing_cow_deserializer() {
         let query_str = "a=12&b=34&c=5&d=6&e=7&f=8&g=1.2&h=3.4&i=true&j=1&k=false&l=0";
@@ -1349,6 +1370,7 @@ mod tests {
         assert_eq!(et.val, Color::Red);
     }
 
+    #[cfg(any(feature = "query", feature = "form"))]
     #[test]
     fn test_query_iter_edge_cases() {
         // Empty pair and key without value
@@ -1429,6 +1451,7 @@ mod tests {
         assert!(res.is_err());
     }
 
+    #[cfg(feature = "form")]
     #[tokio::test]
     async fn test_form_errors() {
         #[derive(Deserialize, Debug)]

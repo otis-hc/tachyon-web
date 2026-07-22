@@ -170,10 +170,13 @@ where
         // `BodyStream`/`Request<Body>` handlers work identically, they just don't get
         // the zero-buffering benefit over HTTP/3 in this version.
         let mut rebuild_req = Request::from_parts(parts, crate::http::response::Body::full(body_bytes));
-        let orig_uri = rebuild_req.uri().clone();
-        rebuild_req
-            .extensions_mut()
-            .insert(crate::routing::extract::OriginalUri(orig_uri));
+        #[cfg(feature = "original-uri")]
+        {
+            let orig_uri = rebuild_req.uri().clone();
+            rebuild_req
+                .extensions_mut()
+                .insert(crate::routing::extract::OriginalUri(orig_uri));
+        }
         rebuild_req
             .extensions_mut()
             .insert(crate::routing::extract::ConnectInfo(peer));

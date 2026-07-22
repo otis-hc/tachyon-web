@@ -113,6 +113,10 @@
 #![forbid(unsafe_code, elided_lifetimes_in_paths)]
 #![allow(clippy::multiple_crate_versions)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+#[cfg(not(any(feature = "http1", feature = "http2")))]
+compile_error!(
+    "tachyon-web requires at least one of the \"http1\" or \"http2\" features to serve anything"
+);
 
 pub mod http;
 pub mod routing;
@@ -136,9 +140,17 @@ pub use http::response::{
 };
 pub use routing::extract;
 pub use routing::extract::{
-    ConnectInfo, Cookies, Extension, Form, FromRef, FromRequest, FromRequestParts, Host, Json,
-    OriginalUri, Path, Query, RawQuery, State,
+    ConnectInfo, Cookies, Extension, FromRef, FromRequest, FromRequestParts, Host, Path, RawQuery,
+    State,
 };
+#[cfg(feature = "form")]
+pub use routing::extract::Form;
+#[cfg(feature = "json")]
+pub use routing::extract::Json;
+#[cfg(feature = "original-uri")]
+pub use routing::extract::OriginalUri;
+#[cfg(feature = "query")]
+pub use routing::extract::Query;
 pub use routing::handler::{BoxedFuture, BoxedHandler, Handler};
 pub use routing::middleware::{MiddlewarePosition, Next};
 pub use routing::static_dir::ServeDir;

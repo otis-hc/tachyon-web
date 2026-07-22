@@ -518,10 +518,10 @@ async fn test_default_body_limit_disable_allows_large_body() {
     );
 }
 
-// ─── Trailing slash normalisation ─────────────────────────────────────────────
+// ─── Trailing slash strictness (matches Axum: /foo and /foo/ are distinct) ───
 
 #[tokio::test]
-async fn test_trailing_slash_strip_e2e() {
+async fn test_trailing_slash_not_stripped_e2e() {
     async fn handler() -> &'static str {
         "ok"
     }
@@ -531,11 +531,11 @@ async fn test_trailing_slash_strip_e2e() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200);
+    assert_eq!(res.status(), 404);
 }
 
 #[tokio::test]
-async fn test_trailing_slash_add_e2e() {
+async fn test_trailing_slash_not_added_e2e() {
     async fn handler() -> &'static str {
         "ok"
     }
@@ -545,7 +545,7 @@ async fn test_trailing_slash_add_e2e() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200);
+    assert_eq!(res.status(), 404);
 }
 
 // ─── Nested router ───────────────────────────────────────────────────────────
@@ -929,4 +929,85 @@ mod extractor_unit {
         assert_eq!(res.status(), 200);
         assert_eq!(res.text().await.unwrap(), "hello space content");
     }
+}
+
+// ─── HTTP/2 over cleartext (h2c) ──────────────────────────────────────────────
+
+#[cfg(feature = "http2")]
+#[tokio::test]
+async fn test_h2c_prior_knowledge_over_plain_tcp() {
+    // `reqwest` can't speak "prior knowledge" h2c (it only ever negotiates
+    // HTTP/2 via TLS ALPN), so this drives a raw `hyper` HTTP/2 client
+    // connection directly over the same plaintext `serve_http` listener the
+    // rest of this file uses — proving the server accepts HTTP/2 with no TLS
+    // involved at all, not just that it still serves HTTP/1.1.
+    async fn handler() -> &'static str {
+        "h2c ok"
+    }
+    let (port, _h) = spawn_server(Router::new().route("/", get(handler))).await;
+
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = hyper_util::rt::TokioIo::new(stream);
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
+            .await
+            .expect("h2c handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/")
+        .body(http_body_util::Empty::<Bytes>::new())
+        .expect("request");
+    let res = sender.send_request(req).await.expect("h2c request");
+    assert_eq!(res.status(), 200);
+
+    let body = http_body_util::BodyExt::collect(res.into_body())
+        .await
+        .expect("collect body")
+        .to_bytes();
+    assert_eq!(&body[..], b"h2c ok");
+}
+
+// ─── Opt-in trailing-slash normalization ──────────────────────────────────────
+
+#[tokio::test]
+async fn test_normalize_trailing_slash_strips_before_routing() {
+    async fn handler() -> &'static str {
+        "ok"
+    }
+    let router = Router::new()
+        .route("/about", get(handler))
+        .normalize_trailing_slash();
+    let (port, _h) = spawn_server(router).await;
+
+    // The route was registered without a trailing slash; with normalization
+    // enabled, a request with one still reaches it.
+    let res = client()
+        .get(format!("http://127.0.0.1:{}/about/", port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "ok");
+}
+
+#[tokio::test]
+async fn test_normalize_trailing_slash_off_by_default_still_404s() {
+    async fn handler() -> &'static str {
+        "ok"
+    }
+    // No `.normalize_trailing_slash()` call — strict Axum-like behavior applies.
+    let (port, _h) = spawn_server(Router::new().route("/about", get(handler))).await;
+
+    let res = client()
+        .get(format!("http://127.0.0.1:{}/about/", port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 404);
 }

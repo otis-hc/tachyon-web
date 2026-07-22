@@ -156,26 +156,91 @@ allow-list — set once for every WebSocket route via
 
 ## Feature flags
 
+This list is deliberately shaped like [Axum's own feature flags](https://docs.rs/axum/latest/axum/#feature-flags) —
+same names, same defaults, for every capability Axum also has:
+
 | Flag | Default | Enables |
 |---|---|---|
-| `tls` | ✅ | TLS via `rustls` + `aws-lc-rs` |
-| `http2` | ✅ | HTTP/2 (requires `tls`) |
-| `csp` | ✅ | Automatic CSP nonce/hash generation |
-| `cert-gen` | ✅ | Self-signed certificate generation (`tls::generate_self_signed_cert`) |
-| `tls1.3-only` | ✅ | Restrict TLS to 1.3 (drop for TLS 1.2 fallback) |
-| `http3` |  | HTTP/3 over QUIC via `s2n-quic`. Off by default — it's a large, young dependency (QUIC parses attacker-controlled UDP datagrams pre-authentication) that most deployments don't need; enable explicitly if you do |
-| `lets-encrypt` |  | Fully automatic Let's Encrypt certificate management |
+| `http1` | ✅ | Enables hyper's `http1` support |
+| `http2` | ✅ | Enables hyper's `http2` support. Over plain TCP this is cleartext HTTP/2 ("h2c" — `serve_http` detects the connection preface, no ALPN/TLS needed); over TLS it's negotiated via ALPN. **Note:** Axum ships `http2` off by default — Tachyon ships it on, since h2c-with-zero-config is a deliberate differentiator |
+| `json` | ✅ | Enables the `Json` extractor/response type |
+| `matched-path` | ✅ | Enables capturing of every request's router path and the `MatchedPath` extractor |
+| `original-uri` | ✅ | Enables capturing of every request's original URI and the `OriginalUri` extractor |
+| `tokio` | ✅ | Marker feature kept for naming parity with Axum's own `tokio` flag — Tachyon bundles its own `tokio`-based `Server` unconditionally, so there's nothing left to gate once this is off |
+| `tower-log` | ✅ | Enables `tower`'s `log` feature (only relevant together with the `tower` feature below) |
+| `tracing` | ✅ | Marker feature kept for naming parity — `hyper` itself depends on `tracing` unconditionally, so disabling this doesn't remove the dependency the way it does for Axum |
+| `form` | ✅ | Enables the `Form` extractor |
+| `query` | ✅ | Enables the `Query` extractor |
+| `macros` |  | *(not yet implemented — no proc-macro equivalent to Axum's `#[debug_handler]` exists in Tachyon yet)* |
+| `multipart` |  | *(not yet implemented — no `multipart/form-data` parser exists in Tachyon yet)* |
 | `ws` |  | WebSocket support (RFC 6455) |
+
+Tachyon's own additions, beyond anything Axum has — matching how Axum treats
+its own extras like `ws`, these default off too:
+
+| Flag | Default | Enables |
+|---|---|---|
+| `tls` |  | TLS via `rustls` + `aws-lc-rs` |
+| `csp` |  | Automatic CSP nonce/hash generation |
+| `cert-gen` |  | Self-signed certificate generation (`tls::generate_self_signed_cert`); requires `tls` |
+| `http3` |  | HTTP/3 over QUIC via `s2n-quic`; requires `tls`. It's a large, young dependency (QUIC parses attacker-controlled UDP datagrams pre-authentication) that most deployments don't need; enable explicitly if you do |
+| `lets-encrypt` |  | Fully automatic Let's Encrypt certificate management; requires `tls`, `cert-gen` |
 | `sse` |  | Server-Sent Events (`response::sse::{Event, Sse, KeepAlive}`) |
 | `tower` |  | Bridge `tower::Service`/`tower::Layer` (e.g. existing `tower-http` layers) into the router — also implements `tower::Service` for `CompiledRouter` so `app.oneshot(req)` works |
 | `fips` |  | Enforce FIPS-mode cryptography at startup; refuses to start otherwise |
 
-Disable the default set with `default-features = false` and opt back into
-only what you need, e.g.:
+There used to be a `tls1.3-only` feature to pin TLS to 1.3-only at compile
+time; it's gone — `Server::crypto_provider`/`start_https_with_config` already
+give full control over protocol versions and cipher suites via a plain
+`rustls::ServerConfig` you build yourself, which is a strictly more flexible
+knob than a single Cargo feature.
+
+At least one of `http1`/`http2` must stay enabled (there's a friendly
+`compile_error!` if you disable both — a server with no protocol support isn't
+meaningful). Enable only what you need, e.g. HTTP/1.1 + HTTP/2 + TLS with
+everything else off:
 
 ```toml
-tachyon-web = { version = "0.0.1", default-features = false, features = ["tls", "http2"] }
+tachyon-web = { version = "0.0.1", default-features = false, features = ["http1", "http2", "tls"] }
 ```
+
+Or the smallest possible build — HTTP/1.1 cleartext only, no JSON/Form/Query/
+MatchedPath/OriginalUri, no TLS, no crypto deps at all:
+
+```toml
+tachyon-web = { version = "0.0.1", default-features = false, features = ["http1"] }
+```
+
+### HTTP/2 over cleartext (h2c)
+
+With the (default) `http2` feature, `Server::serve_http` transparently speaks
+HTTP/2 over plain, unencrypted TCP — no TLS, no ALPN. This is "h2c" / "HTTP/2
+with prior knowledge": the server peeks at each connection's first bytes and
+switches to an HTTP/2 stack if it sees the HTTP/2 client preface, falling back
+to HTTP/1.1 otherwise. Browsers don't support it (they only ever negotiate
+HTTP/2 via TLS ALPN), but plenty of non-browser clients do — `curl
+--http2-prior-knowledge`, gRPC clients, and internal service meshes where TLS
+is terminated upstream (a load balancer, a sidecar) and re-encrypting hop-by-hop
+would be redundant.
+
+### Trailing-slash normalization
+
+By default, routing is strict like Axum's: `/foo` and `/foo/` are distinct
+routes, full stop. If you want the common convenience behavior — treating them
+as the same route — without pulling in `tower`/`tower-http`'s
+`NormalizePathLayer` just for that, opt in natively:
+
+```rust,no_run
+# use tachyon_web::{Router, get};
+# async fn handler() -> &'static str { "ok" }
+let _app: Router<()> = Router::new()
+    .route("/about", get(handler))
+    .normalize_trailing_slash();
+```
+
+This strips a single trailing `/` from the incoming request's path before
+routing (mirroring `NormalizePathLayer`'s own behavior — an in-place
+normalization, not a redirect), so `/about/` reaches the `/about` route too.
 
 ## Minimum supported Rust version
 

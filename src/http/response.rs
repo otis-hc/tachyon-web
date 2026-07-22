@@ -13,6 +13,7 @@ use http_body_util::combinators::UnsyncBoxBody as BoxBody;
 use hyper::body::{Body as HyperBody, Frame, SizeHint};
 use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Response, StatusCode};
+#[cfg(feature = "json")]
 use serde::Serialize;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -218,13 +219,16 @@ where
     }
 }
 
+#[cfg(feature = "json")]
 thread_local! {
     static JSON_WRITE_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(1024));
 }
 
-/// A JSON response.
+/// A JSON response. Requires the `json` feature.
+#[cfg(feature = "json")]
 pub use crate::routing::extract::Json;
 
+#[cfg(feature = "json")]
 impl<T> IntoResponse for Json<T>
 where
     T: Serialize,
@@ -574,7 +578,9 @@ mod tests {
         assert!(matches!(f3, Poll::Ready(None)));
     }
 
+    #[cfg(feature = "json")]
     struct FailSerialize;
+    #[cfg(feature = "json")]
     impl Serialize for FailSerialize {
         fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
         where
@@ -604,9 +610,12 @@ mod tests {
             "application/octet-stream"
         );
 
-        let fail_json = Json(FailSerialize);
-        let r4 = fail_json.into_response();
-        assert_eq!(r4.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        #[cfg(feature = "json")]
+        {
+            let fail_json = Json(FailSerialize);
+            let r4 = fail_json.into_response();
+            assert_eq!(r4.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
 
         let mut h = HeaderMap::new();
         let _ = h.insert("x-custom", HeaderValue::from_static("val"));

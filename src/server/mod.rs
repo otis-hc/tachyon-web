@@ -7,7 +7,7 @@
 //!
 //! | Method | Protocol | Feature flag |
 //! |---|---|---|
-//! | [`serve_http`] | HTTP/1.1 plain TCP | *(always)* |
+//! | [`serve_http`] | HTTP/1.1 plain TCP (+ HTTP/2 cleartext "h2c" with `http2`) | *(always)* |
 //! | [`serve_https`] | HTTP/1.1 + HTTP/2 over TLS | `tls` |
 //! | [`serve_https_config`] | Same but with custom `ServerConfig` | `tls` |
 //! | [`serve_h3`] | HTTP/3 over QUIC | `http3` |
@@ -38,12 +38,13 @@ use crate::http::response::Body;
 use hyper::service::service_fn;
 #[cfg(feature = "tls")]
 use hyper::{Request, Response};
-#[cfg(feature = "tls")]
+#[cfg(any(feature = "cert-gen", feature = "lets-encrypt", feature = "http3"))]
 use tokio_rustls::TlsAcceptor;
 
 /// Default read timeout for both plaintext and TLS connections.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default handshake timeout for TLS connections.
+#[cfg(feature = "tls")]
 pub(crate) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
 thread_local! {
@@ -105,6 +106,12 @@ where
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&rt, async move {
                     IS_LOCAL_WORKER.with(|flag| flag.set(true));
+
+                    // Only used to bind the HTTP->HTTPS redirect listener, which only
+                    // exists when TLS is enabled — kept alive here so the parameter
+                    // isn't flagged as unused in non-`tls` builds.
+                    #[cfg(not(feature = "tls"))]
+                    let _ = &redirect_info;
 
                     #[cfg(feature = "tls")]
                     if let Some((r_addr, https_port)) = redirect_info {
@@ -364,7 +371,7 @@ where
         enforce_fips_compliance()?;
 
         // Ensure ALPN includes HTTP/3 and standard HTTP/2 / HTTP/1.1
-        config.alpn_protocols = vec![b"h3".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()];
+        config.alpn_protocols = alpn_protocols(true);
         let config = Arc::new(config);
 
         // Start HTTP/3 QUIC Server
@@ -534,11 +541,7 @@ where
 
         // Build the TLS config backed by the ACME hot-swap resolver.
         let provider = self.get_crypto_provider();
-        let versions: &[&rustls::SupportedProtocolVersion] = if cfg!(feature = "tls1.3-only") {
-            &[&rustls::version::TLS13]
-        } else {
-            &[&rustls::version::TLS13, &rustls::version::TLS12]
-        };
+        let versions: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13, &rustls::version::TLS12];
         let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(versions)
             .map_err(|e| {
@@ -552,11 +555,11 @@ where
 
         #[cfg(feature = "http3")]
         {
-            tls_config.alpn_protocols = vec![b"h3".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()];
+            tls_config.alpn_protocols = alpn_protocols(true);
         }
         #[cfg(not(feature = "http3"))]
         {
-            tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            tls_config.alpn_protocols = alpn_protocols(false);
         }
 
         let tls_config = Arc::new(tls_config);
@@ -653,11 +656,11 @@ where
             })?;
 
         let provider = self.get_crypto_provider();
-        let versions: &[&rustls::SupportedProtocolVersion] = if cfg!(feature = "tls1.3-only") {
-            &[&rustls::version::TLS13]
-        } else {
-            &[&rustls::version::TLS13, &rustls::version::TLS12]
-        };
+        // See the equivalent comment in `serve_all_acme` — both TLS 1.3 and 1.2
+        // are offered by default; pass a custom `rustls::ServerConfig` via
+        // `start_https_with_config` for stricter version pinning.
+        let versions: &[&rustls::SupportedProtocolVersion] =
+            &[&rustls::version::TLS13, &rustls::version::TLS12];
         let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(versions)
             .map_err(|e| {
@@ -677,11 +680,11 @@ where
 
         #[cfg(feature = "http3")]
         {
-            tls_config.alpn_protocols = vec![b"h3".to_vec(), b"h2".to_vec(), b"http/1.1".to_vec()];
+            tls_config.alpn_protocols = alpn_protocols(true);
         }
         #[cfg(not(feature = "http3"))]
         {
-            tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            tls_config.alpn_protocols = alpn_protocols(false);
         }
 
         let tls_config = Arc::new(tls_config);
@@ -742,7 +745,7 @@ where
         Ok(())
     }
 
-    #[cfg(feature = "tls")]
+    #[cfg(any(feature = "cert-gen", feature = "lets-encrypt"))]
     fn get_crypto_provider(&self) -> Arc<rustls::crypto::CryptoProvider> {
         self.custom_crypto_provider.as_ref().map_or_else(
             || {
@@ -759,27 +762,22 @@ where
                         rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
                     ];
 
-                    let cipher_suites = if cfg!(feature = "tls1.3-only") {
-                        vec![
-                            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-                            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-                            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
-                        ]
-                    } else {
-                        vec![
-                            // TLS 1.3
-                            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-                            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-                            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
-                            // TLS 1.2
-                            rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-                            rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-                            rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-                            rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-                            rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                            rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-                        ]
-                    };
+                    // Both TLS 1.3 and 1.2 suites are always offered — pass a custom
+                    // `crypto_provider`/`ServerConfig` (see `Server::crypto_provider`)
+                    // if you need to pin to a narrower set.
+                    let cipher_suites = vec![
+                        // TLS 1.3
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                        // TLS 1.2
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                    ];
 
                     Arc::new(rustls::crypto::CryptoProvider {
                         cipher_suites,
@@ -811,9 +809,26 @@ pub(crate) fn enforce_fips_compliance() -> Result<(), std::io::Error> {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
+/// Builds the ALPN protocol list for a TLS `ServerConfig`, in preference order,
+/// matching whichever of `http3`/`http2`/`http1` are actually compiled in — so
+/// TLS never advertises a protocol the connection-handling code (gated on the
+/// same features, see `server/http.rs`) has no branch to serve it with.
+#[cfg(feature = "tls")]
+fn alpn_protocols(include_h3: bool) -> Vec<Vec<u8>> {
+    let mut protocols = Vec::with_capacity(3);
+    if include_h3 {
+        protocols.push(b"h3".to_vec());
+    }
+    #[cfg(feature = "http2")]
+    protocols.push(b"h2".to_vec());
+    #[cfg(feature = "http1")]
+    protocols.push(b"http/1.1".to_vec());
+    protocols
+}
+
 /// Parses the port number from a bind address string (e.g., `"0.0.0.0:443"`).
 /// Falls back to `default_port` if parsing fails.
-#[cfg(feature = "tls")]
+#[cfg(any(feature = "cert-gen", feature = "lets-encrypt"))]
 fn parse_port(addr: &str, default_port: u16) -> u16 {
     addr.split(':')
         .next_back()
@@ -975,7 +990,7 @@ impl RustlsConfig {
             .with_single_cert(cert_chain, key_der)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
-        server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        server_config.alpn_protocols = alpn_protocols(false);
 
         Ok(Self {
             server_config: Arc::new(server_config),

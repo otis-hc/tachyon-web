@@ -218,14 +218,23 @@ where
     ///
     /// Builds the string with a single pre-sized allocation and avoids
     /// an intermediate `Vec` — called only on 405 responses.
+    ///
+    /// Matches Axum's format: comma-joined with no space, and — since a `GET`
+    /// handler transparently answers `HEAD` requests too (see
+    /// `handle_request`'s `is_head` fallback) — `HEAD` is listed whenever
+    /// `GET` is registered, even without an explicit `HEAD` handler.
     fn allow_header(&self) -> String {
         let mut out = String::with_capacity(48);
+        let implicit_head = self.handlers[IDX_GET].is_some() && self.handlers[IDX_HEAD].is_none();
         for (i, name) in METHOD_NAMES.iter().enumerate() {
             if self.handlers[i].is_some() {
                 if !out.is_empty() {
-                    out.push_str(", ");
+                    out.push(',');
                 }
                 out.push_str(name);
+                if i == IDX_GET && implicit_head {
+                    out.push_str(",HEAD");
+                }
             }
         }
         out
@@ -469,6 +478,8 @@ pub struct Router<S = ()> {
     fallback: Option<BoxedHandler<S>>,
     method_not_allowed_fallback: Option<BoxedHandler<S>>,
     state: Option<Arc<S>>,
+    /// Opt-in trailing-slash normalization (see [`Router::normalize_trailing_slash`]).
+    normalize_trailing_slash: bool,
     #[cfg(feature = "ws")]
     ws_allowed_origins: Option<Arc<[std::borrow::Cow<'static, str>]>>,
     /// Lazily populated the first time this exact `Router` is driven as a
@@ -554,11 +565,33 @@ where
             fallback: None,
             method_not_allowed_fallback: None,
             state: None,
+            normalize_trailing_slash: false,
             #[cfg(feature = "ws")]
             ws_allowed_origins: None,
             #[cfg(feature = "tower")]
             compiled: None,
         }
+    }
+
+    /// Opt in to trailing-slash normalization: strips a single trailing `/`
+    /// from the incoming request's path *before* routing, so `/foo` and
+    /// `/foo/` reach the same route.
+    ///
+    /// By default (matching Axum) routing is strict — `/foo` and `/foo/` are
+    /// distinct routes, and a mismatch 404s. This opts into the common
+    /// convenience behavior natively, without pulling in `tower`/`tower-http`
+    /// just for `tower_http::normalize_path::NormalizePathLayer` — this method
+    /// mirrors that layer's own semantics exactly (an in-place path
+    /// normalization applied once per request, not a redirect), just built in.
+    ///
+    /// Only meaningful on the outermost `Router` you actually `.compile()` (or
+    /// hand to a `Server`) — like `NormalizePathLayer`, it operates on the
+    /// whole incoming request before any route matching happens, so setting it
+    /// on a router later merged/nested into another has no effect.
+    #[must_use]
+    pub const fn normalize_trailing_slash(mut self) -> Self {
+        self.normalize_trailing_slash = true;
+        self
     }
 
     /// Configure a single, app-wide `Origin` allow-list applied to **every**
@@ -626,6 +659,7 @@ where
             fallback: new_fallback,
             method_not_allowed_fallback: new_method_not_allowed_fallback,
             state: None,
+            normalize_trailing_slash: self.normalize_trailing_slash,
             #[cfg(feature = "ws")]
             ws_allowed_origins: self.ws_allowed_origins,
             #[cfg(feature = "tower")]
@@ -1108,6 +1142,7 @@ where
             fallback: self.fallback,
             method_not_allowed_fallback: self.method_not_allowed_fallback,
             state,
+            normalize_trailing_slash: self.normalize_trailing_slash,
             #[cfg(feature = "ws")]
             ws_allowed_origins: self.ws_allowed_origins,
         })
@@ -1163,6 +1198,7 @@ pub struct CompiledRouter<S> {
     fallback: Option<BoxedHandler<S>>,
     method_not_allowed_fallback: Option<BoxedHandler<S>>,
     state: Arc<S>,
+    normalize_trailing_slash: bool,
     #[cfg(feature = "ws")]
     ws_allowed_origins: Option<Arc<[std::borrow::Cow<'static, str>]>>,
 }
@@ -1264,6 +1300,30 @@ pub(crate) fn strip_uri_prefix(req: &mut Request<Body>, prefix: &str) {
     }
 }
 
+/// Strips a single trailing `/` from `req`'s `Uri` path in place (used by
+/// [`Router::normalize_trailing_slash`]), preserving the query string and
+/// never stripping the root `/` itself. Mirrors
+/// `tower_http::normalize_path::NormalizePathLayer`'s own behavior: an
+/// in-place normalization applied before routing, not a redirect.
+fn strip_trailing_slash(req: &mut Request<Body>) {
+    let path = req.uri().path();
+    if path.len() <= 1 || !path.ends_with('/') {
+        return;
+    }
+    let new_path = &path[..path.len() - 1];
+    let path_and_query = match req.uri().query() {
+        Some(q) if !q.is_empty() => format!("{new_path}?{q}"),
+        _ => new_path.to_string(),
+    };
+    let mut parts = req.uri().clone().into_parts();
+    if let Ok(pq) = path_and_query.parse() {
+        parts.path_and_query = Some(pq);
+    }
+    if let Ok(new_uri) = hyper::Uri::from_parts(parts) {
+        *req.uri_mut() = new_uri;
+    }
+}
+
 impl<S> CompiledRouter<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -1273,11 +1333,13 @@ where
     /// # Trailing-slash handling
     ///
     /// Tachyon follows the same semantics as Axum: routes are matched **exactly**.
-    /// If no exact match is found, we attempt a single trailing-slash normalisation
-    /// (add or strip one `/`) **without redirecting** — we just try the other variant
-    /// in-process. We do **not** perform case-folding, which would silently obscure
-    /// bugs and change observable behavior.
-    /// Route an incoming request, returning the resulting HTTP response.
+    /// `/foo` and `/foo/` are distinct routes — a request for one does **not**
+    /// fall back to a route registered under the other, unless the router opted
+    /// into [`Router::normalize_trailing_slash`], in which case a trailing `/`
+    /// is stripped from the request path before matching (in-place, not a
+    /// redirect — the same behavior as `tower_http`'s `NormalizePathLayer`). We
+    /// also do **not** perform case-folding, which would silently obscure bugs
+    /// and change observable behavior.
     ///
     /// This is the hot path: the `matchit` radix-tree lookup is `O(path_len)`,
     /// challenge interception is a single prefix check, and method dispatch
@@ -1285,6 +1347,10 @@ where
     #[inline]
     pub async fn handle_request(&self, req: Request<Body>) -> Response<Body> {
         let mut req = req;
+
+        if self.normalize_trailing_slash {
+            strip_trailing_slash(&mut req);
+        }
 
         #[cfg(feature = "ws")]
         if let Some(origins) = &self.ws_allowed_origins {
@@ -1310,30 +1376,17 @@ where
             }
         }
 
-        let (method_router, params): RouteResolution<'_, S> = if let Some(r) = self.resolve(path) {
-            r
-        } else {
-            // Try with trailing slash toggled: strip if ends with /, else add /
-            let alt = if path.ends_with('/') && path.len() > 1 {
-                std::borrow::Cow::Borrowed(&path[..path.len() - 1])
-            } else {
-                let mut p = String::with_capacity(path.len() + 1);
-                p.push_str(path);
-                p.push('/');
-                std::borrow::Cow::Owned(p)
-            };
-            match self.resolve(&alt) {
-                Some(r) => r,
-                None => {
-                    return if let Some(fb) = &self.fallback {
-                        fb(req, self.state.clone()).await
-                    } else {
-                        Response::builder()
-                            .status(StatusCode::NOT_FOUND)
-                            .body(Body::full(Bytes::from_static(b"Not Found")))
-                            .unwrap_or_else(|_| Response::new(Body::empty()))
-                    };
-                }
+        let (method_router, params): RouteResolution<'_, S> = match self.resolve(path) {
+            Some(r) => r,
+            None => {
+                return if let Some(fb) = &self.fallback {
+                    fb(req, self.state.clone()).await
+                } else {
+                    Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::full(Bytes::from_static(b"Not Found")))
+                        .unwrap_or_else(|_| Response::new(Body::empty()))
+                };
             }
         };
 
@@ -1343,21 +1396,27 @@ where
             let _ = req.extensions_mut().insert(PathParams(params));
         }
 
-        let _ = req
-            .extensions_mut()
-            .insert(crate::routing::extract::MatchedPath(
-                method_router.matched_path.clone(),
-            ));
+        #[cfg(feature = "matched-path")]
+        {
+            let _ = req
+                .extensions_mut()
+                .insert(crate::routing::extract::MatchedPath(
+                    method_router.matched_path.clone(),
+                ));
+        }
 
         // If this route was reached through `Router::nest()`, strip the
         // accumulated prefix from the `Uri` the handler sees, preserving the
         // pre-strip path via `OriginalUri` — matching Axum's nested-router
         // semantics (see `Router::nest`'s docs).
         if let Some(prefix) = &method_router.nest_prefix {
-            let original_uri = req.uri().clone();
-            let _ = req
-                .extensions_mut()
-                .insert(crate::routing::extract::OriginalUri(original_uri));
+            #[cfg(feature = "original-uri")]
+            {
+                let original_uri = req.uri().clone();
+                let _ = req
+                    .extensions_mut()
+                    .insert(crate::routing::extract::OriginalUri(original_uri));
+            }
             strip_uri_prefix(&mut req, prefix);
         }
 
@@ -1404,7 +1463,7 @@ where
             let names = &m.value.param_names;
             let mut p = Vec::with_capacity(m.params.len());
             for (name, (_, v)) in names.iter().zip(m.params.iter()) {
-                let decoded = percent_decode(v)?.into_owned();
+                let decoded = percent_decode(v).map_or_else(|| v.to_string(), std::borrow::Cow::into_owned);
                 p.push((name.clone(), decoded));
             }
             p
@@ -1506,26 +1565,26 @@ mod tests {
         assert!(!allow_str.contains("PATCH"), "Allow: {allow_str}");
     }
 
-    // ── trailing slash normalisation ─────────────────────────────────────────
+    // ── trailing slash strictness (matches Axum: /foo and /foo/ are distinct) ──
 
     #[tokio::test]
-    async fn test_trailing_slash_strip() {
+    async fn test_trailing_slash_not_stripped() {
         let router = compile_app();
-        // "/user/5/" should match "/user/:id"
+        // "/user/5/" must NOT match "/user/:id" — Axum treats these as distinct routes.
         let resp = router.handle_request(make_req("GET", "/user/5/")).await;
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
-    async fn test_trailing_slash_add() {
-        // register route with trailing slash, request without
+    async fn test_trailing_slash_not_added() {
+        // register route with trailing slash, request without — must NOT match.
         let router = Router::new()
             .route("/about/", get(handle_root))
             .with_state::<()>(())
             .compile()
             .expect("compile");
         let resp = router.handle_request(make_req("GET", "/about")).await;
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     // ── case sensitivity ──────────────────────────────────────────────────────
@@ -1692,6 +1751,7 @@ mod tests {
         assert_eq!(&body[..], b"/users/42");
     }
 
+    #[cfg(feature = "original-uri")]
     #[tokio::test]
     async fn test_nest_original_uri_preserves_full_path() {
         use crate::routing::extract::OriginalUri;
@@ -1764,6 +1824,7 @@ mod tests {
 
     // ── MatchedPath ───────────────────────────────────────────────────────────
 
+    #[cfg(feature = "matched-path")]
     #[tokio::test]
     async fn test_matched_path_returns_route_pattern() {
         use crate::routing::extract::MatchedPath;
@@ -1787,6 +1848,7 @@ mod tests {
         assert_eq!(&body[..], b"/users/{id}");
     }
 
+    #[cfg(feature = "matched-path")]
     #[tokio::test]
     async fn test_matched_path_missing_returns_500() {
         use crate::routing::extract::{FromRequestParts, MatchedPath};
