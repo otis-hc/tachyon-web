@@ -287,13 +287,13 @@ pub struct AcmeManager {
 }
 
 /// Minimum time remaining before renewal is triggered.
-const RENEW_THRESHOLD: Duration = Duration::from_secs(30 * 24 * 3600); // 30 days
+const RENEW_THRESHOLD: Duration = Duration::from_hours(30 * 24); // 30 days
 /// How often the background loop wakes up to check cert validity.
-const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600); // 24 hours
+const CHECK_INTERVAL: Duration = Duration::from_hours(24);
 /// Initial backoff delay on provisioning failure.
-const BACKOFF_INITIAL: Duration = Duration::from_secs(5 * 60); // 5 min
+const BACKOFF_INITIAL: Duration = Duration::from_mins(5);
 /// Maximum backoff delay on repeated provisioning failures.
-const BACKOFF_MAX: Duration = Duration::from_secs(6 * 3600); // 6 hours
+const BACKOFF_MAX: Duration = Duration::from_hours(6);
 
 impl AcmeManager {
     /// Creates a new `AcmeManager` and ensures the cache directory exists.
@@ -979,7 +979,7 @@ mod min_der {
             // we land somewhere plausible rather than pinning the exact instant, so
             // this test isn't fragile to rcgen ever changing its default.
             let parsed = parse_not_after(cert.der().as_ref()).unwrap();
-            let year_2170 = SystemTime::UNIX_EPOCH + Duration::from_secs(60 * 60 * 24 * 365 * 200);
+            let year_2170 = SystemTime::UNIX_EPOCH + Duration::from_hours(24 * 365 * 200);
             assert!(parsed > year_2170, "expected a far-future notAfter, got {parsed:?}");
         }
     }

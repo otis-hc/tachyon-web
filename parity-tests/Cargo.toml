@@ -9,7 +9,7 @@ description = "Golden-response tests proving tachyon-web's behavior matches real
 path = "src/lib.rs"
 
 [dependencies]
-tachyon-web = { path = "..", features = ["tls", "http2", "csp", "cert-gen", "tower", "ws", "sse"] }
+tachyon-web = { path = "..", features = ["tls", "http2", "cert-gen", "tower", "ws", "sse"] }
 axum = { workspace = true }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 hyper = { version = "1" }

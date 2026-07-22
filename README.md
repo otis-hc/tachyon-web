@@ -5,40 +5,79 @@
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](#minimum-supported-rust-version)
 
+> ## ⚠️ Pre-release software — read before depending on this
+>
+> Tachyon-Web is **pre-1.0, and pre-0.1** (`0.0.x`) — it hasn't had a single
+> "somehow stable" release yet. That means:
+>
+> - **Breaking changes can land in any release** while we're still at `0.0.x`.
+> - **Logical bugs are expected to exist.** We cannot guarantee this crate is
+>   free of them — no team can honestly claim that about a project this size,
+>   least of all a young one. What we *can* guarantee: every line compiles
+>   under `#![forbid(unsafe_code)]` (a hard compiler error if violated, not a
+>   promise), and the code follows established best practices for input
+>   handling, resource limits, and request lifecycle management throughout.
+>   That makes the *memory-safety* class of bugs (buffer overflows, use-after-free,
+>   data races) essentially off the table, and meaningfully lowers — but does
+>   **not** eliminate — the risk of things like resource-exhaustion (DoS) bugs
+>   or accidental data exposure. Best practices reduce risk; they don't prove
+>   its absence, especially in a project this young.
+> - **This is not (yet) a mainstream, battle-tested crate.** If you're building
+>   something where an outage or a security incident is unacceptable — payments,
+>   healthcare, anything regulated, anything with a real on-call rotation — use
+>   [`axum`](https://crates.io/crates/axum) instead. It's maintained by a real
+>   team, it's been in production at scale for years, and that track record is
+>   worth more than anything on this page.
+>
+> **Where Tachyon-Web *does* fit:** side projects, internal tools, prototypes,
+> and anyone enthusiastic about a framework that pairs Axum's API with more
+> aggressive performance work and some genuinely nice quality-of-life defaults.
+> If that's you — for a non-critical workload, or just to kick the tires — we'd
+> genuinely love for you to try it and tell us what broke. A crate like this
+> only gets to grow up into something people can rely on if people are willing
+> to use it early and report back. We're not going to pretend we're something
+> we're not, but we're also not going to pretend adoption doesn't matter.
+
 A high-performance, multi-protocol web framework for Rust, built natively on
 [`hyper`](https://docs.rs/hyper) and [`s2n-quic`](https://docs.rs/s2n-quic).
 
-Tachyon-Web follows an **Axum-compatible API** — `Router`, `.route()`, and typed
-extractors (`Path`, `Query`, `Json`, `State`) work the way you already expect —
-while handling HTTP/1.1, HTTP/2, HTTP/3, and TLS (including fully automatic
-Let's Encrypt certificate management) as first-class, built-in features instead
-of separate crates you have to wire together yourself.
-
-> **Status:** pre-1.0 (`0.0.x`). The API is functional and tested but may still
-> change before a stable release.
+Tachyon-Web in one sentence: **Axum's API and safety story, Actix's performance
+instincts, and Salvo's "batteries-included" approach to the stuff every real
+deployment eventually needs** — HTTP/1.1, HTTP/2 (including cleartext h2c),
+HTTP/3, and fully automatic Let's Encrypt certificate management, all built in
+rather than assembled from five separate crates.
 
 ## Why Tachyon-Web
 
-- **Axum-like ergonomics.** Most Axum handlers compile against Tachyon-Web
-  without modification. The main difference is middleware: Tachyon-Web uses its
-  own native `.hoop()` middleware instead of `tower::Layer` by design, to avoid
-  the overhead Tower's generic `Service` abstraction introduces on the hot path.
+- **Axum's API, kept.** `Router`, `.route()`, and typed extractors (`Path`,
+  `Query`, `Json`, `State`) work the way you already expect, and the Cargo
+  feature flags are deliberately named and defaulted to match Axum's own (see
+  [Feature flags](#feature-flags)) — porting a handler over should feel like
+  nothing changed. The one deliberate departure is middleware: Tachyon-Web uses
+  its own native `.hoop()` middleware instead of `tower::Layer`, to avoid the
+  overhead Tower's generic `Service` abstraction introduces on the hot path.
   Tower middleware/services remain available as an opt-in bridge (the `tower`
-  feature) for cases where reusing an existing `tower-http` layer is worth more
-  than the overhead.
-- **Effortless TLS.** Starting an HTTPS server is one call. Automatic Let's
-  Encrypt provisioning, renewal, and zero-downtime hot-swap are built in — no
-  external CLI tools, shell scripts, or cron jobs.
-- **One dependency, three protocols.** HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) are
-  handled by the same `Router` and the same handlers; you choose which
-  protocols to serve at the `Server` call site, not at the routing layer.
-- **Performance-first internals.** Zero-copy static file serving with an
-  in-memory cache, lock-free hot paths, per-core `SO_REUSEPORT` worker threads,
-  and allocation-free routing for the common case (arity-0 handlers, no path
-  params) are the default, not an opt-in mode.
-- **Security features built in, not bolted on.** Automatic per-request CSP
-  nonce injection or build-time CSP hashing for static assets, path-traversal
-  and symlink-escape hardening in the static file server, and an opt-in
+  feature) for when reusing an existing `tower-http` layer is worth more than
+  that overhead.
+- **Actix-tier performance, without giving up safety.** Per-core
+  `SO_REUSEPORT` worker threads, allocation-free routing for the common case
+  (arity-0 handlers, no path params), zero-copy static file serving with an
+  in-memory cache, and lock-free hot paths — all with `#![forbid(unsafe_code)]`
+  enforced crate-wide. We benchmark directly against Axum and Actix-Web (see
+  `benches/`) and treat any regression against either as a bug.
+  - This is a live, working effort, not a settled claim — we still track a
+    concrete, measured gap against Actix (currently ~340k vs ~300k req/sec on
+    identical hardware for the same trivial handler, see `benches/optimistic`).
+    We'd rather be honest about an open gap than assert we're "fast" and leave
+    it at that.
+- **Salvo-style batteries included.** Starting an HTTPS server is one call.
+  Automatic Let's Encrypt provisioning, renewal, and zero-downtime hot-swap
+  are built in — no external CLI tools, shell scripts, or cron jobs. HTTP/1.1,
+  HTTP/2 (cleartext or over TLS), and HTTP/3 (QUIC) are handled by the same
+  `Router` and the same handlers; you choose which protocols to serve at the
+  `Server` call site, not at the routing layer.
+- **Security features built in, not bolted on.** Path-traversal and
+  symlink-escape hardening in the static file server, and an opt-in
   cross-site WebSocket hijacking (CSWSH) guard you can enable once for the
   whole app.
 
@@ -156,23 +195,26 @@ allow-list — set once for every WebSocket route via
 
 ## Feature flags
 
-This list is deliberately shaped like [Axum's own feature flags](https://docs.rs/axum/latest/axum/#feature-flags) —
-same names, same defaults, for every capability Axum also has:
+Every flag below is real and load-bearing — it's either compiled into a
+default build right now, or it gates actual code and dependencies that
+disappear when it's off. (An earlier draft of this list carried a couple of
+Axum-named flags — `tokio`, `tracing` — that didn't gate anything in Tachyon;
+we cut them rather than ship a feature flag that's decoration. If a flag is
+listed, flipping it does something.)
+
+Where a capability also exists in Axum, we kept Axum's own flag name and
+default so porting a `Cargo.toml` over is a non-event:
 
 | Flag | Default | Enables |
 |---|---|---|
 | `http1` | ✅ | Enables hyper's `http1` support |
 | `http2` | ✅ | Enables hyper's `http2` support. Over plain TCP this is cleartext HTTP/2 ("h2c" — `serve_http` detects the connection preface, no ALPN/TLS needed); over TLS it's negotiated via ALPN. **Note:** Axum ships `http2` off by default — Tachyon ships it on, since h2c-with-zero-config is a deliberate differentiator |
-| `json` | ✅ | Enables the `Json` extractor/response type |
+| `json` | ✅ | Enables the `Json` extractor/response type (and the `serde_json` dependency) |
 | `matched-path` | ✅ | Enables capturing of every request's router path and the `MatchedPath` extractor |
 | `original-uri` | ✅ | Enables capturing of every request's original URI and the `OriginalUri` extractor |
-| `tokio` | ✅ | Marker feature kept for naming parity with Axum's own `tokio` flag — Tachyon bundles its own `tokio`-based `Server` unconditionally, so there's nothing left to gate once this is off |
-| `tower-log` | ✅ | Enables `tower`'s `log` feature (only relevant together with the `tower` feature below) |
-| `tracing` | ✅ | Marker feature kept for naming parity — `hyper` itself depends on `tracing` unconditionally, so disabling this doesn't remove the dependency the way it does for Axum |
 | `form` | ✅ | Enables the `Form` extractor |
 | `query` | ✅ | Enables the `Query` extractor |
-| `macros` |  | *(not yet implemented — no proc-macro equivalent to Axum's `#[debug_handler]` exists in Tachyon yet)* |
-| `multipart` |  | *(not yet implemented — no `multipart/form-data` parser exists in Tachyon yet)* |
+| `tower-log` | ✅ | Enables `tower`'s own `log` feature — only has an effect together with the `tower` feature below |
 | `ws` |  | WebSocket support (RFC 6455) |
 
 Tachyon's own additions, beyond anything Axum has — matching how Axum treats
@@ -181,19 +223,12 @@ its own extras like `ws`, these default off too:
 | Flag | Default | Enables |
 |---|---|---|
 | `tls` |  | TLS via `rustls` + `aws-lc-rs` |
-| `csp` |  | Automatic CSP nonce/hash generation |
 | `cert-gen` |  | Self-signed certificate generation (`tls::generate_self_signed_cert`); requires `tls` |
-| `http3` |  | HTTP/3 over QUIC via `s2n-quic`; requires `tls`. It's a large, young dependency (QUIC parses attacker-controlled UDP datagrams pre-authentication) that most deployments don't need; enable explicitly if you do |
+| `http3` |  | HTTP/3 over QUIC via `s2n-quic`; requires `tls` |
 | `lets-encrypt` |  | Fully automatic Let's Encrypt certificate management; requires `tls`, `cert-gen` |
 | `sse` |  | Server-Sent Events (`response::sse::{Event, Sse, KeepAlive}`) |
 | `tower` |  | Bridge `tower::Service`/`tower::Layer` (e.g. existing `tower-http` layers) into the router — also implements `tower::Service` for `CompiledRouter` so `app.oneshot(req)` works |
 | `fips` |  | Enforce FIPS-mode cryptography at startup; refuses to start otherwise |
-
-There used to be a `tls1.3-only` feature to pin TLS to 1.3-only at compile
-time; it's gone — `Server::crypto_provider`/`start_https_with_config` already
-give full control over protocol versions and cipher suites via a plain
-`rustls::ServerConfig` you build yourself, which is a strictly more flexible
-knob than a single Cargo feature.
 
 At least one of `http1`/`http2` must stay enabled (there's a friendly
 `compile_error!` if you disable both — a server with no protocol support isn't
@@ -223,29 +258,41 @@ HTTP/2 via TLS ALPN), but plenty of non-browser clients do — `curl
 is terminated upstream (a load balancer, a sidecar) and re-encrypting hop-by-hop
 would be redundant.
 
-### Trailing-slash normalization
-
-By default, routing is strict like Axum's: `/foo` and `/foo/` are distinct
-routes, full stop. If you want the common convenience behavior — treating them
-as the same route — without pulling in `tower`/`tower-http`'s
-`NormalizePathLayer` just for that, opt in natively:
-
-```rust,no_run
-# use tachyon_web::{Router, get};
-# async fn handler() -> &'static str { "ok" }
-let _app: Router<()> = Router::new()
-    .route("/about", get(handler))
-    .normalize_trailing_slash();
-```
-
-This strips a single trailing `/` from the incoming request's path before
-routing (mirroring `NormalizePathLayer`'s own behavior — an in-place
-normalization, not a redirect), so `/about/` reaches the `/about` route too.
-
 ## Minimum supported Rust version
 
 Rust **1.89**, edition 2024. Bumping the MSRV is not considered a breaking
 change while the crate is pre-1.0.
+
+## Acknowledgements
+
+Tachyon-Web didn't arrive at its design in a vacuum — it's a deliberate
+synthesis of ideas we admired in three existing frameworks, and it wouldn't
+look the way it does without them:
+
+- **[Axum](https://github.com/tokio-rs/axum)** is the project's main
+  inspiration and the reason the API looks the way it does. `Router`,
+  extractors, `IntoResponse`, the whole ergonomic shape of writing a handler —
+  we didn't invent that, Axum did, and did it well enough that reimplementing
+  it natively (rather than just depending on it) still felt worth doing. Any
+  time this README says "matches Axum," it means we went and checked, not that
+  we assumed.
+- **[Actix Web](https://github.com/actix/actix-web)** is where most of our
+  performance instincts come from. Per-core `SO_REUSEPORT` worker threads,
+  thread-local buffer reuse, and a healthy respect for what a per-request
+  allocation actually costs at hundreds of thousands of requests per second —
+  these are lessons the Actix team learned and published (in code, in
+  benchmarks, in years of TechEmpower results) well before we came along to
+  learn from them.
+- **[Salvo](https://github.com/salvo-rs/salvo)** shaped our thinking on
+  quality of life: that a web framework can just *handle* TLS, HTTP/3, and
+  Let's Encrypt certificate management as first-class, built-in features,
+  instead of making every user assemble that themselves from five different
+  crates. That "batteries included, not bolted on" instinct is directly
+  downstream of seeing Salvo do it first.
+
+Thank you to the maintainers and contributors of all three projects — for
+the code, the design decisions, and the prior art. We're grateful, and we
+mean it.
 
 ## License
 

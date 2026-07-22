@@ -2,7 +2,7 @@
 name = "tachyon-web"
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.91"
 authors = ["Hacer"]
 readme = "README.md"
 license = "MIT OR Apache-2.0"
@@ -48,7 +48,6 @@ tracing = "0.1"
 matchit = "0.9"
 socket2 = { version = "0.6", features = ["all"] }
 cookie = { version = "0.18", features = ["percent-encode"] }
-base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
 core_affinity = "0.8"
 rustc-hash = "2"
 
@@ -60,6 +59,15 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 # Optional Server-Sent Events support (see the `sse` feature) — just the `Stream`
 # trait definition, not the much heavier `futures`/`futures-util` combinator crates.
 futures-core = { version = "0.3", default-features = false, optional = true }
+# Optional native .onion hidden-service support (see the `tor` feature).
+arti-client = { version = "0.44", default-features = false, features = ["tokio", "rustls", "onion-service-service", "onion-service-client", "vanguards", "static-sqlite"], optional = true }
+tor-hsservice = { version = "0.44", default-features = false, optional = true }
+tor-proto = { version = "0.44", default-features = false, features = ["hs-service"], optional = true }
+tor-cell = { version = "0.44", default-features = false, optional = true }
+safelog = { version = "0.9", default-features = false, optional = true }
+tor-rtcompat = { version = "0.44", default-features = false, features = ["tokio"], optional = true }
+tor-guardmgr = { version = "0.44", default-features = false, features = ["vanguards"], optional = true }
+tor-config = { version = "0.44", default-features = false, optional = true }
 
 [dev-dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "cookies", "form"] }
@@ -90,11 +98,15 @@ query = []
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:aws-lc-rs", "dep:rustls-pemfile"]
 cert-gen = ["dep:rcgen", "tls"]
 http3 = ["dep:s2n-quic", "dep:h3", "dep:s2n-quic-h3", "tls"]
-csp = ["dep:base64", "dep:aws-lc-rs"]
 fips = ["aws-lc-rs?/fips", "rustls?/fips", "instant-acme?/fips", "rcgen?/fips"]
 lets-encrypt = ["dep:instant-acme", "dep:webpki", "dep:serde_json", "tls", "cert-gen"]
 tower = ["dep:tower"]
 sse = ["dep:futures-core", "dep:serde_json"]
+tor = [
+    "dep:arti-client", "dep:tor-hsservice", "dep:tor-proto", "dep:tor-cell",
+    "dep:futures-util", "dep:safelog", "dep:tor-rtcompat", "dep:tor-guardmgr", "dep:tor-config",
+    "tls", "cert-gen",
+]
 
 [workspace]
 members = [

@@ -344,7 +344,7 @@ where
     }
 }
 
-async fn hyper_handler<S>(
+pub(super) async fn hyper_handler<S>(
     state: Arc<Server<S>>,
     req: Request<hyper::body::Incoming>,
     peer: std::net::SocketAddr,

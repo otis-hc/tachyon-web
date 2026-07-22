@@ -1,7 +1,5 @@
 use crate::http::response::{Body, IntoResponse};
 use bytes::Bytes;
-#[cfg(feature = "csp")]
-use hyper::header::CONTENT_SECURITY_POLICY;
 use hyper::{
     Response, StatusCode,
     header::{
@@ -138,17 +136,15 @@ struct StaticAsset {
 ///
 /// ```rust,no_run
 /// use tachyon_web::{Router, ServeDir};
-/// use tachyon_web::security::csp::CspManager;
 ///
 /// # async fn example() -> std::io::Result<()> {
 /// // Simple: serve ./public/ at /, index.html as default
 /// let router: Router = Router::new()
 ///     .serve_static("./public");
 ///
-/// // Advanced: with preloading + CSP auto-hashing
+/// // Advanced: with preloading
 /// let sd = ServeDir::new("./public")
 ///     .index("index.html")
-///     .with_csp(CspManager::new())
 ///     .preload().await?;
 /// let router: Router = Router::new().serve_dir("/", sd);
 /// # let _ = router;
@@ -178,20 +174,13 @@ struct StaticAsset {
 ///   `Content-Disposition: attachment` (forces download, never inline render),
 ///   or
 /// - Sanitize/strip `<script>` (and other active content) from SVGs before
-///   they land in the served directory, or
-/// - Attach a CSP via [`with_csp`](Self::with_csp) that constrains
-///   `script-src`/`object-src` for that route — note this only helps for HTML
-///   responses in this crate (the CSP auto-hasher only inspects `text/html`
-///   files), so it does not by itself cover a directly-navigated `.svg`
-///   response.
+///   they land in the served directory.
 #[derive(Clone, Debug)]
 pub struct ServeDir {
     base_path: PathBuf,
     memory_cache: Option<Arc<HashMap<String, StaticAsset>>>,
     index_file: Option<String>,
     cache_config: CacheConfig,
-    #[cfg(feature = "csp")]
-    csp_manager: Option<crate::security::csp::CspManager>,
 }
 
 impl ServeDir {
@@ -206,8 +195,6 @@ impl ServeDir {
             memory_cache: None,
             index_file: None,
             cache_config: CacheConfig::default(),
-            #[cfg(feature = "csp")]
-            csp_manager: None,
         }
     }
 
@@ -225,14 +212,6 @@ impl ServeDir {
     #[must_use]
     pub fn index(mut self, file: impl Into<String>) -> Self {
         self.index_file = Some(file.into());
-        self
-    }
-
-    /// Auto-compute and attach CSP headers to HTML files.
-    #[cfg(feature = "csp")]
-    #[must_use]
-    pub fn with_csp(mut self, csp_manager: crate::security::csp::CspManager) -> Self {
-        self.csp_manager = Some(csp_manager);
         self
     }
 
@@ -257,8 +236,6 @@ impl ServeDir {
             &mut current_total,
             self.cache_config.max_file_bytes,
             self.cache_config.max_total_bytes,
-            #[cfg(feature = "csp")]
-            self.csp_manager.as_ref(),
         )
         .await?;
         // Also store the index file under the empty string key for root lookups.
@@ -279,7 +256,6 @@ impl ServeDir {
         current_total: &mut usize,
         max_file_bytes: usize,
         max_total_bytes: usize,
-        #[cfg(feature = "csp")] csp_mgr: Option<&crate::security::csp::CspManager>,
     ) -> std::io::Result<()> {
         if !current.exists() {
             return Ok(());
@@ -306,18 +282,6 @@ impl ServeDir {
             }
 
             if path.is_dir() {
-                #[cfg(feature = "csp")]
-                Box::pin(Self::crawl_dir(
-                    base,
-                    &path,
-                    cache,
-                    current_total,
-                    max_file_bytes,
-                    max_total_bytes,
-                    csp_mgr,
-                ))
-                .await?;
-                #[cfg(not(feature = "csp"))]
                 Box::pin(Self::crawl_dir(
                     base,
                     &path,
@@ -399,16 +363,6 @@ impl ServeDir {
                     VARY,
                     hyper::header::HeaderValue::from_static("Accept-Encoding"),
                 );
-            }
-
-            #[cfg(feature = "csp")]
-            if mime_type.starts_with("text/html")
-                && let Some(mgr) = csp_mgr
-            {
-                let csp_str = mgr.compute_static_csp_header(&content);
-                if let Ok(csp_val) = hyper::header::HeaderValue::from_str(&csp_str) {
-                    let _ = headers.insert(CONTENT_SECURITY_POLICY, csp_val);
-                }
             }
 
             *current_total += content.len()
@@ -562,18 +516,6 @@ impl ServeDir {
             Ok(content) => {
                 let mime_type = guess_mime_type(&canonical);
 
-                #[cfg(feature = "csp")]
-                let mut csp_val = None;
-                #[cfg(feature = "csp")]
-                if mime_type.starts_with("text/html")
-                    && let Some(mgr) = &self.csp_manager
-                {
-                    let csp_str = mgr.compute_static_csp_header(&content);
-                    if let Ok(val) = hyper::header::HeaderValue::from_str(&csp_str) {
-                        csp_val = Some(val);
-                    }
-                }
-
                 // ZERO-COPY from Vec<u8> to Bytes
                 let mut resp = Response::new(Body::full(Bytes::from(content)));
                 let _ = resp.headers_mut().insert(
@@ -584,11 +526,6 @@ impl ServeDir {
                     X_CONTENT_TYPE_OPTIONS,
                     hyper::header::HeaderValue::from_static("nosniff"),
                 );
-
-                #[cfg(feature = "csp")]
-                if let Some(val) = csp_val {
-                    let _ = resp.headers_mut().insert(CONTENT_SECURITY_POLICY, val);
-                }
 
                 Ok(resp)
             }
@@ -757,32 +694,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    #[cfg(feature = "csp")]
-    async fn test_html_has_csp_header() {
-        let dir = make_temp_dir();
-        let sd = ServeDir::new(dir.path())
-            .with_csp(crate::security::csp::CspManager::new())
-            .preload()
-            .await
-            .unwrap();
-        let resp = sd.handle_request("index.html").await.unwrap();
-        assert!(resp.headers().contains_key(CONTENT_SECURITY_POLICY));
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "csp")]
-    async fn test_non_html_no_csp() {
-        let dir = make_temp_dir();
-        let sd = ServeDir::new(dir.path())
-            .with_csp(crate::security::csp::CspManager::new())
-            .preload()
-            .await
-            .unwrap();
-        let resp = sd.handle_request("style.css").await.unwrap();
-        assert!(!resp.headers().contains_key(CONTENT_SECURITY_POLICY));
-    }
-
     #[test]
     fn test_guess_mime_types() {
         let cases = [
@@ -838,18 +749,6 @@ mod tests {
         // Crawl non-existent path
         let mut cache = HashMap::default();
         let mut current_total = 0usize;
-        #[cfg(feature = "csp")]
-        let res = ServeDir::crawl_dir(
-            dir.path(),
-            &dir.path().join("missing"),
-            &mut cache,
-            &mut current_total,
-            2 * 1024 * 1024,
-            64 * 1024 * 1024,
-            None,
-        )
-        .await;
-        #[cfg(not(feature = "csp"))]
         let res = ServeDir::crawl_dir(
             dir.path(),
             &dir.path().join("missing"),

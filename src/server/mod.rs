@@ -13,6 +13,7 @@
 //! | [`serve_h3`] | HTTP/3 over QUIC | `http3` |
 //! | [`start_all`] | All of the above via PEM cert/key strings | `cert-gen` |
 //! | [`serve_all_acme`] | All of the above, certs managed by Let's Encrypt | `lets-encrypt` |
+//! | [`serve_tor`] | HTTP/1.1 (+ h2c) over a native Tor `.onion` hidden service | `tor` |
 //!
 //! [`serve_http`]: Server::serve_http
 //! [`serve_https`]: Server::serve_https
@@ -20,11 +21,14 @@
 //! [`serve_h3`]: Server::serve_h3
 //! [`start_all`]: Server::start_all
 //! [`serve_all_acme`]: Server::serve_all_acme
+//! [`serve_tor`]: Server::serve_tor
 //! [`CompiledRouter`]: crate::routing::CompiledRouter
 
 #[cfg(feature = "http3")]
 mod h3;
 mod http;
+#[cfg(feature = "tor")]
+pub mod tor;
 
 use crate::routing::CompiledRouter;
 use std::future::Future;
@@ -192,6 +196,9 @@ pub struct Server<S> {
     /// `max_connections × number of cores`, not a single global cap. Size this
     /// accordingly if you're relying on it for downstream resource planning (e.g.
     /// a connection-pooled database sized to the server's max concurrency).
+    ///
+    /// Default: 25,600 — matching `actix-server`'s own per-worker
+    /// `max_concurrent_connections`.
     pub max_connections: usize,
     #[cfg(feature = "tls")]
     pub(crate) custom_crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
@@ -224,7 +231,7 @@ impl Server<()> {
         Self {
             router: compiled,
             max_body_size: 2 * 1024 * 1024, // 2 MiB (matches Axum's `DefaultBodyLimit` default)
-            max_connections: 10000,        // 10,000 max concurrent connections
+            max_connections: 25_600, // matches actix-server's per-worker default (see field doc)
             #[cfg(feature = "tls")]
             custom_crypto_provider: None,
         }
@@ -254,7 +261,7 @@ where
     }
 
     /// Overrides the maximum number of concurrent connections **per worker thread**
-    /// (default: 10,000 — see [`Server::max_connections`] for why this isn't a
+    /// (default: 25,600 — see [`Server::max_connections`] for why this isn't a
     /// single process-wide cap).
     #[must_use]
     pub const fn max_connections(mut self, limit: usize) -> Self {

@@ -6,7 +6,8 @@
     clippy::items_after_statements,
     clippy::use_self,
     clippy::semicolon_if_nothing_returned,
-    clippy::similar_names
+    clippy::similar_names,
+    clippy::panic
 )]
 #![cfg(feature = "ws")]
 

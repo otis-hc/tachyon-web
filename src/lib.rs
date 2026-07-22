@@ -109,6 +109,28 @@
 //!     Ok(())
 //! }
 //! ```
+//!
+//! ## Native Tor `.onion` hidden services
+//!
+//! With the `tor` feature, [`Server::serve_tor`] publishes the app directly as a v3 Tor hidden
+//! service — via [`arti-client`](https://docs.rs/arti-client)/[`tor-hsservice`](https://docs.rs/tor-hsservice) —
+//! with no external `tor` daemon or reverse proxy required:
+//!
+//! ```rust,no_run
+//! use tachyon_web::{Router, Server, get};
+//!
+//! async fn hello() -> &'static str { "Hello from an onion service!" }
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+//!     #[cfg(feature = "tor")]
+//!     {
+//!         let app = Router::new().route("/", get(hello));
+//!         Server::new(app).serve_tor("my-hidden-service").await?;
+//!     }
+//!     Ok(())
+//! }
+//! ```
 
 #![forbid(unsafe_code, elided_lifetimes_in_paths)]
 #![allow(clippy::multiple_crate_versions)]
@@ -120,9 +142,6 @@ compile_error!(
 
 pub mod http;
 pub mod routing;
-/// Advanced, high-performance security primitives like automatic CSP nonce generation.
-#[cfg(feature = "csp")]
-pub mod security;
 pub mod server;
 /// TLS utilities: self-signed certificate generation and Let's Encrypt automation.
 #[cfg(feature = "tls")]

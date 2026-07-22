@@ -41,7 +41,7 @@ impl Service<Request<Bytes>> for EchoUriService {
 
     fn call(&mut self, req: Request<Bytes>) -> Self::Future {
         let uri = req.uri().to_string();
-        *self.last_uri.lock().unwrap() = uri.clone();
+        self.last_uri.lock().unwrap().clone_from(&uri);
         Box::pin(async move { Ok(Response::new(Full::new(Bytes::from(uri)))) })
     }
 }

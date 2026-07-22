@@ -40,7 +40,7 @@ run_bench() {
         ${BASE}:${port} -- 0
     echo ""
     
-    echo "→ [2/3] Focused: HTML page (5KB + CSP header)"
+    echo "→ [2/3] Focused: HTML page (5KB)"
     wrk -t${THREADS} -c${CONNECTIONS} -d15s \
         "${BASE}:${port}/index.html"
     echo ""
