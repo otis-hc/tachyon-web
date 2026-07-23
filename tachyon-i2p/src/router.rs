@@ -134,6 +134,16 @@ impl Drop for RouterInner {
 /// Cheaply [`Clone`]-able (an [`Arc`] handle internally): the underlying router is only actually
 /// stopped and torn down once the last clone is dropped. Only one `I2pRouter` may be running per
 /// process at a time -- see [`I2pError::AlreadyRunning`].
+///
+/// Unlike [`start`](Self::start) (which does its blocking libi2pd work on a `spawn_blocking`
+/// worker), tearing down the *last* clone runs libi2pd's network-wide shutdown (stopping
+/// transports/tunnels/netDb) synchronously on whatever thread drops it -- there is currently no
+/// async `shutdown()`/`close()` alternative. If that last clone is dropped from within an async
+/// task (including implicitly, e.g. a [`Destination`] or [`crate::I2pStream`] holding the only
+/// remaining clone going out of scope at the end of a request handler), that blocks the executing
+/// thread for as long as the shutdown takes. Prefer dropping the last `I2pRouter` clone (and
+/// anything holding one) from a `spawn_blocking` context, or accept the stall, until an async
+/// teardown path exists.
 #[derive(Clone, Debug)]
 pub struct I2pRouter {
     /// Held only for its `Drop` side effect (stopping/terminating libi2pd once the last clone
@@ -239,6 +249,13 @@ impl I2pRouter {
     /// [`generate_keys`](Self::generate_keys) (or read back from wherever it was persisted).
     /// Most callers want [`destination_from_keys_file`](Self::destination_from_keys_file) instead.
     ///
+    /// `is_public` controls whether this destination's lease set is published to the netDb: a
+    /// public destination (the common case -- pass `true`) is reachable by inbound
+    /// [`accept`](Destination::accept) calls from other peers, the same way an eepsite needs to
+    /// be found to be visited. A private destination (`false`) is never published and so can
+    /// never receive inbound streams -- only useful for a destination that will exclusively make
+    /// outbound [`connect`](Destination::connect) calls.
+    ///
     /// # Errors
     /// Returns [`I2pError::DestinationCreationFailed`] if `keys` is malformed or libi2pd
     /// otherwise fails to create the destination.
@@ -275,6 +292,12 @@ impl I2pRouter {
     /// The keys file is written with no format guarantees beyond "whatever this crate's own
     /// version wrote" -- treat it as an opaque blob, back it up like any other private key
     /// material (anyone who obtains it can impersonate this destination), and don't hand-edit it.
+    ///
+    /// `is_public` is passed straight through to
+    /// [`create_persistent_destination`](Self::create_persistent_destination) -- see its docs for
+    /// what it controls. Note this applies on every load, not just first-time generation: loading
+    /// an existing keys file with `is_public: false` still creates a private, unreachable
+    /// destination even though the keys themselves are unchanged.
     ///
     /// # Errors
     /// Returns [`I2pError::Io`] if the file can't be read/written, or

@@ -5,9 +5,9 @@ Safe async wrapper around [`i2pd-sys`](https://crates.io/crates/i2pd-sys), givin
 connection type that implements `AsyncRead`/`AsyncWrite` — no external `i2pd`/Java-I2P process,
 no SAM bridge, no separate service to run alongside your binary.
 
-> **Status:** pre-1.0 (`0.0.1`), developed alongside and consumed by the
-> [`tachyon-web`](https://tee-git.com/hacer-bark/tachyon-web) workspace (its `i2p` feature is the
-> supported entry point for most users). The API may still change without notice.
+> **Status:** pre-1.0 (`0.0.1`). Usable standalone, and also developed alongside and consumed by
+> the [`tachyon-web`](https://tee-git.com/hacer-bark/tachyon-web) workspace (via its `i2p`
+> feature). The API may still change without notice.
 
 ## Why this crate exists, and why it's `unsafe` internally
 

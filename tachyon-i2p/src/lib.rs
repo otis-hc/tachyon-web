@@ -4,11 +4,6 @@
 //! external `i2pd`/Java-I2P process, no SAM bridge, no separate service to run alongside your
 //! binary.
 //!
-//! This crate is published independently on [crates.io](https://crates.io/crates/tachyon-i2p) and
-//! usable standalone, though `tachyon_web::server::i2p` (behind `tachyon-web`'s `i2p` feature) is
-//! the supported entry point for most users, wiring this crate's [`I2pRouter`]/[`Destination`]
-//! straight into a Tachyon [`Server`](https://docs.rs/tachyon-web/latest/tachyon_web/server/struct.Server.html).
-//!
 //! # Crypto backend: `aws-lc` (default) vs `fips`
 //!
 //! Mirrors `i2pd-sys`'s own two features, passed straight through:

@@ -78,13 +78,16 @@ impl Drop for DestinationHandle {
 /// [`I2pRouter::destination_from_keys_file`].
 #[derive(Debug)]
 pub struct Destination {
-    /// Keeps the whole router (and thus libi2pd's global crypto/context state) alive for at
-    /// least as long as this destination.
-    router: I2pRouter,
     handle: Arc<DestinationHandle>,
     b32_address: Box<str>,
     ident_hash: [u8; 32],
     accept_rx: tokio::sync::mpsc::Receiver<RawStream>,
+    // Keeps the whole router (and thus libi2pd's global crypto/context state) alive for at least
+    // as long as this destination. Declared *last*: Rust drops struct fields in declaration
+    // order, and `handle`'s own `Drop` (tearing down this destination via libi2pd, touching the
+    // global tunnel pool/netDb) must run before the router's `Drop` (tearing down those same
+    // globals) -- not after.
+    router: I2pRouter,
 }
 
 impl std::fmt::Debug for DestinationHandle {
@@ -139,11 +142,11 @@ impl Destination {
         }
 
         Ok(Self {
-            router,
             handle: Arc::new(DestinationHandle { ptr, accept_ctx }),
             b32_address: b32_address.into_boxed_str(),
             ident_hash,
             accept_rx,
+            router,
         })
     }
 
@@ -181,6 +184,11 @@ impl Destination {
     /// Blocks (internally, off the async runtime thread) for up to `timeout` waiting for the
     /// remote's lease set to become known and a real I2P tunnel to be built -- this commonly
     /// takes several seconds to a few minutes on a cold start.
+    ///
+    /// `timeout` is truncated to whole seconds (libi2pd's own retry loop is second-granular); in
+    /// particular any `timeout` under one second -- including [`Duration::ZERO`](std::time::Duration::ZERO)
+    /// -- truncates to zero, which libi2pd treats as "try once, don't wait or retry at all"
+    /// rather than "wait almost a second".
     ///
     /// # Errors
     /// Returns [`I2pError::ConnectFailed`] on timeout or failure.

@@ -74,10 +74,13 @@ enum ReadState {
 /// libi2pd's simple blocking `Send` API, not something this wrapper can currently smooth over.
 #[derive(Debug)]
 pub struct I2pStream {
-    /// Keeps the whole router alive for at least as long as this stream.
-    _router: I2pRouter,
     handle: Arc<StreamHandle>,
     read: ReadState,
+    // Keeps the whole router alive for at least as long as this stream. Declared *last*: Rust
+    // drops struct fields in declaration order, and `handle`'s own `Drop` (tearing down this
+    // stream via libi2pd) must run before the router's `Drop` (tearing down libi2pd's global
+    // state) -- not after.
+    _router: I2pRouter,
 }
 
 impl I2pStream {
@@ -86,9 +89,9 @@ impl I2pStream {
     /// this function, [`i2pd_sys::i2pd_destroy_stream`], or any other consumer).
     pub(crate) unsafe fn from_raw(router: I2pRouter, ptr: *mut i2pd_sys::I2pdStream) -> Self {
         Self {
-            _router: router,
             handle: Arc::new(StreamHandle(ptr)),
             read: ReadState::Idle(vec![0u8; 8192]),
+            _router: router,
         }
     }
 
