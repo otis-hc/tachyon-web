@@ -2,7 +2,7 @@
 
 use axum::routing::get as axum_get;
 use parity_tests::{assert_same_response, assert_same_status, get_req as get, request};
-use tachyon_web::{Router, get as t_get};
+use tachyon_web::{get as t_get, Router};
 
 #[tokio::test]
 async fn root_route_matches() {
@@ -10,8 +10,7 @@ async fn root_route_matches() {
         "hello"
     }
     let axum_app = axum::Router::new().route("/", axum_get(handler));
-    let tachyon_app = Router::new()
-        .route("/", t_get(handler));
+    let tachyon_app = Router::new().route("/", t_get(handler));
 
     assert_same_response(axum_app, tachyon_app, || get("/")).await;
 }
@@ -22,8 +21,7 @@ async fn not_found_matches() {
         "hello"
     }
     let axum_app = axum::Router::new().route("/", axum_get(handler));
-    let tachyon_app = Router::new()
-        .route("/", t_get(handler));
+    let tachyon_app = Router::new().route("/", t_get(handler));
 
     // Both must 404 — the exact body text ("Not Found" wording) is each
     // framework's own diagnostic prose, not a compatibility claim.
@@ -36,8 +34,7 @@ async fn method_not_allowed_matches() {
         "hello"
     }
     let axum_app = axum::Router::new().route("/x", axum_get(handler));
-    let tachyon_app = Router::new()
-        .route("/x", t_get(handler));
+    let tachyon_app = Router::new().route("/x", t_get(handler));
 
     assert_same_status(axum_app, tachyon_app, || request("POST", "/x")).await;
 }
@@ -51,8 +48,7 @@ async fn any_dispatches_every_method() {
         "any"
     }
     let axum_app = axum::Router::new().route("/x", axum_any(handler));
-    let tachyon_app = Router::new()
-        .route("/x", any(handler));
+    let tachyon_app = Router::new().route("/x", any(handler));
 
     for method in ["GET", "POST", "PUT", "DELETE", "PATCH"] {
         assert_same_response(axum_app.clone(), tachyon_app.clone(), || {
@@ -110,7 +106,9 @@ fn overlapping_method_route_panics_on_both() {
     .is_err();
 
     let tachyon_panicked = std::panic::catch_unwind(|| {
-        Router::<()>::new().route("/dup", t_get(a)).route("/dup", t_get(b))
+        Router::<()>::new()
+            .route("/dup", t_get(a))
+            .route("/dup", t_get(b))
     })
     .is_err();
 
@@ -128,8 +126,7 @@ async fn status_code_response_matches() {
         hyper::StatusCode::IM_A_TEAPOT
     }
     let axum_app = axum::Router::new().route("/teapot", axum_get(handler));
-    let tachyon_app = Router::new()
-        .route("/teapot", t_get(handler));
+    let tachyon_app = Router::new().route("/teapot", t_get(handler));
 
     assert_same_response(axum_app, tachyon_app, || get("/teapot")).await;
 }

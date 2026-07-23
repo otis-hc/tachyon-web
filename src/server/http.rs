@@ -1,7 +1,7 @@
 use crate::http::response::Body;
-use crate::server::{IS_LOCAL_WORKER, REQUEST_TIMEOUT, Server};
 #[cfg(feature = "tls")]
 use crate::server::TLS_HANDSHAKE_TIMEOUT;
+use crate::server::{IS_LOCAL_WORKER, REQUEST_TIMEOUT, Server};
 use bytes::Bytes;
 use hyper::body::{Body as HyperBody, Frame, SizeHint};
 use hyper::service::service_fn;

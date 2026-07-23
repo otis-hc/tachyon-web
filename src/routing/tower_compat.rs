@@ -116,7 +116,9 @@ impl<S: Send + Sync + 'static> Service<Request<Bytes>> for NextService<S> {
                 unreachable!("NextService called more than once for the same request")
             };
             let (parts, bytes) = req.into_parts();
-            Ok(next.run(Request::from_parts(parts, Body::full(bytes))).await)
+            Ok(next
+                .run(Request::from_parts(parts, Body::full(bytes)))
+                .await)
         })
     }
 }

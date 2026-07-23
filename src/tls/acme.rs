@@ -492,7 +492,10 @@ impl AcmeManager {
         let Ok(cert) = EndEntityCert::try_from(first) else {
             return false;
         };
-        let san_names: Vec<String> = cert.valid_dns_names().map(str::to_ascii_lowercase).collect();
+        let san_names: Vec<String> = cert
+            .valid_dns_names()
+            .map(str::to_ascii_lowercase)
+            .collect();
         !san_names.is_empty()
             && domains
                 .iter()
@@ -980,7 +983,10 @@ mod min_der {
             // this test isn't fragile to rcgen ever changing its default.
             let parsed = parse_not_after(cert.der().as_ref()).unwrap();
             let year_2170 = SystemTime::UNIX_EPOCH + Duration::from_hours(24 * 365 * 200);
-            assert!(parsed > year_2170, "expected a far-future notAfter, got {parsed:?}");
+            assert!(
+                parsed > year_2170,
+                "expected a far-future notAfter, got {parsed:?}"
+            );
         }
     }
 }

@@ -106,7 +106,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
     println!("🚀 Stateful & Ordered Scoped Middleware server running at http://{addr}");
     println!("  - Visit public endpoint (bypasses auth, runs only timer): http://{addr}");
-    println!("  - Visit secure endpoint (returns 401, runs timer + auth): http://{addr}/secure/data");
+    println!(
+        "  - Visit secure endpoint (returns 401, runs timer + auth): http://{addr}/secure/data"
+    );
     println!("  - Test with valid token via curl (runs timer + auth):");
     println!("    curl -H \"Authorization: Bearer secret-token-123\" http://{addr}/secure/data");
 

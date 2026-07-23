@@ -61,7 +61,10 @@ async fn persistent_keys_survive_reload_and_streams_round_trip() {
         let mut stream = server_dest.accept().await.expect("accept failed");
         let mut buf = [0u8; 64];
         let n = stream.read(&mut buf).await.expect("server read failed");
-        stream.write_all(&buf[..n]).await.expect("server echo failed");
+        stream
+            .write_all(&buf[..n])
+            .await
+            .expect("server echo failed");
         stream.shutdown().await.expect("server shutdown failed");
     });
 
@@ -72,7 +75,10 @@ async fn persistent_keys_survive_reload_and_streams_round_trip() {
         .expect("client failed to connect to server destination");
 
     let payload = b"hello over a persistent i2p destination";
-    client_stream.write_all(payload).await.expect("client write failed");
+    client_stream
+        .write_all(payload)
+        .await
+        .expect("client write failed");
 
     let mut echoed = vec![0u8; payload.len()];
     client_stream

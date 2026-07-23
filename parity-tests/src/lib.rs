@@ -71,13 +71,12 @@ impl Probe {
     /// comparing semantically (field order doesn't matter) rather than byte-for-byte.
     #[track_caller]
     pub fn assert_json_body_eq(&self, expected: serde_json::Value) {
-        let actual: serde_json::Value =
-            serde_json::from_slice(&self.body).unwrap_or_else(|e| {
-                panic!(
-                    "response body is not valid JSON: {e}\nbody: {}",
-                    String::from_utf8_lossy(&self.body)
-                )
-            });
+        let actual: serde_json::Value = serde_json::from_slice(&self.body).unwrap_or_else(|e| {
+            panic!(
+                "response body is not valid JSON: {e}\nbody: {}",
+                String::from_utf8_lossy(&self.body)
+            )
+        });
         assert_eq!(actual, expected, "JSON body mismatch");
     }
 
@@ -111,10 +110,7 @@ pub async fn axum_probe(app: axum::Router, req: Request<Full<Bytes>>) -> Probe {
 ///
 /// # Panics
 /// Panics if the request or the resulting response cannot be processed.
-pub async fn tachyon_probe(
-    app: tachyon_web::Router<()>,
-    req: Request<Full<Bytes>>,
-) -> Probe {
+pub async fn tachyon_probe(app: tachyon_web::Router<()>, req: Request<Full<Bytes>>) -> Probe {
     let resp = app
         .oneshot(req)
         .await

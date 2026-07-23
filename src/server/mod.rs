@@ -554,7 +554,8 @@ where
 
         // Build the TLS config backed by the ACME hot-swap resolver.
         let provider = self.get_crypto_provider();
-        let versions: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13, &rustls::version::TLS12];
+        let versions: &[&rustls::SupportedProtocolVersion] =
+            &[&rustls::version::TLS13, &rustls::version::TLS12];
         let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(versions)
             .map_err(|e| {

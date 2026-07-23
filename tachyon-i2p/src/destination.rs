@@ -116,7 +116,9 @@ impl Destination {
                 i2pd_sys::i2pd_destroy_destination(ptr);
                 return Err(I2pError::DestinationCreationFailed);
             }
-            let s = std::ffi::CStr::from_ptr(raw.cast()).to_string_lossy().into_owned();
+            let s = std::ffi::CStr::from_ptr(raw.cast())
+                .to_string_lossy()
+                .into_owned();
             i2pd_sys::i2pd_free_string(raw);
             s
         };
@@ -173,7 +175,11 @@ impl Destination {
     /// Returns [`I2pError::DestinationClosed`] if this destination is dropped while a call is
     /// pending.
     pub async fn accept(&mut self) -> Result<I2pStream, I2pError> {
-        let RawStream(ptr) = self.accept_rx.recv().await.ok_or(I2pError::DestinationClosed)?;
+        let RawStream(ptr) = self
+            .accept_rx
+            .recv()
+            .await
+            .ok_or(I2pError::DestinationClosed)?;
         // SAFETY: `ptr` is a freshly-accepted, uniquely-owned stream handle handed to us by
         // `on_accept`; `I2pStream::from_raw` takes ownership of it.
         Ok(unsafe { I2pStream::from_raw(self.router.clone(), ptr) })

@@ -552,9 +552,11 @@ mod tests {
     #[test]
     fn router_wide_origin_policy_is_enforced_with_no_per_route_override() {
         let mut parts = make_ws_parts();
-        let _ = parts.extensions.insert(WsAllowedOrigins(Arc::from([
-            Cow::Borrowed("https://good.example"),
-        ])));
+        let _ = parts
+            .extensions
+            .insert(WsAllowedOrigins(Arc::from([Cow::Borrowed(
+                "https://good.example",
+            )])));
         let _ = parts.headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("https://evil.example"),
@@ -567,9 +569,11 @@ mod tests {
     #[test]
     fn router_wide_origin_policy_allows_a_matching_origin() {
         let mut parts = make_ws_parts();
-        let _ = parts.extensions.insert(WsAllowedOrigins(Arc::from([
-            Cow::Borrowed("https://good.example"),
-        ])));
+        let _ = parts
+            .extensions
+            .insert(WsAllowedOrigins(Arc::from([Cow::Borrowed(
+                "https://good.example",
+            )])));
         let _ = parts.headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("https://good.example"),
@@ -582,9 +586,11 @@ mod tests {
     #[test]
     fn per_route_override_wins_over_router_wide_policy() {
         let mut parts = make_ws_parts();
-        let _ = parts.extensions.insert(WsAllowedOrigins(Arc::from([
-            Cow::Borrowed("https://router-wide.example"),
-        ])));
+        let _ = parts
+            .extensions
+            .insert(WsAllowedOrigins(Arc::from([Cow::Borrowed(
+                "https://router-wide.example",
+            )])));
         let _ = parts.headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("https://per-route.example"),

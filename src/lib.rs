@@ -188,10 +188,6 @@ pub use http::response::{
     AppendHeaders, Html, IntoResponse, IntoResponseParts, Redirect, ResponseParts,
 };
 pub use routing::extract;
-pub use routing::extract::{
-    ConnectInfo, Cookies, Extension, FromRef, FromRequest, FromRequestParts, Host, Path, RawQuery,
-    State,
-};
 #[cfg(feature = "form")]
 pub use routing::extract::Form;
 #[cfg(feature = "json")]
@@ -200,12 +196,16 @@ pub use routing::extract::Json;
 pub use routing::extract::OriginalUri;
 #[cfg(feature = "query")]
 pub use routing::extract::Query;
+pub use routing::extract::{
+    ConnectInfo, Cookies, Extension, FromRef, FromRequest, FromRequestParts, Host, Path, RawQuery,
+    State,
+};
 pub use routing::handler::{BoxedFuture, BoxedHandler, Handler};
 pub use routing::middleware::{MiddlewarePosition, Next};
 pub use routing::static_dir::ServeDir;
 pub use routing::{
-    MethodRouter, Router, RouterError, any, connect, delete, get, head, options, patch, post,
-    put, trace,
+    MethodRouter, Router, RouterError, any, connect, delete, get, head, options, patch, post, put,
+    trace,
 };
 #[cfg(feature = "tls")]
 pub use server::{HttpsServer, RustlsConfig, bind_rustls};

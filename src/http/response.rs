@@ -75,7 +75,9 @@ impl Body {
         match http_body_util::Limited::new(self, limit).collect().await {
             Ok(collected) => Ok(collected.to_bytes()),
             Err(e) => {
-                if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                if e.downcast_ref::<http_body_util::LengthLimitError>()
+                    .is_some()
+                {
                     Err(crate::http::error::Error::Rejection {
                         status: StatusCode::PAYLOAD_TOO_LARGE,
                         message: "Request body exceeds the maximum allowed size".to_string(),
@@ -406,7 +408,8 @@ impl IntoResponseParts for crate::routing::extract::Cookies {
     fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
         for cookie in self.jar.delta() {
             if let Ok(header_val) = HeaderValue::try_from(cookie.encoded().to_string()) {
-                res.headers_mut().append(hyper::header::SET_COOKIE, header_val);
+                res.headers_mut()
+                    .append(hyper::header::SET_COOKIE, header_val);
             }
         }
         Ok(res)

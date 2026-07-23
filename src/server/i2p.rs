@@ -426,7 +426,9 @@ where
 {
     match tls_acceptor {
         None => {
-            let svc = hyper::service::service_fn(move |req| hyper_handler(state.clone(), req, I2P_PEER_ADDR));
+            let svc = hyper::service::service_fn(move |req| {
+                hyper_handler(state.clone(), req, I2P_PEER_ADDR)
+            });
             serve_connection(stream, svc).await
         }
         Some(acceptor) => {
@@ -436,7 +438,9 @@ where
             )
             .await
             .map_err(|_| "TLS handshake timed out")??;
-            let svc = hyper::service::service_fn(move |req| hyper_handler(state.clone(), req, I2P_PEER_ADDR));
+            let svc = hyper::service::service_fn(move |req| {
+                hyper_handler(state.clone(), req, I2P_PEER_ADDR)
+            });
             serve_connection(tls_stream, svc).await
         }
     }
@@ -459,7 +463,9 @@ mod tests {
 
     #[test]
     fn i2p_config_builder_methods_are_chainable() {
-        let config = I2pConfig::new("nick").data_dir("/tmp/i2p-data").self_signed_tls();
+        let config = I2pConfig::new("nick")
+            .data_dir("/tmp/i2p-data")
+            .self_signed_tls();
         assert_eq!(
             config.keys_path(),
             std::path::Path::new("/tmp/i2p-data/nick.keys")
@@ -480,6 +486,9 @@ mod tests {
             .signature_type(tachyon_i2p::SigType::EcdsaP521)
             .crypto_type(tachyon_i2p::CryptoType::EciesMlkem768X25519);
         assert_eq!(config.sig_type, tachyon_i2p::SigType::EcdsaP521);
-        assert_eq!(config.crypto_type, tachyon_i2p::CryptoType::EciesMlkem768X25519);
+        assert_eq!(
+            config.crypto_type,
+            tachyon_i2p::CryptoType::EciesMlkem768X25519
+        );
     }
 }

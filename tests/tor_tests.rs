@@ -135,7 +135,9 @@ async fn onion_service_round_trip_over_a_real_tor_circuit() {
         .expect("connect to onion service over Tor");
 
     stream
-        .write_all(format!("GET / HTTP/1.1\r\nHost: {onion_host}\r\nConnection: close\r\n\r\n").as_bytes())
+        .write_all(
+            format!("GET / HTTP/1.1\r\nHost: {onion_host}\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
         .await
         .expect("send request");
 
@@ -146,7 +148,10 @@ async fn onion_service_round_trip_over_a_real_tor_circuit() {
         .expect("read response");
     let response = String::from_utf8_lossy(&response);
 
-    assert!(response.contains("200 OK"), "unexpected response: {response}");
+    assert!(
+        response.contains("200 OK"),
+        "unexpected response: {response}"
+    );
     assert!(
         response.contains("hello from an onion service"),
         "unexpected response body: {response}"

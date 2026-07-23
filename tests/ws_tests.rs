@@ -86,10 +86,9 @@ async fn test_ws_protocol_negotiation() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let req = tungstenite::client::ClientRequestBuilder::new(
-        format!("ws://{addr}/ws").parse().unwrap(),
-    )
-    .with_sub_protocol("echo");
+    let req =
+        tungstenite::client::ClientRequestBuilder::new(format!("ws://{addr}/ws").parse().unwrap())
+            .with_sub_protocol("echo");
     let (_ws_stream, response) = tokio_tungstenite::client_async(req, tcp).await.unwrap();
     assert_eq!(
         response.headers()[hyper::header::SEC_WEBSOCKET_PROTOCOL],
@@ -117,10 +116,9 @@ async fn test_ws_allowed_origins_rejects_mismatch() {
 
     // Mismatched Origin is rejected with 403, no upgrade occurs.
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let req = tungstenite::client::ClientRequestBuilder::new(
-        format!("ws://{addr}/ws").parse().unwrap(),
-    )
-    .with_header("Origin", "https://evil.example");
+    let req =
+        tungstenite::client::ClientRequestBuilder::new(format!("ws://{addr}/ws").parse().unwrap())
+            .with_header("Origin", "https://evil.example");
     let err = tokio_tungstenite::client_async(req, tcp).await.unwrap_err();
     match err {
         tungstenite::Error::Http(resp) => assert_eq!(resp.status(), 403),
@@ -138,10 +136,9 @@ async fn test_ws_allowed_origins_rejects_mismatch() {
 
     // Matching Origin upgrades successfully.
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let req = tungstenite::client::ClientRequestBuilder::new(
-        format!("ws://{addr}/ws").parse().unwrap(),
-    )
-    .with_header("Origin", "https://good.example");
+    let req =
+        tungstenite::client::ClientRequestBuilder::new(format!("ws://{addr}/ws").parse().unwrap())
+            .with_header("Origin", "https://good.example");
     let (_ws_stream, response) = tokio_tungstenite::client_async(req, tcp).await.unwrap();
     assert_eq!(response.status(), 101);
 }

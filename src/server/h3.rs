@@ -169,7 +169,8 @@ where
         // unified `Body` type so it flows through the same extractor pipeline —
         // `BodyStream`/`Request<Body>` handlers work identically, they just don't get
         // the zero-buffering benefit over HTTP/3 in this version.
-        let mut rebuild_req = Request::from_parts(parts, crate::http::response::Body::full(body_bytes));
+        let mut rebuild_req =
+            Request::from_parts(parts, crate::http::response::Body::full(body_bytes));
         #[cfg(feature = "original-uri")]
         {
             let orig_uri = rebuild_req.uri().clone();

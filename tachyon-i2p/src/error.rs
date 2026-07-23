@@ -40,8 +40,12 @@ impl fmt::Display for I2pError {
             Self::AlreadyRunning => f.write_str("an I2pRouter is already running in this process"),
             Self::InvalidAppName => f.write_str("application name contains an interior NUL byte"),
             Self::WorkerPanicked => f.write_str("internal blocking worker task panicked"),
-            Self::DestinationCreationFailed => f.write_str("libi2pd failed to create the destination"),
-            Self::KeyGenerationFailed => f.write_str("libi2pd failed to generate a destination keypair"),
+            Self::DestinationCreationFailed => {
+                f.write_str("libi2pd failed to create the destination")
+            }
+            Self::KeyGenerationFailed => {
+                f.write_str("libi2pd failed to generate a destination keypair")
+            }
             Self::ConnectFailed => f.write_str("failed to connect to the remote I2P destination"),
             Self::DestinationClosed => f.write_str("the destination was closed"),
             Self::Io(e) => write!(f, "I/O error: {e}"),

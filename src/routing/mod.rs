@@ -841,10 +841,10 @@ where
             // Accumulate the strip prefix across multiple levels of nesting
             // (e.g. `.nest("/api", Router::new().nest("/v1", inner))` strips
             // `/api/v1`, not just `/v1`).
-            let accumulated = method_router
-                .nest_prefix
-                .as_ref()
-                .map_or_else(|| prefix.to_string(), |existing| format!("{prefix}{existing}"));
+            let accumulated = method_router.nest_prefix.as_ref().map_or_else(
+                || prefix.to_string(),
+                |existing| format!("{prefix}{existing}"),
+            );
             method_router.nest_prefix = Some(Arc::from(accumulated));
             self.push_or_merge_route(final_path, method_router);
         }
@@ -955,10 +955,10 @@ where
     pub fn layer<L, RespBody>(self, layer: L) -> Self
     where
         L: tower::Layer<tower_compat::NextService<S>> + Clone + Send + Sync + 'static,
-        L::Service:
-            tower::Service<Request<Bytes>, Response = Response<RespBody>> + Send + 'static,
+        L::Service: tower::Service<Request<Bytes>, Response = Response<RespBody>> + Send + 'static,
         <L::Service as tower::Service<Request<Bytes>>>::Future: Send + 'static,
-        <L::Service as tower::Service<Request<Bytes>>>::Error: Into<crate::http::error::Error> + Send,
+        <L::Service as tower::Service<Request<Bytes>>>::Error:
+            Into<crate::http::error::Error> + Send,
         RespBody: hyper::body::Body<Data = Bytes> + Send + 'static,
         RespBody::Error: Into<crate::http::error::Error>,
     {
@@ -977,10 +977,10 @@ where
     pub fn route_layer<L, RespBody>(mut self, layer: L) -> Self
     where
         L: tower::Layer<tower_compat::NextService<S>> + Clone + Send + Sync + 'static,
-        L::Service:
-            tower::Service<Request<Bytes>, Response = Response<RespBody>> + Send + 'static,
+        L::Service: tower::Service<Request<Bytes>, Response = Response<RespBody>> + Send + 'static,
         <L::Service as tower::Service<Request<Bytes>>>::Future: Send + 'static,
-        <L::Service as tower::Service<Request<Bytes>>>::Error: Into<crate::http::error::Error> + Send,
+        <L::Service as tower::Service<Request<Bytes>>>::Error:
+            Into<crate::http::error::Error> + Send,
         RespBody: hyper::body::Body<Data = Bytes> + Send + 'static,
         RespBody::Error: Into<crate::http::error::Error>,
     {
@@ -1174,7 +1174,10 @@ impl std::fmt::Display for RouterError {
         match self {
             Self::DuplicateRoute(path) => write!(f, "Duplicate route path registered: '{path}'"),
             Self::MethodOverlap { method, path } => {
-                write!(f, "Overlapping method route: {method} {path} already exists")
+                write!(
+                    f,
+                    "Overlapping method route: {method} {path} already exists"
+                )
             }
             Self::Insert(e) => write!(f, "Router insert error: {e}"),
         }
@@ -1463,7 +1466,8 @@ where
             let names = &m.value.param_names;
             let mut p = Vec::with_capacity(m.params.len());
             for (name, (_, v)) in names.iter().zip(m.params.iter()) {
-                let decoded = percent_decode(v).map_or_else(|| v.to_string(), std::borrow::Cow::into_owned);
+                let decoded =
+                    percent_decode(v).map_or_else(|| v.to_string(), std::borrow::Cow::into_owned);
                 p.push((name.clone(), decoded));
             }
             p
@@ -1739,9 +1743,7 @@ mod tests {
             .compile()
             .expect("compile");
 
-        let resp = app
-            .handle_request(make_req("GET", "/api/users/42"))
-            .await;
+        let resp = app.handle_request(make_req("GET", "/api/users/42")).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = http_body_util::BodyExt::collect(resp.into_body())
             .await
@@ -1767,9 +1769,7 @@ mod tests {
             .compile()
             .expect("compile");
 
-        let resp = app
-            .handle_request(make_req("GET", "/api/users/42"))
-            .await;
+        let resp = app.handle_request(make_req("GET", "/api/users/42")).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = http_body_util::BodyExt::collect(resp.into_body())
             .await

@@ -15,7 +15,12 @@
 //! cargo test --features i2p --test i2p_tests -- --ignored
 //! ```
 
-#![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::uninlined_format_args)]
+#![allow(
+    missing_docs,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::uninlined_format_args
+)]
 #![cfg(feature = "i2p")]
 
 use tachyon_i2p::I2pRouter;
@@ -74,7 +79,9 @@ async fn eepsite_round_trip_over_a_real_i2p_stream() {
 
     let app = Router::new().route("/", get(hello));
 
-    let router = I2pRouter::start("tachyon-web-test-i2p").await.expect("start I2pRouter");
+    let router = I2pRouter::start("tachyon-web-test-i2p")
+        .await
+        .expect("start I2pRouter");
 
     let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<String>();
     let mut addr_tx = Some(addr_tx);
@@ -118,16 +125,28 @@ async fn eepsite_round_trip_over_a_real_i2p_stream() {
         .expect("connect to eepsite over I2P");
 
     stream
-        .write_all(format!("GET / HTTP/1.1\r\nHost: {eepsite_host}\r\nConnection: close\r\n\r\n").as_bytes())
+        .write_all(
+            format!("GET / HTTP/1.1\r\nHost: {eepsite_host}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .await
         .expect("send request");
 
     let mut response = Vec::new();
-    stream.read_to_end(&mut response).await.expect("read response");
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read response");
     let response = String::from_utf8_lossy(&response);
 
-    assert!(response.contains("200 OK"), "unexpected response: {response}");
-    assert!(response.contains("hello from an eepsite"), "unexpected response body: {response}");
+    assert!(
+        response.contains("200 OK"),
+        "unexpected response: {response}"
+    );
+    assert!(
+        response.contains("hello from an eepsite"),
+        "unexpected response body: {response}"
+    );
 
     server_task.abort();
 }
@@ -139,7 +158,9 @@ async fn eepsite_round_trip_over_a_real_i2p_stream() {
 #[allow(clippy::expect_used)]
 fn b32_decode_ident_hash(host: &str) -> [u8; 32] {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
-    let encoded = host.strip_suffix(".b32.i2p").expect("unexpected address format");
+    let encoded = host
+        .strip_suffix(".b32.i2p")
+        .expect("unexpected address format");
     let mut bits: u64 = 0;
     let mut bit_count = 0u32;
     let mut out = Vec::with_capacity(32);

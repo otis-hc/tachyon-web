@@ -19,8 +19,11 @@ pub(super) async fn serve_connection<IO, Svc>(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    Svc: hyper::service::Service<Request<hyper::body::Incoming>, Response = Response<Body>, Error = std::io::Error>
-        + Send
+    Svc: hyper::service::Service<
+            Request<hyper::body::Incoming>,
+            Response = Response<Body>,
+            Error = std::io::Error,
+        > + Send
         + 'static,
     Svc::Future: Send,
 {

@@ -55,7 +55,17 @@ type ReadOutcome = (Arc<StreamHandle>, Vec<u8>, io::Result<usize>);
 
 #[derive(Debug)]
 enum ReadState {
-    Idle(Vec<u8>),
+    /// No read in flight. `buf[pos..]` (`buf`'s logical length, not its capacity) holds bytes
+    /// already pulled from libi2pd but not yet delivered to a caller -- ordinarily empty
+    /// (`pos == buf.len()`), but can be non-empty if a receive completed with more bytes than fit
+    /// in the caller's buffer at the time (e.g. a read resumed, after being cancelled mid-flight,
+    /// with a smaller buffer than the one the abandoned receive was sized for). Delivered before
+    /// starting any new receive, so no data is ever silently dropped. `buf`'s spare capacity is
+    /// reused as scratch space for the next receive once fully drained.
+    Idle {
+        buf: Vec<u8>,
+        pos: usize,
+    },
     Reading(JoinHandle<ReadOutcome>),
 }
 
@@ -90,7 +100,10 @@ impl I2pStream {
     pub(crate) unsafe fn from_raw(router: I2pRouter, ptr: *mut i2pd_sys::I2pdStream) -> Self {
         Self {
             handle: Arc::new(StreamHandle(ptr)),
-            read: ReadState::Idle(vec![0u8; 8192]),
+            read: ReadState::Idle {
+                buf: Vec::with_capacity(8192),
+                pos: 0,
+            },
             _router: router,
         }
     }
@@ -104,38 +117,93 @@ impl I2pStream {
     }
 }
 
+/// Copies as much of `buf[*pos..]` into `out` as fits, advancing `*pos`. Returns `true` if there
+/// was any leftover data to copy (`*pos < buf.len()` on entry) -- i.e. whether it actually
+/// delivered anything, as opposed to there being nothing to drain and the caller needing to start
+/// a new receive instead. When it drains everything, resets `buf`/`pos` back to empty so `buf`'s
+/// capacity can be reused as scratch space for the next receive.
+///
+/// Pulled out of `poll_read` as a pure function so the no-overflow property (never calling
+/// `out.put_slice` with more than `out.remaining()`, which would panic) can be unit-tested
+/// directly, without needing a live libi2pd stream.
+fn drain_leftover(buf: &mut Vec<u8>, pos: &mut usize, out: &mut ReadBuf<'_>) -> bool {
+    if *pos >= buf.len() {
+        return false;
+    }
+    let n = (buf.len() - *pos).min(out.remaining());
+    out.put_slice(&buf[*pos..*pos + n]);
+    *pos += n;
+    if *pos == buf.len() {
+        buf.clear();
+        *pos = 0;
+    }
+    true
+}
+
 impl AsyncRead for I2pStream {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
             match &mut this.read {
-                ReadState::Idle(buf) => {
-                    let mut buf = std::mem::take(buf);
-                    let want = out.remaining().max(1);
-                    if buf.len() < want {
-                        buf.resize(want, 0);
+                ReadState::Idle { buf, pos } => {
+                    if drain_leftover(buf, pos, out) {
+                        return Poll::Ready(Ok(()));
                     }
+                    let mut scratch = std::mem::take(buf);
+                    *pos = 0;
+                    scratch.clear();
+                    let want = out.remaining().max(1);
+                    scratch.resize(want, 0);
                     let handle = this.handle.clone();
                     this.read = ReadState::Reading(tokio::task::spawn_blocking(move || {
-                        let result = receive_until_data_or_close(&handle, &mut buf);
-                        (handle, buf, result)
+                        let result = receive_until_data_or_close(&handle, &mut scratch);
+                        (handle, scratch, result)
                     }));
                 }
                 ReadState::Reading(join) => {
-                    let (handle, buf, result) = match Pin::new(join).poll(cx) {
+                    let (handle, mut buf, result) = match Pin::new(join).poll(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Ok(outcome)) => outcome,
                         Poll::Ready(Err(_)) => {
-                            this.read = ReadState::Idle(Vec::new());
-                            return Poll::Ready(Err(io::Error::other("i2p receive worker panicked")));
+                            this.read = ReadState::Idle {
+                                buf: Vec::new(),
+                                pos: 0,
+                            };
+                            return Poll::Ready(Err(io::Error::other(
+                                "i2p receive worker panicked",
+                            )));
                         }
                     };
                     drop(handle); // the extra Arc clone the worker held
-                    let outcome = result.map(|n| {
-                        out.put_slice(&buf[..n]);
-                    });
-                    this.read = ReadState::Idle(buf);
-                    return Poll::Ready(outcome);
+                    let n = match result {
+                        Ok(n) => n,
+                        Err(e) => {
+                            this.read = ReadState::Idle {
+                                buf: Vec::new(),
+                                pos: 0,
+                            };
+                            return Poll::Ready(Err(e));
+                        }
+                    };
+                    if n == 0 {
+                        // Genuine EOF -- signal it now rather than looping back into the `Idle`
+                        // arm, where an empty `buf` would be indistinguishable from "no leftover,
+                        // go receive more" and spawn another (pointless, EOF-forever) receive.
+                        this.read = ReadState::Idle {
+                            buf: Vec::new(),
+                            pos: 0,
+                        };
+                        return Poll::Ready(Ok(()));
+                    }
+                    // Only the first `n` bytes are valid data -- the rest is this scratch
+                    // buffer's stale zero-fill from before the receive call.
+                    buf.truncate(n);
+                    this.read = ReadState::Idle { buf, pos: 0 };
+                    // loop back to the `Idle` arm above to deliver (possibly only part of) it
                 }
             }
         }
@@ -151,7 +219,9 @@ impl AsyncRead for I2pStream {
 fn receive_until_data_or_close(handle: &StreamHandle, buf: &mut [u8]) -> io::Result<usize> {
     loop {
         // SAFETY: `handle.0` is valid; `buf` is a valid, writable buffer for its full length.
-        let n = unsafe { i2pd_sys::i2pd_stream_receive(handle.0, buf.as_mut_ptr(), buf.len(), RECEIVE_POLL_SECS) };
+        let n = unsafe {
+            i2pd_sys::i2pd_stream_receive(handle.0, buf.as_mut_ptr(), buf.len(), RECEIVE_POLL_SECS)
+        };
         if n < 0 {
             return Err(io::Error::other("i2p stream receive failed"));
         }
@@ -168,13 +238,20 @@ fn receive_until_data_or_close(handle: &StreamHandle, buf: &mut [u8]) -> io::Res
 }
 
 impl AsyncWrite for I2pStream {
-    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         // SAFETY: `this.handle.0` is valid; `Send` (per `shim.h`) is non-blocking (posts
         // internally and returns immediately), safe to call directly from an async context.
         let n = unsafe { i2pd_sys::i2pd_stream_send(this.handle.0, buf.as_ptr(), buf.len()) };
         if n < 0 {
-            Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "i2p stream send failed")))
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "i2p stream send failed",
+            )))
         } else {
             Poll::Ready(Ok(usize::try_from(n).unwrap_or(0)))
         }
@@ -200,5 +277,66 @@ impl Drop for I2pStream {
         // `RECEIVE_POLL_SECS` for no reason; actual deallocation is deferred to `StreamHandle`'s
         // own `Drop`, once every clone (including any in-flight worker's) is gone.
         self.handle.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drain_leftover;
+    use tokio::io::ReadBuf;
+
+    // Regression test for a real bug: a read resumed (after being cancelled mid-flight, e.g. by
+    // a per-call `tokio::time::timeout`) with a *smaller* destination buffer than the abandoned
+    // read was originally sized for used to panic inside `ReadBuf::put_slice` (which asserts the
+    // slice fits in `remaining()`) instead of retaining the overflow for the next call.
+    #[test]
+    fn leftover_larger_than_destination_does_not_overflow_or_panic() {
+        let mut leftover = vec![7u8; 50];
+        let mut pos = 0usize;
+
+        let mut dst = [0u8; 10];
+        let mut out = ReadBuf::new(&mut dst);
+        assert!(drain_leftover(&mut leftover, &mut pos, &mut out));
+        assert_eq!(out.filled().len(), 10);
+        assert_eq!(out.filled(), &[7u8; 10]);
+        assert_eq!(pos, 10);
+        assert_eq!(
+            leftover.len(),
+            50,
+            "buffer must be retained until fully drained"
+        );
+
+        // A second, larger call drains the rest and resets the buffer for scratch reuse.
+        let mut dst2 = [0u8; 100];
+        let mut out2 = ReadBuf::new(&mut dst2);
+        assert!(drain_leftover(&mut leftover, &mut pos, &mut out2));
+        assert_eq!(out2.filled().len(), 40);
+        assert_eq!(pos, 0);
+        assert!(
+            leftover.is_empty(),
+            "fully-drained buffer must reset to empty"
+        );
+    }
+
+    #[test]
+    fn no_leftover_reports_nothing_to_drain() {
+        let mut buf = Vec::new();
+        let mut pos = 0usize;
+        let mut dst = [0u8; 10];
+        let mut out = ReadBuf::new(&mut dst);
+        assert!(!drain_leftover(&mut buf, &mut pos, &mut out));
+        assert_eq!(out.filled().len(), 0);
+    }
+
+    #[test]
+    fn leftover_exactly_matching_destination_drains_fully_in_one_call() {
+        let mut buf = vec![1u8, 2, 3];
+        let mut pos = 0usize;
+        let mut dst = [0u8; 3];
+        let mut out = ReadBuf::new(&mut dst);
+        assert!(drain_leftover(&mut buf, &mut pos, &mut out));
+        assert_eq!(out.filled(), &[1, 2, 3]);
+        assert_eq!(pos, 0);
+        assert!(buf.is_empty());
     }
 }

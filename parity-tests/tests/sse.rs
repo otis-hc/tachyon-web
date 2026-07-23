@@ -3,17 +3,19 @@
 use axum::routing::get as axum_get;
 use parity_tests::{assert_same_response, get_req as get};
 use std::convert::Infallible;
-use tachyon_web::{Router, get as t_get};
+use tachyon_web::{get as t_get, Router};
 use tokio_stream::Stream;
 
 #[tokio::test]
 async fn sse_stream_wire_format_matches() {
-    async fn axum_handler()
-    -> axum::response::Sse<impl Stream<Item = Result<axum::response::sse::Event, Infallible>>>
+    async fn axum_handler(
+    ) -> axum::response::Sse<impl Stream<Item = Result<axum::response::sse::Event, Infallible>>>
     {
         let events = vec![
             Ok(axum::response::sse::Event::default().data("first")),
-            Ok(axum::response::sse::Event::default().event("update").data("second")),
+            Ok(axum::response::sse::Event::default()
+                .event("update")
+                .data("second")),
         ];
         axum::response::Sse::new(tokio_stream::iter(events))
     }
@@ -31,8 +33,7 @@ async fn sse_stream_wire_format_matches() {
     }
 
     let axum_app = axum::Router::new().route("/events", axum_get(axum_handler));
-    let tachyon_app = Router::new()
-        .route("/events", t_get(tachyon_handler));
+    let tachyon_app = Router::new().route("/events", t_get(tachyon_handler));
 
     assert_same_response(axum_app, tachyon_app, || get("/events")).await;
 }

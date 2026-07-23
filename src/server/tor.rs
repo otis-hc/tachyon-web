@@ -335,7 +335,10 @@ where
         };
 
         if let Some(addr) = service.onion_address() {
-            tracing::info!("[tor] onion service published at {}", addr.display_unredacted());
+            tracing::info!(
+                "[tor] onion service published at {}",
+                addr.display_unredacted()
+            );
         }
 
         wait_until_reachable(&service).await;
@@ -373,10 +376,14 @@ where
         let mut builder = TorClientConfigBuilder::default();
 
         if let Some(state_dir) = &config.state_dir {
-            builder.storage().state_dir(CfgPath::new_literal(state_dir.clone()));
+            builder
+                .storage()
+                .state_dir(CfgPath::new_literal(state_dir.clone()));
         }
         if let Some(cache_dir) = &config.cache_dir {
-            builder.storage().cache_dir(CfgPath::new_literal(cache_dir.clone()));
+            builder
+                .storage()
+                .cache_dir(CfgPath::new_literal(cache_dir.clone()));
         }
         if !config.vanguards {
             builder
@@ -422,7 +429,9 @@ where
             return Err("onion services are disabled in this TorClient's config".into());
         };
 
-        let onion_host = service.onion_address().map(|addr| addr.display_unredacted().to_string());
+        let onion_host = service
+            .onion_address()
+            .map(|addr| addr.display_unredacted().to_string());
         if let Some(host) = &onion_host {
             tracing::info!("[tor] onion service published at {host}");
         }
@@ -463,9 +472,14 @@ where
             let tls_acceptor = tls_acceptor.clone();
             let onion_host = onion_host.clone();
             drop(tokio::spawn(async move {
-                if let Err(e) =
-                    handle_onion_stream(state, stream_request, tls_acceptor, redirect_http, onion_host)
-                        .await
+                if let Err(e) = handle_onion_stream(
+                    state,
+                    stream_request,
+                    tls_acceptor,
+                    redirect_http,
+                    onion_host,
+                )
+                .await
                 {
                     tracing::debug!("[tor] connection error: {e}");
                 }
@@ -546,7 +560,8 @@ where
     }
 
     let onion_stream = stream_request.accept(Connected::new_empty()).await?;
-    let svc = hyper::service::service_fn(move |req| hyper_handler(state.clone(), req, ONION_PEER_ADDR));
+    let svc =
+        hyper::service::service_fn(move |req| hyper_handler(state.clone(), req, ONION_PEER_ADDR));
     serve_connection(onion_stream, svc).await
 }
 
@@ -574,8 +589,9 @@ where
         }
         OnionAction::ServePlaintext => {
             let onion_stream = stream_request.accept(Connected::new_empty()).await?;
-            let svc =
-                hyper::service::service_fn(move |req| hyper_handler(state.clone(), req, ONION_PEER_ADDR));
+            let svc = hyper::service::service_fn(move |req| {
+                hyper_handler(state.clone(), req, ONION_PEER_ADDR)
+            });
             serve_connection(onion_stream, svc).await
         }
         OnionAction::Redirect => {
@@ -598,8 +614,9 @@ where
             )
             .await
             .map_err(|_| "TLS handshake timed out")??;
-            let svc =
-                hyper::service::service_fn(move |req| hyper_handler(state.clone(), req, ONION_PEER_ADDR));
+            let svc = hyper::service::service_fn(move |req| {
+                hyper_handler(state.clone(), req, ONION_PEER_ADDR)
+            });
             serve_connection(tls_stream, svc).await
         }
     }
@@ -626,14 +643,20 @@ mod tests {
 
     #[test]
     fn plaintext_serves_port_80_and_rejects_everything_else() {
-        assert_eq!(route_onion_request(80, false, false), OnionAction::ServePlaintext);
+        assert_eq!(
+            route_onion_request(80, false, false),
+            OnionAction::ServePlaintext
+        );
         assert_eq!(route_onion_request(443, false, false), OnionAction::Reject);
         assert_eq!(route_onion_request(22, false, false), OnionAction::Reject);
     }
 
     #[test]
     fn tls_dual_stack_serves_both_ports_without_redirect() {
-        assert_eq!(route_onion_request(80, true, false), OnionAction::ServePlaintext);
+        assert_eq!(
+            route_onion_request(80, true, false),
+            OnionAction::ServePlaintext
+        );
         assert_eq!(route_onion_request(443, true, false), OnionAction::ServeTls);
     }
 
@@ -646,7 +669,10 @@ mod tests {
     #[test]
     fn redirect_only_applies_when_tls_is_enabled() {
         // Requesting a redirect without TLS enabled is meaningless — plaintext still wins.
-        assert_eq!(route_onion_request(80, false, true), OnionAction::ServePlaintext);
+        assert_eq!(
+            route_onion_request(80, false, true),
+            OnionAction::ServePlaintext
+        );
     }
 
     #[test]
@@ -661,7 +687,10 @@ mod tests {
             redirect_location("abcd1234.onion", "/foo?x=1"),
             "https://abcd1234.onion/foo?x=1"
         );
-        assert_eq!(redirect_location("abcd1234.onion", "/"), "https://abcd1234.onion/");
+        assert_eq!(
+            redirect_location("abcd1234.onion", "/"),
+            "https://abcd1234.onion/"
+        );
     }
 
     #[test]
@@ -681,8 +710,14 @@ mod tests {
             .redirect_http(true)
             .vanguards(false)
             .no_tls();
-        assert_eq!(config.state_dir.as_deref(), Some(std::path::Path::new("/tmp/state")));
-        assert_eq!(config.cache_dir.as_deref(), Some(std::path::Path::new("/tmp/cache")));
+        assert_eq!(
+            config.state_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/state"))
+        );
+        assert_eq!(
+            config.cache_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/cache"))
+        );
         assert!(config.redirect_http);
         assert!(!config.vanguards);
         assert!(matches!(config.tls, super::OnionTls::None));

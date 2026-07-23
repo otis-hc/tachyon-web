@@ -4,7 +4,7 @@
 use axum::routing::{get as axum_get, post as axum_post};
 use parity_tests::{assert_same_response, assert_same_status, get_req as get, post_json};
 use serde::{Deserialize, Serialize};
-use tachyon_web::{Router, get as t_get, post as t_post};
+use tachyon_web::{get as t_get, post as t_post, Router};
 
 #[derive(Deserialize, Serialize)]
 struct IdParam {
@@ -23,8 +23,7 @@ async fn path_param_extraction_matches() {
     }
 
     let axum_app = axum::Router::new().route("/users/{id}", axum_get(axum_handler));
-    let tachyon_app = Router::new()
-        .route("/users/{id}", t_get(tachyon_handler));
+    let tachyon_app = Router::new().route("/users/{id}", t_get(tachyon_handler));
 
     assert_same_response(axum_app, tachyon_app, || get("/users/42")).await;
 }
@@ -41,8 +40,7 @@ async fn path_param_type_mismatch_matches() {
     }
 
     let axum_app = axum::Router::new().route("/users/{id}", axum_get(axum_handler));
-    let tachyon_app = Router::new()
-        .route("/users/{id}", t_get(tachyon_handler));
+    let tachyon_app = Router::new().route("/users/{id}", t_get(tachyon_handler));
 
     // "abc" doesn't parse as u32 on either side — only the status (400) is a
     // compatibility claim, not the exact serde error wording in the body.
@@ -66,8 +64,7 @@ async fn query_scalar_extraction_matches() {
     }
 
     let axum_app = axum::Router::new().route("/search", axum_get(axum_handler));
-    let tachyon_app = Router::new()
-        .route("/search", t_get(tachyon_handler));
+    let tachyon_app = Router::new().route("/search", t_get(tachyon_handler));
 
     assert_same_response(axum_app, tachyon_app, || get("/search?q=rust+web")).await;
 }
@@ -98,8 +95,7 @@ async fn query_repeated_key_into_vec_is_rejected_by_both() {
     }
 
     let axum_app = axum::Router::new().route("/tags", axum_get(axum_handler));
-    let tachyon_app = Router::new()
-        .route("/tags", t_get(tachyon_handler));
+    let tachyon_app = Router::new().route("/tags", t_get(tachyon_handler));
 
     assert_same_status(axum_app, tachyon_app, || {
         get("/tags?tags=rust&tags=web&tags=fast")
@@ -124,8 +120,7 @@ async fn json_body_extraction_matches() {
     }
 
     let axum_app = axum::Router::new().route("/echo", axum_post(axum_handler));
-    let tachyon_app = Router::new()
-        .route("/echo", t_post(tachyon_handler));
+    let tachyon_app = Router::new().route("/echo", t_post(tachyon_handler));
 
     let body = serde_json::json!({ "value": "hi" });
     assert_same_response(axum_app, tachyon_app, || post_json("/echo", &body)).await;
@@ -143,8 +138,7 @@ async fn json_malformed_body_matches() {
     }
 
     let axum_app = axum::Router::new().route("/echo", axum_post(axum_handler));
-    let tachyon_app = Router::new()
-        .route("/echo", t_post(tachyon_handler));
+    let tachyon_app = Router::new().route("/echo", t_post(tachyon_handler));
 
     // Both frameworks must reject malformed JSON with 400 — the diagnostic
     // message text is not a compatibility claim.
@@ -173,8 +167,7 @@ async fn json_wrong_content_type_matches() {
     }
 
     let axum_app = axum::Router::new().route("/echo", axum_post(axum_handler));
-    let tachyon_app = Router::new()
-        .route("/echo", t_post(tachyon_handler));
+    let tachyon_app = Router::new().route("/echo", t_post(tachyon_handler));
 
     use bytes::Bytes;
     use http_body_util::Full;
@@ -201,8 +194,7 @@ async fn raw_query_extraction_matches() {
     }
 
     let axum_app = axum::Router::new().route("/raw", axum_get(axum_handler));
-    let tachyon_app = Router::new()
-        .route("/raw", t_get(tachyon_handler));
+    let tachyon_app = Router::new().route("/raw", t_get(tachyon_handler));
 
     assert_same_response(axum_app, tachyon_app, || get("/raw?a=1&b=2")).await;
 }
@@ -219,8 +211,7 @@ async fn raw_query_missing_matches() {
     }
 
     let axum_app = axum::Router::new().route("/raw", axum_get(axum_handler));
-    let tachyon_app = Router::new()
-        .route("/raw", t_get(tachyon_handler));
+    let tachyon_app = Router::new().route("/raw", t_get(tachyon_handler));
 
     assert_same_response(axum_app, tachyon_app, || get("/raw")).await;
 }
@@ -241,8 +232,7 @@ async fn append_headers_matches() {
     }
 
     let axum_app = axum::Router::new().route("/hdrs", axum_get(axum_handler));
-    let tachyon_app = Router::new()
-        .route("/hdrs", t_get(tachyon_handler));
+    let tachyon_app = Router::new().route("/hdrs", t_get(tachyon_handler));
 
     assert_same_response(axum_app, tachyon_app, || get("/hdrs")).await;
 }
@@ -252,7 +242,9 @@ async fn missing_extension_returns_500_on_both() {
     #[derive(Clone)]
     struct Marker;
 
-    async fn axum_handler(axum::extract::Extension(_m): axum::extract::Extension<Marker>) -> &'static str {
+    async fn axum_handler(
+        axum::extract::Extension(_m): axum::extract::Extension<Marker>,
+    ) -> &'static str {
         "unreachable"
     }
     async fn tachyon_handler(
@@ -262,8 +254,7 @@ async fn missing_extension_returns_500_on_both() {
     }
 
     let axum_app = axum::Router::new().route("/needs-ext", axum_get(axum_handler));
-    let tachyon_app = Router::new()
-        .route("/needs-ext", t_get(tachyon_handler));
+    let tachyon_app = Router::new().route("/needs-ext", t_get(tachyon_handler));
 
     assert_same_status(axum_app, tachyon_app, || get("/needs-ext")).await;
 }

@@ -750,7 +750,9 @@ mod extractor_unit {
     async fn extension_extractor_ok() {
         let mut req = Request::builder().uri("/").body(Body::empty()).unwrap();
         let _ = req.extensions_mut().insert(42u32);
-        let ext = tachyon_web::Extension::<u32>::from_request(req, &()).await.unwrap();
+        let ext = tachyon_web::Extension::<u32>::from_request(req, &())
+            .await
+            .unwrap();
         assert_eq!(ext.0, 42u32);
     }
 
@@ -841,7 +843,9 @@ mod extractor_unit {
         let mut req = Request::builder().uri("/").body(Body::empty()).unwrap();
         let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
         let _ = req.extensions_mut().insert(ConnectInfo(addr));
-        let connect_info = ConnectInfo::<SocketAddr>::from_request(req, &()).await.unwrap();
+        let connect_info = ConnectInfo::<SocketAddr>::from_request(req, &())
+            .await
+            .unwrap();
         assert_eq!(connect_info.0, addr);
     }
 

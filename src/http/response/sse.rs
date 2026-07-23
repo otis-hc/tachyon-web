@@ -375,8 +375,10 @@ mod tests {
     async fn test_sse_response_headers_and_body() {
         use http_body_util::BodyExt;
 
-        let events: [Result<Event, Infallible>; 2] =
-            [Ok(Event::new().data("first")), Ok(Event::new().data("second"))];
+        let events: [Result<Event, Infallible>; 2] = [
+            Ok(Event::new().data("first")),
+            Ok(Event::new().data("second")),
+        ];
         let stream = tokio_stream::iter(events);
 
         let resp = Sse::new(stream).into_response();
@@ -406,7 +408,11 @@ mod tests {
         }
 
         let resp = Sse::new(NeverStream)
-            .keep_alive(KeepAlive::new().interval(Duration::from_secs(1)).text("ping"))
+            .keep_alive(
+                KeepAlive::new()
+                    .interval(Duration::from_secs(1))
+                    .text("ping"),
+            )
             .into_response();
 
         let mut body = resp.into_body();

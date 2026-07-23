@@ -35,9 +35,8 @@ impl<S: Send + Sync + 'static> Next<S> {
 }
 
 /// A boxed middleware closure.
-pub type BoxedMiddleware<S> = Arc<
-    dyn Fn(Request<Body>, Next<S>) -> crate::routing::handler::BoxedFuture + Send + Sync,
->;
+pub type BoxedMiddleware<S> =
+    Arc<dyn Fn(Request<Body>, Next<S>) -> crate::routing::handler::BoxedFuture + Send + Sync>;
 
 /// Position of the middleware in the execution chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

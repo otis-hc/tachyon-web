@@ -114,7 +114,17 @@ impl CryptoType {
 }
 
 #[derive(Debug)]
-struct RouterInner;
+struct RouterInner {
+    /// Serializes [`I2pRouter::destination_from_keys_file`]'s read-check-generate-write sequence,
+    /// so two concurrent calls for the *same* path (e.g. two tasks racing to create the same
+    /// first-time destination) can't each independently generate and persist a different
+    /// keypair -- which without this would leave whichever `Destination` didn't win the write
+    /// race holding an identity that silently doesn't match what's actually on disk. Shared
+    /// across every clone of this `I2pRouter` (only one router runs per process, so this is
+    /// sufficient for the common single-router case); does not protect against two *separate
+    /// processes* racing to write the same keys file path.
+    keys_file_lock: tokio::sync::Mutex<()>,
+}
 
 impl Drop for RouterInner {
     fn drop(&mut self) {
@@ -183,7 +193,11 @@ impl I2pRouter {
         .await;
 
         match result {
-            Ok(Ok(())) => Ok(Self { _inner: Arc::new(RouterInner) }),
+            Ok(Ok(())) => Ok(Self {
+                _inner: Arc::new(RouterInner {
+                    keys_file_lock: tokio::sync::Mutex::new(()),
+                }),
+            }),
             Ok(Err(e)) => {
                 ROUTER_STARTED.store(false, Ordering::Release);
                 Err(e)
@@ -222,7 +236,11 @@ impl I2pRouter {
     ///
     /// # Errors
     /// Returns [`I2pError::KeyGenerationFailed`] if libi2pd fails to generate the keypair.
-    pub async fn generate_keys(&self, sig: SigType, crypto: CryptoType) -> Result<Vec<u8>, I2pError> {
+    pub async fn generate_keys(
+        &self,
+        sig: SigType,
+        crypto: CryptoType,
+    ) -> Result<Vec<u8>, I2pError> {
         tokio::task::spawn_blocking(move || {
             let mut buf: *mut u8 = std::ptr::null_mut();
             let mut len: usize = 0;
@@ -230,7 +248,12 @@ impl I2pRouter {
             // success the returned buffer is immediately copied out and freed via
             // `i2pd_free_buffer`, matching the shim's ownership contract.
             let ok = unsafe {
-                i2pd_sys::i2pd_generate_keys(sig.as_raw(), crypto.as_raw(), &raw mut buf, &raw mut len)
+                i2pd_sys::i2pd_generate_keys(
+                    sig.as_raw(),
+                    crypto.as_raw(),
+                    &raw mut buf,
+                    &raw mut len,
+                )
             };
             if ok == 0 || buf.is_null() {
                 return Err(I2pError::KeyGenerationFailed);
@@ -299,6 +322,14 @@ impl I2pRouter {
     /// an existing keys file with `is_public: false` still creates a private, unreachable
     /// destination even though the keys themselves are unchanged.
     ///
+    /// Concurrent calls (on this `I2pRouter` or any of its clones) for the *same* `path` are
+    /// serialized, so two tasks racing to create the same first-time destination can't each
+    /// generate and persist a different keypair -- only one keypair is ever generated per path,
+    /// and every caller waiting on that path gets a `Destination` matching what's on disk. This
+    /// only guards against races within this process; two separate processes racing to write the
+    /// same path can still each generate and write their own keys, same as any unsynchronized
+    /// concurrent file write.
+    ///
     /// # Errors
     /// Returns [`I2pError::Io`] if the file can't be read/written, or
     /// [`I2pError::DestinationCreationFailed`]/[`I2pError::KeyGenerationFailed`] per
@@ -311,17 +342,24 @@ impl I2pRouter {
         crypto: CryptoType,
     ) -> Result<Destination, I2pError> {
         let path = path.into();
-        let keys = match tokio::fs::read(&path).await {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let generated = self.generate_keys(sig, crypto).await?;
-                if let Some(parent) = path.parent() {
-                    tokio::fs::create_dir_all(parent).await.map_err(I2pError::Io)?;
+        let keys = {
+            let _guard = self._inner.keys_file_lock.lock().await;
+            match tokio::fs::read(&path).await {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let generated = self.generate_keys(sig, crypto).await?;
+                    if let Some(parent) = path.parent() {
+                        tokio::fs::create_dir_all(parent)
+                            .await
+                            .map_err(I2pError::Io)?;
+                    }
+                    tokio::fs::write(&path, &generated)
+                        .await
+                        .map_err(I2pError::Io)?;
+                    generated
                 }
-                tokio::fs::write(&path, &generated).await.map_err(I2pError::Io)?;
-                generated
+                Err(e) => return Err(I2pError::Io(e)),
             }
-            Err(e) => return Err(I2pError::Io(e)),
         };
         self.create_persistent_destination(keys, is_public).await
     }

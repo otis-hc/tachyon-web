@@ -22,8 +22,8 @@
 #![cfg(feature = "lets-encrypt")]
 
 use bytes::Bytes;
-use tachyon_web::http::response::Body;
 use hyper::{Request, StatusCode};
+use tachyon_web::http::response::Body;
 use tachyon_web::routing::Router;
 use tachyon_web::tls::acme::{
     AcmeError, AcmeManager, AcmeResolver, get_challenge, register_challenge, unregister_challenge,
@@ -237,7 +237,9 @@ async fn test_acme_challenge_served_over_http() {
         "ok"
     }
 
-    let app = Router::new().route("/ping", get(dummy)).with_state::<()>(());
+    let app = Router::new()
+        .route("/ping", get(dummy))
+        .with_state::<()>(());
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

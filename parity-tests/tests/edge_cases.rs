@@ -6,7 +6,7 @@
 use axum::routing::{get as axum_get, post as axum_post};
 use parity_tests::{assert_same_response, assert_same_status, get_req as get, request};
 use serde::{Deserialize, Serialize};
-use tachyon_web::{Router, get as t_get, post as t_post};
+use tachyon_web::{get as t_get, post as t_post, Router};
 
 /// Axum treats `/foo` and `/foo/` as distinct routes — no implicit
 /// normalization, no redirect. A request for the registered-without-slash
