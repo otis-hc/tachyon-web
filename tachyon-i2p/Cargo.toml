@@ -1,0 +1,47 @@
+[package]
+name = "tachyon-i2p"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.89"
+authors = ["Hacer"]
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+description = "Safe async wrapper around i2pd-sys (native I2P `.b32.i2p` eepsite support)."
+repository = "https://tee-git.com/hacer-bark/tachyon-web"
+homepage = "https://tee-git.com/hacer-bark/tachyon-web"
+documentation = "https://docs.rs/tachyon-i2p"
+keywords = ["i2p", "async", "tokio", "anonymity", "p2p"]
+categories = ["network-programming", "asynchronous"]
+
+[dependencies]
+i2pd-sys = { version = "0.0.2", default-features = false }
+tokio = { version = "1", features = ["rt", "sync", "fs", "io-util", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tempfile = "3"
+
+[features]
+default = ["aws-lc"]
+aws-lc = ["i2pd-sys/aws-lc"]
+fips = ["i2pd-sys/fips"]
+
+[lints.rust]
+warnings = "deny"
+future_incompatible = "deny"
+unused = "deny"
+missing_docs = "deny"
+missing_debug_implementations = "deny"
+unreachable_pub = "deny"
+
+[lints.clippy]
+all = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[package.metadata.docs.rs]
+no-default-features = true
+features = ["aws-lc"]

@@ -74,17 +74,15 @@
 
 use crate::http::response::Body;
 use crate::server::Server;
+use crate::server::conn::{NO_PEER_ADDR as ONION_PEER_ADDR, serve_connection};
 use crate::server::http::hyper_handler;
 use arti_client::config::{CfgPath, TorClientConfigBuilder};
 use arti_client::{TorClient, TorClientConfig};
 use futures_util::StreamExt as _;
 use hyper::{Request, Response};
-use hyper_util::rt::TokioIo;
 use safelog::DisplayRedacted as _;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsAcceptor;
 use tor_cell::relaycell::msg::Connected;
 use tor_config::ExplicitOrAuto;
@@ -93,13 +91,6 @@ use tor_hsservice::config::OnionServiceConfigBuilder;
 use tor_hsservice::{HsNickname, StreamRequest};
 use tor_proto::stream::IncomingStreamRequest;
 use tor_rtcompat::Runtime;
-
-/// Placeholder peer address inserted as
-/// [`ConnectInfo`](crate::routing::extract::ConnectInfo) for connections arriving over an
-/// onion service. Tor's entire purpose is hiding the client's real address, so — unlike
-/// [`serve_http`](crate::server::Server::serve_http) / [`serve_https`](crate::server::Server::serve_https)
-/// — there is no real socket address to report here.
-const ONION_PEER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
 /// The virtual port plaintext HTTP clients connect to — mirrors how a clearnet browser assumes
 /// port 80 for a bare `http://` URL, regardless of what port the service actually listens on
@@ -627,42 +618,6 @@ fn redirect_response(req: &Request<hyper::body::Incoming>, onion_host: &str) -> 
         .header("location", location)
         .body(Body::empty())
         .unwrap_or_else(|_| Response::new(Body::empty()))
-}
-
-/// Serves one hyper connection over `io`, using whichever of `http1`/`http2` are enabled —
-/// shared by every dispatch branch in [`handle_onion_stream`]/[`handle_plaintext_only_stream`]
-/// (plaintext, TLS, and redirect) so the protocol-negotiation logic exists exactly once.
-async fn serve_connection<IO, Svc>(io: IO, svc: Svc) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
-where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    Svc: hyper::service::Service<Request<hyper::body::Incoming>, Response = Response<Body>, Error = std::io::Error>
-        + Send
-        + 'static,
-    Svc::Future: Send,
-{
-    let io = TokioIo::new(io);
-
-    #[cfg(all(feature = "http1", feature = "http2"))]
-    {
-        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-            .serve_connection_with_upgrades(io, svc)
-            .await?;
-    }
-    #[cfg(all(feature = "http1", not(feature = "http2")))]
-    {
-        hyper::server::conn::http1::Builder::new()
-            .serve_connection(io, svc)
-            .with_upgrades()
-            .await?;
-    }
-    #[cfg(all(feature = "http2", not(feature = "http1")))]
-    {
-        hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-            .serve_connection(io, svc)
-            .await?;
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

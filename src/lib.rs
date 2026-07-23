@@ -131,6 +131,36 @@
 //!     Ok(())
 //! }
 //! ```
+//!
+//! ## Native I2P `.b32.i2p` eepsites
+//!
+//! With the `i2p` feature, [`Server::serve_i2p`] publishes the app directly as an I2P eepsite —
+//! via the vendored, statically-linked [`libi2pd`](https://github.com/PurpleI2P/i2pd) router —
+//! with no external `i2pd`/Java-I2P process required:
+//!
+//! ```rust,no_run
+//! use tachyon_web::{Router, Server, get};
+//!
+//! async fn hello() -> &'static str { "Hello from an eepsite!" }
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+//!     #[cfg(feature = "i2p")]
+//!     {
+//!         let app = Router::new().route("/", get(hello));
+//!         Server::new(app).serve_i2p("my-eepsite").await?;
+//!     }
+//!     Ok(())
+//! }
+//! ```
+//!
+//! **⚠️ Unlike every other feature in this crate, `i2p` does not honor the `forbid(unsafe_code)`
+//! guarantee stated below.** `libi2pd` is a C++ library with no stable C ABI, so supporting it at
+//! all requires an FFI boundary — one written for this project
+//! ([`i2pd-sys`](https://docs.rs/i2pd-sys)/[`tachyon-i2p`](https://docs.rs/tachyon-i2p)), not a
+//! long-established independently-audited pure-Rust dependency the way `arti-client` is for
+//! `tor`. See [`server::i2p`] for the full disclosure before enabling this in anything
+//! security-sensitive.
 
 #![forbid(unsafe_code, elided_lifetimes_in_paths)]
 #![allow(clippy::multiple_crate_versions)]

@@ -68,6 +68,8 @@ safelog = { version = "0.9", default-features = false, optional = true }
 tor-rtcompat = { version = "0.44", default-features = false, features = ["tokio"], optional = true }
 tor-guardmgr = { version = "0.44", default-features = false, features = ["vanguards"], optional = true }
 tor-config = { version = "0.44", default-features = false, optional = true }
+# Optional native .i2p eepsite support (see the `i2p` feature).
+tachyon-i2p = { path = "tachyon-i2p", version = "0.0.1", optional = true, default-features = false }
 
 [dev-dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "cookies", "form"] }
@@ -98,7 +100,7 @@ query = []
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:aws-lc-rs", "dep:rustls-pemfile"]
 cert-gen = ["dep:rcgen", "tls"]
 http3 = ["dep:s2n-quic", "dep:h3", "dep:s2n-quic-h3", "tls"]
-fips = ["aws-lc-rs?/fips", "rustls?/fips", "instant-acme?/fips", "rcgen?/fips"]
+fips = ["aws-lc-rs?/fips", "rustls?/fips", "instant-acme?/fips", "rcgen?/fips", "tachyon-i2p?/fips"]
 lets-encrypt = ["dep:instant-acme", "dep:webpki", "dep:serde_json", "tls", "cert-gen"]
 tower = ["dep:tower"]
 sse = ["dep:futures-core", "dep:serde_json"]
@@ -107,6 +109,7 @@ tor = [
     "dep:futures-util", "dep:safelog", "dep:tor-rtcompat", "dep:tor-guardmgr", "dep:tor-config",
     "tls", "cert-gen",
 ]
+i2p = ["dep:tachyon-i2p", "tachyon-i2p/aws-lc", "tls", "cert-gen"]
 
 [workspace]
 members = [
@@ -115,6 +118,7 @@ members = [
     "benches/static",
     "benches/api",
     "parity-tests",
+    "tachyon-i2p",
 ]
 
 [workspace.dependencies]

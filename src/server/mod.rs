@@ -14,6 +14,7 @@
 //! | [`start_all`] | All of the above via PEM cert/key strings | `cert-gen` |
 //! | [`serve_all_acme`] | All of the above, certs managed by Let's Encrypt | `lets-encrypt` |
 //! | [`serve_tor`] | HTTP/1.1 (+ h2c) over a native Tor `.onion` hidden service | `tor` |
+//! | [`serve_i2p`] | HTTP/1.1 (+ h2c) over a native I2P `.b32.i2p` eepsite ([⚠️ breaks `forbid(unsafe_code)`](i2p)) | `i2p` |
 //!
 //! [`serve_http`]: Server::serve_http
 //! [`serve_https`]: Server::serve_https
@@ -22,11 +23,16 @@
 //! [`start_all`]: Server::start_all
 //! [`serve_all_acme`]: Server::serve_all_acme
 //! [`serve_tor`]: Server::serve_tor
+//! [`serve_i2p`]: Server::serve_i2p
 //! [`CompiledRouter`]: crate::routing::CompiledRouter
 
+#[cfg(any(feature = "tor", feature = "i2p"))]
+pub(crate) mod conn;
 #[cfg(feature = "http3")]
 mod h3;
 mod http;
+#[cfg(feature = "i2p")]
+pub mod i2p;
 #[cfg(feature = "tor")]
 pub mod tor;
 
