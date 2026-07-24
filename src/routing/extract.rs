@@ -1472,16 +1472,23 @@ mod tests {
             foo: String,
         }
 
-        // Invalid content type
+        // Invalid content type. Method must be POST (or any non-GET/HEAD) — otherwise
+        // `Form::from_request` silently delegates to the query-string path instead of ever
+        // reaching the Content-Type check below, which is exactly the bug this test used to
+        // have (all three sub-cases here defaulted to GET and accidentally exercised the
+        // wrong branch entirely; the `is_err()` assertions still passed, just for the wrong
+        // reason — a missing required field via an empty query string).
         let req = Request::builder()
+            .method("POST")
             .header(hyper::header::CONTENT_TYPE, "text/plain")
             .body(Body::full(Bytes::from("foo=bar")))
             .unwrap();
         let res = Form::<FormPayload>::from_request(req, &()).await;
         assert!(res.is_err());
 
-        // Invalid UTF-8
+        // Invalid UTF-8 body.
         let utf8_req = Request::builder()
+            .method("POST")
             .header(
                 hyper::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
@@ -1491,8 +1498,9 @@ mod tests {
         let utf8_result = Form::<FormPayload>::from_request(utf8_req, &()).await;
         assert!(utf8_result.is_err());
 
-        // Invalid payload
+        // Invalid payload (missing required field).
         let payload_req = Request::builder()
+            .method("POST")
             .header(
                 hyper::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
@@ -1501,5 +1509,252 @@ mod tests {
             .unwrap();
         let payload_result = Form::<FormPayload>::from_request(payload_req, &()).await;
         assert!(payload_result.is_err());
+    }
+
+    #[cfg(feature = "form")]
+    #[test]
+    fn test_form_from_request_parts_deserialize_error() {
+        #[derive(Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct FormPayload {
+            foo: String,
+        }
+
+        // The GET/HEAD "read from the query string" path (`FromRequestParts`), exercised
+        // directly rather than via the `FromRequest::from_request` GET delegation, so it's
+        // clear which branch is under test.
+        let mut parts = Request::builder()
+            .uri("/search?bar=baz")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let result = Form::<FormPayload>::from_request_parts(&mut parts, &());
+        assert!(result.is_err());
+    }
+
+    #[cfg(feature = "form")]
+    #[tokio::test]
+    async fn test_form_get_request_reads_from_query_string() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct FormPayload {
+            foo: String,
+        }
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/search?foo=bar")
+            .body(Body::empty())
+            .unwrap();
+        let Form(payload) = Form::<FormPayload>::from_request(req, &()).await.unwrap();
+        assert_eq!(payload, FormPayload {
+            foo: "bar".to_string(),
+        });
+    }
+
+    #[cfg(feature = "query")]
+    #[test]
+    fn test_query_deserialize_error() {
+        #[derive(Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct QueryPayload {
+            foo: u32,
+        }
+
+        let mut parts = Request::builder()
+            .uri("/?foo=not_a_number")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let result = Query::<QueryPayload>::from_request_parts(&mut parts, &());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_raw_query_present_and_absent() {
+        let mut with_query = Request::builder()
+            .uri("/path?a=1&b=2")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let RawQuery(q) = RawQuery::from_request_parts(&mut with_query, &()).unwrap();
+        assert_eq!(q.as_deref(), Some("a=1&b=2"));
+
+        let mut without_query = Request::builder().uri("/path").body(()).unwrap().into_parts().0;
+        let RawQuery(q2) = RawQuery::from_request_parts(&mut without_query, &()).unwrap();
+        assert!(q2.is_none());
+    }
+
+    #[test]
+    fn test_cookies_default() {
+        let cookies = Cookies::default();
+        assert!(cookies.get("anything").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_body_stream_from_request() {
+        let req = Request::builder()
+            .body(Body::full(Bytes::from("stream me")))
+            .unwrap();
+        let BodyStream(body) = BodyStream::from_request(req, &()).await.unwrap();
+        let collected = body.collect_bytes(1024).await.unwrap();
+        assert_eq!(collected.as_ref(), b"stream me");
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn test_is_json_content_type_without_a_slash_is_rejected() {
+        assert!(!is_json_content_type("not-a-media-type"));
+    }
+
+    // --- PathDeserializer coverage ---
+
+    fn make_path_parts(params: Vec<(&str, &str)>) -> hyper::http::request::Parts {
+        let mut parts = Request::builder().body(()).unwrap().into_parts().0;
+        let path_params = PathParams(
+            params
+                .into_iter()
+                .map(|(k, v)| (std::sync::Arc::from(k), v.to_string()))
+                .collect(),
+        );
+        parts.extensions.insert(path_params);
+        parts
+    }
+
+    #[test]
+    fn test_path_tuple_success_and_length_mismatch() {
+        let mut ok_parts = make_path_parts(vec![("id", "42"), ("name", "hello")]);
+        let Path((id, name)) =
+            Path::<(u32, String)>::from_request_parts(&mut ok_parts, &()).unwrap();
+        assert_eq!(id, 42);
+        assert_eq!(name, "hello");
+
+        // Too many params for a 2-tuple.
+        let mut too_many = make_path_parts(vec![("a", "1"), ("b", "2"), ("c", "3")]);
+        assert!(Path::<(u32, String)>::from_request_parts(&mut too_many, &()).is_err());
+
+        // Too few params for a 2-tuple.
+        let mut too_few = make_path_parts(vec![("a", "1")]);
+        assert!(Path::<(u32, String)>::from_request_parts(&mut too_few, &()).is_err());
+    }
+
+    #[test]
+    fn test_path_vec_seq_target() {
+        // `Vec<T>` reaches `deserialize_seq` directly (not via tuple delegation),
+        // and its `Deserialize` impl calls `SeqAccess::size_hint` to preallocate.
+        let mut parts = make_path_parts(vec![("a", "x"), ("b", "y"), ("c", "z")]);
+        let Path(values) = Path::<Vec<String>>::from_request_parts(&mut parts, &()).unwrap();
+        assert_eq!(
+            values,
+            vec!["x".to_string(), "y".to_string(), "z".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_path_scalar_wrong_param_count() {
+        // Zero params for a bare scalar target.
+        let mut zero = make_path_parts(vec![]);
+        assert!(Path::<u32>::from_request_parts(&mut zero, &()).is_err());
+
+        // More than one param for a bare scalar target.
+        let mut two = make_path_parts(vec![("a", "1"), ("b", "2")]);
+        assert!(Path::<u32>::from_request_parts(&mut two, &()).is_err());
+
+        // Exactly one param succeeds.
+        let mut one = make_path_parts(vec![("id", "7")]);
+        let Path(v) = Path::<u32>::from_request_parts(&mut one, &()).unwrap();
+        assert_eq!(v, 7);
+    }
+
+    #[test]
+    fn test_path_option_top_level_target() {
+        // `Path<Option<T>>` makes `Option<T>` the *whole* deserialization target, so
+        // `T::deserialize` dispatches straight to `PathDeserializer::deserialize_option`
+        // (as opposed to a struct field being `Option<T>`, which is handled entirely by
+        // `MapDeserializer`/`CoercingCowDeserializer` without ever calling back into
+        // `PathDeserializer::deserialize_option`).
+        let mut parts = make_path_parts(vec![("id", "9")]);
+        let Path(v) = Path::<Option<u32>>::from_request_parts(&mut parts, &()).unwrap();
+        assert_eq!(v, Some(9));
+    }
+
+    #[test]
+    fn test_path_enum_target() {
+        let mut parts = make_path_parts(vec![("color", "Red")]);
+        let Path(c) = Path::<Color>::from_request_parts(&mut parts, &()).unwrap();
+        assert_eq!(c, Color::Red);
+    }
+
+    #[test]
+    fn test_path_unit_and_unit_struct_targets() {
+        #[derive(Deserialize, PartialEq, Debug)]
+        struct UnitStruct;
+
+        // `()` as the whole target reaches `deserialize_unit` and ignores any params.
+        let mut parts = make_path_parts(vec![("a", "1"), ("b", "2")]);
+        let Path(unit_val) = Path::<()>::from_request_parts(&mut parts, &()).unwrap();
+        assert_eq!(unit_val, ());
+
+        // A derived unit struct reaches `deserialize_unit_struct`.
+        let mut empty_parts = make_path_parts(vec![]);
+        let Path(u) = Path::<UnitStruct>::from_request_parts(&mut empty_parts, &()).unwrap();
+        assert_eq!(u, UnitStruct);
+    }
+
+    #[test]
+    fn test_path_newtype_struct_target() {
+        #[derive(Deserialize, PartialEq, Debug)]
+        struct Wrapper(u32);
+
+        let mut parts = make_path_parts(vec![("id", "77")]);
+        let Path(Wrapper(v)) = Path::<Wrapper>::from_request_parts(&mut parts, &()).unwrap();
+        assert_eq!(v, 77);
+    }
+
+    #[test]
+    fn test_path_ignored_any_top_level_target() {
+        // `serde::de::IgnoredAny` is a real, public serde type whose `Deserialize` impl
+        // calls `deserialize_ignored_any` directly on the top-level deserializer, so this
+        // exercises `PathDeserializer::deserialize_ignored_any` through the public `Path<T>`
+        // API without any artificial scaffolding.
+        let mut parts = make_path_parts(vec![("a", "1"), ("b", "2")]);
+        let result = Path::<serde::de::IgnoredAny>::from_request_parts(&mut parts, &());
+        assert!(result.is_ok());
+    }
+
+    struct IdentifierVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for IdentifierVisitor {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string identifier")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(v.to_string())
+        }
+    }
+
+    #[test]
+    fn test_path_deserializer_identifier_direct() {
+        // No public `Deserialize` target routes into `PathDeserializer::deserialize_identifier`
+        // through `Path<T>`: struct/map field names are resolved by the key type inside
+        // `MapDeserializer` (a `Cow<str>`/`StrDeserializer`), and enum variant names are
+        // resolved via `val.into_deserializer()` in `deserialize_enum` above — neither ever
+        // hands control back to `PathDeserializer` itself. So this calls the trait method
+        // directly on the (module-private) `PathDeserializer` to exercise its forwarding
+        // logic to `deserialize_str`.
+        let params: Vec<(std::sync::Arc<str>, String)> =
+            vec![(std::sync::Arc::from("k"), "myvalue".to_string())];
+        let de = PathDeserializer { params: &params };
+        let result =
+            serde::de::Deserializer::deserialize_identifier(de, IdentifierVisitor).unwrap();
+        assert_eq!(result, "myvalue");
     }
 }

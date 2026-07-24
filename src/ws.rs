@@ -612,4 +612,221 @@ mod tests {
         let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap();
         assert!(upgrade.origin_allowed());
     }
+
+    #[test]
+    fn rejects_http2_and_above() {
+        let mut parts = make_ws_parts();
+        parts.version = hyper::Version::HTTP_2;
+        let err = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Rejection {
+                status: StatusCode::UPGRADE_REQUIRED,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_non_get_method() {
+        let mut parts = make_ws_parts();
+        parts.method = Method::POST;
+        let err = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Rejection {
+                status: StatusCode::METHOD_NOT_ALLOWED,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_connection_upgrade_token() {
+        let mut parts = make_ws_parts();
+        let _ = parts
+            .headers
+            .insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        let err = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Rejection {
+                status: StatusCode::BAD_REQUEST,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_wrong_upgrade_header_value() {
+        let mut parts = make_ws_parts();
+        let _ = parts
+            .headers
+            .insert(header::UPGRADE, HeaderValue::from_static("h2c"));
+        let err = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Rejection {
+                status: StatusCode::BAD_REQUEST,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_wrong_sec_websocket_version() {
+        let mut parts = make_ws_parts();
+        let _ = parts
+            .headers
+            .insert(header::SEC_WEBSOCKET_VERSION, HeaderValue::from_static("8"));
+        let err = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Rejection {
+                status: StatusCode::BAD_REQUEST,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_sec_websocket_key() {
+        let mut parts = make_ws_parts();
+        let _ = parts.headers.remove(header::SEC_WEBSOCKET_KEY);
+        let err = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Rejection {
+                status: StatusCode::BAD_REQUEST,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_when_no_upgrade_state_is_present() {
+        // Built directly (not via `make_ws_parts`) so no `hyper::upgrade::on(&mut req)` was
+        // ever called — there's nothing in extensions for `from_request_parts` to remove.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/ws")
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(())
+            .unwrap();
+        let (mut parts, ()) = req.into_parts();
+        let err = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Rejection {
+                status: StatusCode::UPGRADE_REQUIRED,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn builder_methods_configure_the_underlying_websocket_config() {
+        let mut parts = make_ws_parts();
+        let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &())
+            .unwrap()
+            .read_buffer_size(1024)
+            .write_buffer_size(2048)
+            .max_write_buffer_size(4096)
+            .max_message_size(8192)
+            .max_frame_size(16384)
+            .accept_unmasked_frames(true);
+
+        assert_eq!(upgrade.config.read_buffer_size, 1024);
+        assert_eq!(upgrade.config.write_buffer_size, 2048);
+        assert_eq!(upgrade.config.max_write_buffer_size, 4096);
+        assert_eq!(upgrade.config.max_message_size, Some(8192));
+        assert_eq!(upgrade.config.max_frame_size, Some(16384));
+        assert!(upgrade.config.accept_unmasked_frames);
+    }
+
+    #[test]
+    fn protocols_selects_a_requested_subprotocol_the_server_also_supports() {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/ws")
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+            .header(header::SEC_WEBSOCKET_PROTOCOL, "chat, superchat")
+            .body(())
+            .unwrap();
+        let on_upgrade = hyper::upgrade::on(&mut req);
+        let (mut parts, ()) = req.into_parts();
+        let _ = parts.extensions.insert(on_upgrade);
+
+        let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap();
+        let requested: Vec<_> = upgrade
+            .requested_protocols()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(requested, vec!["chat", "superchat"]);
+
+        let upgrade = upgrade.protocols(["superchat"]);
+        assert_eq!(
+            upgrade.selected_protocol().unwrap().to_str().unwrap(),
+            "superchat"
+        );
+    }
+
+    #[test]
+    fn protocols_selects_none_when_nothing_matches() {
+        let mut parts = make_ws_parts();
+        let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &())
+            .unwrap()
+            .protocols(["some-protocol-the-client-never-asked-for"]);
+        assert!(upgrade.selected_protocol().is_none());
+    }
+
+    #[test]
+    fn origin_getter_reflects_the_request_header() {
+        let mut parts = make_ws_parts();
+        let _ = parts.headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://example.com"),
+        );
+        let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap();
+        assert_eq!(
+            upgrade.origin().unwrap().to_str().unwrap(),
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    fn origin_getter_is_none_when_absent() {
+        let mut parts = make_ws_parts();
+        let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap();
+        assert!(upgrade.origin().is_none());
+    }
+
+    #[test]
+    fn websocket_upgrade_debug_does_not_panic() {
+        let mut parts = make_ws_parts();
+        let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap();
+        assert!(format!("{upgrade:?}").contains("WebSocketUpgrade"));
+    }
+
+    #[test]
+    fn on_failed_upgrade_swaps_the_callback_type_and_preserves_config() {
+        let mut parts = make_ws_parts();
+        let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &())
+            .unwrap()
+            .max_message_size(1234)
+            .on_failed_upgrade(|_err: Error| {});
+        assert_eq!(upgrade.config.max_message_size, Some(1234));
+    }
+
+    #[test]
+    fn default_on_failed_upgrade_silently_ignores_the_error() {
+        // Just proves `call` doesn't panic — this is the "silently ignore" default.
+        DefaultOnFailedUpgrade.call(Error::Internal("boom".to_string()));
+    }
 }

@@ -516,6 +516,19 @@ where
     }
 }
 
+/// Combines two optional per-router handlers (a `fallback` or
+/// `method_not_allowed_fallback`) for [`Router::merge`]: `None` if neither side set one,
+/// whichever side's if only one did, or a panic with `panic_msg` if both did — matching
+/// Axum's "Cannot merge two `Router`s that both have a fallback".
+#[allow(clippy::panic)]
+fn merge_optional<T>(a: Option<T>, b: Option<T>, panic_msg: &'static str) -> Option<T> {
+    match (a, b) {
+        (Some(_), Some(_)) => panic!("{panic_msg}"),
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    }
+}
+
 /// Convert an Axum-style `:param` segment to a `matchit` `{param}` segment,
 /// and `*wildcard` to `{*wildcard}`.
 ///
@@ -824,6 +837,20 @@ where
     /// the pre-strip, full path. Nesting is resolved once at `compile()` time —
     /// there's no per-request recursive dispatch — so this is exactly as fast as
     /// a flat route table; only the one matched route's prefix is ever stripped.
+    ///
+    /// # Deviation from Axum: the inner router's own `fallback` is not carried over
+    ///
+    /// In real Axum, nesting mounts the whole inner `Router` as a recursive sub-service, so a
+    /// request under `prefix` that the inner router's own routes don't match still reaches the
+    /// *inner* router's `fallback` before ever falling through to the outer one. Because this
+    /// implementation flattens the inner router's routes into the same top-level route table
+    /// (the design that keeps nesting as fast as a flat lookup — see above), there is no
+    /// separate inner dispatch step left for a per-nest fallback to hook into: any path under
+    /// `prefix` that isn't one of the inner router's own registered routes simply falls through
+    /// to whatever `Router::fallback` (or the default `404`) is configured on the *outermost*
+    /// router — the inner router's own `.fallback(...)`, if it set one, is never called. Use
+    /// [`Router::fallback`] on the outer router (or register an explicit catch-all route under
+    /// `prefix`) if you need a per-module 404 handler.
     #[must_use]
     pub fn nest(mut self, prefix: &str, mut router: Self) -> Self {
         let prefix = prefix.trim_end_matches('/');
@@ -853,14 +880,38 @@ where
 
     /// Merge another router's routes into this router.
     ///
+    /// If exactly one of the two routers has a [`fallback`](Self::fallback) (or a
+    /// [`method_not_allowed_fallback`](Self::method_not_allowed_fallback)) configured, the
+    /// merged router adopts it — matching Axum, which does the same for `Router::fallback`.
+    /// Unlike [`nest`](Self::nest) (where the inner router's fallback is deliberately never
+    /// reachable — it would only ever fire for a request the outer router's own routing
+    /// already decided was unmatched, which the outer fallback already handles), `merge`
+    /// treats both routers as peers, so silently dropping one side's fallback would silently
+    /// change which handler answers unmatched requests.
+    ///
     /// # Panics
-    /// Panics if `other` defines a method for a path already registered in
-    /// `self` — matching Axum's `Router::merge`.
+    /// Panics if `other` defines a method for a path already registered in `self`, or if
+    /// both routers already have a `fallback`/`method_not_allowed_fallback` configured —
+    /// matching Axum's `Router::merge`.
     #[must_use]
     pub fn merge(mut self, mut other: Self) -> Self {
+        #[cfg(feature = "tower")]
+        {
+            self.compiled = None;
+        }
         for (path, method_router) in other.routes.drain(..) {
             self.push_or_merge_route(path, method_router);
         }
+        self.fallback = merge_optional(
+            self.fallback.take(),
+            other.fallback.take(),
+            "Cannot merge two `Router`s that both have a fallback",
+        );
+        self.method_not_allowed_fallback = merge_optional(
+            self.method_not_allowed_fallback.take(),
+            other.method_not_allowed_fallback.take(),
+            "Cannot merge two `Router`s that both have a method_not_allowed_fallback",
+        );
         self
     }
 
@@ -2006,6 +2057,45 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_merge_adopts_the_one_fallback_present() {
+        async fn h() -> &'static str {
+            "h"
+        }
+        async fn fb() -> &'static str {
+            "merged-fallback"
+        }
+
+        let r1 = Router::new().route("/r1", get(h));
+        let r2 = Router::new().route("/r2", get(h)).fallback(fb);
+        let merged = r1.merge(r2).with_state::<()>(()).compile().unwrap();
+
+        let resp = merged.handle_request(make_req("GET", "/missing")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&body[..], b"merged-fallback");
+    }
+
+    #[test]
+    fn test_merge_two_fallbacks_panics() {
+        async fn fb1() -> &'static str {
+            "fb1"
+        }
+        async fn fb2() -> &'static str {
+            "fb2"
+        }
+
+        let result = std::panic::catch_unwind(|| {
+            let r1 = Router::<()>::new().fallback(fb1);
+            let r2 = Router::<()>::new().fallback(fb2);
+            r1.merge(r2)
+        });
+        assert!(result.is_err());
+    }
+
     #[cfg(feature = "ws")]
     #[tokio::test]
     async fn test_ws_allowed_origins_is_threaded_into_request_extensions() {
@@ -2044,5 +2134,337 @@ mod tests {
             .expect("compile");
         let resp = without_policy.handle_request(make_req("GET", "/ws")).await;
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    // ── MethodRouter::hoop() (single-middleware shorthand) ──────────────────────
+
+    #[tokio::test]
+    async fn test_method_router_hoop_installs_middleware() {
+        async fn handler() -> &'static str {
+            "hi"
+        }
+        async fn tag_response(req: Request<Body>, next: middleware::Next<()>) -> Response<Body> {
+            let mut resp = next.run(req).await;
+            let _ = resp.headers_mut().insert(
+                hyper::header::HeaderName::from_static("x-mr-hoop"),
+                hyper::header::HeaderValue::from_static("yes"),
+            );
+            resp
+        }
+
+        // `.hoop()` on a bare `MethodRouter` — distinct from `Router::hoop`,
+        // which never calls through to `MethodRouter::hoop`; it calls
+        // `MethodRouter::hoop_at` directly on every registered route instead.
+        let mr = get(handler).hoop(tag_response);
+        let app = Router::new()
+            .route("/x", mr)
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        let resp = app.handle_request(make_req("GET", "/x")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("x-mr-hoop").expect("header set"), "yes");
+    }
+
+    // ── options()/head()/trace() free functions ──────────────────────────────────
+
+    #[tokio::test]
+    async fn test_options_head_trace_free_functions() {
+        async fn handle_options() -> &'static str {
+            "opts"
+        }
+        async fn handle_trace() -> &'static str {
+            "trace"
+        }
+        async fn handle_head() -> &'static str {
+            "head-only"
+        }
+        async fn handle_get_for_head() -> &'static str {
+            "get-for-head"
+        }
+
+        let app = Router::new()
+            .route("/opts", options(handle_options))
+            .route("/tracer", trace(handle_trace))
+            // HEAD requests always dispatch through the GET handler (see
+            // `CompiledRouter::handle_request`'s `is_head` fallback), so
+            // chaining `.get()` after the `head()` free function still
+            // exercises `head()` itself while giving the route something to
+            // actually answer a real HEAD request with.
+            .route("/headroute", head(handle_head).get(handle_get_for_head))
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        let resp = app.handle_request(make_req("OPTIONS", "/opts")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&body[..], b"opts");
+
+        let resp = app.handle_request(make_req("TRACE", "/tracer")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&body[..], b"trace");
+
+        let resp = app.handle_request(make_req("HEAD", "/headroute")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(body.is_empty(), "HEAD responses must have an empty body");
+
+        // Confirm the underlying GET handler (not the HEAD-only one) is what
+        // actually answers HEAD, per this router's documented HEAD semantics.
+        let get_resp = app.handle_request(make_req("GET", "/headroute")).await;
+        let get_body = http_body_util::BodyExt::collect(get_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&get_body[..], b"get-for-head");
+    }
+
+    // ── into_make_service() (Axum API-parity no-op) ──────────────────────────────
+
+    #[tokio::test]
+    async fn test_into_make_service_returns_usable_router() {
+        async fn handler() -> &'static str {
+            "ims"
+        }
+
+        let app = Router::new()
+            .route("/x", get(handler))
+            .into_make_service()
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        let resp = app.handle_request(make_req("GET", "/x")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // ── method_not_allowed_fallback ──────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_method_not_allowed_fallback_overrides_default_405() {
+        async fn get_handler() -> &'static str {
+            "got"
+        }
+        async fn custom_405() -> (StatusCode, &'static str) {
+            (StatusCode::IM_A_TEAPOT, "custom-405")
+        }
+
+        let app = Router::new()
+            .route("/x", get(get_handler))
+            .method_not_allowed_fallback(custom_405)
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        // /x exists but has no POST handler — the custom fallback answers
+        // instead of the default bare 405.
+        let resp = app.handle_request(make_req("POST", "/x")).await;
+        assert_eq!(resp.status(), StatusCode::IM_A_TEAPOT);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&body[..], b"custom-405");
+    }
+
+    // ── hoop()/hoop_at() wrapping the fallback & method_not_allowed_fallback ────
+
+    #[tokio::test]
+    async fn test_hoop_wraps_fallback_and_method_not_allowed_fallback() {
+        async fn get_handler() -> &'static str {
+            "got"
+        }
+        async fn custom_fallback() -> &'static str {
+            "custom-fallback"
+        }
+        async fn custom_405() -> &'static str {
+            "custom-405"
+        }
+        async fn tag_response(req: Request<Body>, next: middleware::Next<()>) -> Response<Body> {
+            let mut resp = next.run(req).await;
+            let _ = resp.headers_mut().insert(
+                hyper::header::HeaderName::from_static("x-hoop"),
+                hyper::header::HeaderValue::from_static("wrapped"),
+            );
+            resp
+        }
+
+        // `.fallback()`/`.method_not_allowed_fallback()` must be set *before*
+        // `.hoop()`, since `Router::hoop_at` only wraps whichever of the two
+        // is already installed at the time it runs.
+        let app = Router::new()
+            .route("/x", get(get_handler))
+            .fallback(custom_fallback)
+            .method_not_allowed_fallback(custom_405)
+            .hoop(tag_response)
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        // Middleware still runs around a normally-matched route.
+        let resp = app.handle_request(make_req("GET", "/x")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-hoop").expect("wraps route"),
+            "wrapped"
+        );
+
+        // Middleware still runs around the custom fallback (unmatched path).
+        let resp = app.handle_request(make_req("GET", "/missing")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-hoop").expect("wraps fallback"),
+            "wrapped"
+        );
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&body[..], b"custom-fallback");
+
+        // Middleware still runs around the method-not-allowed fallback too.
+        let resp = app.handle_request(make_req("POST", "/x")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-hoop").expect("wraps 405 fallback"),
+            "wrapped"
+        );
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&body[..], b"custom-405");
+    }
+
+    // ── RouterError::DuplicateRoute ───────────────────────────────────────────────
+
+    #[test]
+    fn test_compile_returns_duplicate_route_err() {
+        async fn handler() -> &'static str {
+            "dup"
+        }
+
+        // `Router::route`/`.nest()`/`.merge()` all merge same-path entries via
+        // `push_or_merge_route`, so two *identical* path strings can never
+        // reach `compile()`'s `routes` `Vec` through the public builder API —
+        // see the doc comment on `RouterError::DuplicateRoute`. Constructing
+        // the `Router` directly is the only way to exercise this internal
+        // invariant check; this test lives inside the `routing` module tree,
+        // so it can see the otherwise-private `routes` field to do that.
+        let router = Router::<()> {
+            routes: vec![
+                ("/dup".to_string(), get(handler)),
+                ("/dup".to_string(), get(handler)),
+            ],
+            fallback: None,
+            method_not_allowed_fallback: None,
+            state: None,
+            normalize_trailing_slash: false,
+            #[cfg(feature = "ws")]
+            ws_allowed_origins: None,
+            #[cfg(feature = "tower")]
+            compiled: None,
+        };
+
+        let result = router.compile();
+        assert!(matches!(result, Err(RouterError::DuplicateRoute(ref p)) if p == "/dup"));
+    }
+
+    // ── nest() query-string preservation ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_nest_strips_prefix_preserves_query_string() {
+        async fn echo_full(uri: hyper::Uri) -> String {
+            match uri.query() {
+                Some(q) => format!("{}?{q}", uri.path()),
+                None => uri.path().to_string(),
+            }
+        }
+
+        let api = Router::new().route("/users/{id}", get(echo_full));
+        let app = Router::new()
+            .nest("/api", api)
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        let resp = app
+            .handle_request(make_req("GET", "/api/users/42?active=true"))
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&body[..], b"/users/42?active=true");
+    }
+
+    // ── normalize_trailing_slash ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_normalize_trailing_slash_preserves_query_string() {
+        async fn echo_full(uri: hyper::Uri) -> String {
+            match uri.query() {
+                Some(q) => format!("{}?{q}", uri.path()),
+                None => uri.path().to_string(),
+            }
+        }
+
+        let app = Router::new()
+            .route("/about", get(echo_full))
+            .normalize_trailing_slash()
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        let resp = app.handle_request(make_req("GET", "/about/?x=1")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&body[..], b"/about?x=1");
+    }
+
+    #[tokio::test]
+    async fn test_normalize_trailing_slash_no_trailing_slash_is_untouched() {
+        async fn handler() -> &'static str {
+            "no-trailing"
+        }
+
+        let app = Router::new()
+            .route("/about", get(handler))
+            .normalize_trailing_slash()
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+
+        // Already has no trailing slash → `strip_trailing_slash`'s
+        // early-return branch.
+        let resp = app.handle_request(make_req("GET", "/about")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Root `/` is length 1 → also hits the early-return branch, so it's
+        // never stripped down to an empty (invalid) path.
+        let root_app = Router::new()
+            .route("/", get(handler))
+            .normalize_trailing_slash()
+            .with_state::<()>(())
+            .compile()
+            .expect("compile");
+        let resp = root_app.handle_request(make_req("GET", "/")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

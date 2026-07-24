@@ -72,8 +72,10 @@ pub struct SyncHandler<T>(std::marker::PhantomData<T>);
 /// # Performance & Zero-Allocation Routing
 /// - **Arity-0 handlers** (no extractors) take the fast path: synchronous ones return
 ///   `ResponseFuture::Ready` directly with zero box allocations; async ones are eagerly
-///   polled once on the stack and only fall back to a boxed future (`ResponseFuture::Boxed`)
-///   if they actually yield (i.e. genuinely await something).
+///   polled once (the same future instance is kept and reused if it turns out to be
+///   pending, never re-invoked, so any side effects before the first `.await` still run
+///   exactly once) and only fall back to a boxed future (`ResponseFuture::Boxed`) if they
+///   actually yield (i.e. genuinely await something).
 /// - **Handlers with ≥1 extractor** always go through `ResponseFuture::Boxed`, sync or async.
 ///   This is because the last extractor implements [`FromRequest`], which is `async` (bodies
 ///   may be streamed in rather than already buffered — see [`crate::routing::extract::BodyStream`]),
@@ -101,20 +103,21 @@ where
     S: Send + Sync + 'static,
 {
     fn call(self, _req: Request<Body>, _state: Arc<S>) -> BoxedFuture {
-        let fut = self();
-        // Pin it on the stack to poll it once safely using std::pin::pin!
-        let mut pinned = std::pin::pin!(fut);
+        // Poll the *same* future instance that's returned as `Boxed` on `Pending` —
+        // re-invoking `self()` to get a "fresh" future (the previous approach) runs
+        // the handler body a second time from scratch, silently double-executing any
+        // side effects (logging, counters, mutex work, ...) that happen before the
+        // first await point. Pinning via `Box::pin` up front costs one allocation
+        // even on the immediately-ready path, but that's the price of only ever
+        // running the handler once.
+        let mut boxed: Pin<Box<dyn Future<Output = Res> + Send>> = Box::pin(self());
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
 
-        match pinned.as_mut().poll(&mut cx) {
+        match boxed.as_mut().poll(&mut cx) {
             Poll::Ready(res) => ResponseFuture::Ready(Some(res.into_response())),
             Poll::Pending => {
-                // If it is pending, discard the polled stack future,
-                // call the handler again to get a fresh future,
-                // and box it.
-                let fresh_fut = (self)();
-                ResponseFuture::Boxed(Box::pin(async move { fresh_fut.await.into_response() }))
+                ResponseFuture::Boxed(Box::pin(async move { boxed.await.into_response() }))
             }
         }
     }
@@ -249,6 +252,25 @@ mod tests {
         }
     }
 
+    struct SucceedParts;
+    impl<S> FromRequestParts<S> for SucceedParts {
+        type Rejection = crate::http::error::Error;
+        fn from_request_parts(
+            _parts: &mut hyper::http::request::Parts,
+            _state: &S,
+        ) -> Result<Self, Self::Rejection> {
+            Ok(Self)
+        }
+    }
+
+    struct SucceedReq;
+    impl<S: Sync> FromRequest<S> for SucceedReq {
+        type Rejection = crate::http::error::Error;
+        async fn from_request(_req: Request<Body>, _state: &S) -> Result<Self, Self::Rejection> {
+            Ok(Self)
+        }
+    }
+
     #[tokio::test]
     async fn test_handler_failures() {
         async fn h1(_p: FailParts, _r: FailReq) -> &'static str {
@@ -259,5 +281,98 @@ mod tests {
         let fut = h1.call(req, Arc::new(()));
         let res = fut.await;
         assert_eq!(res.status(), hyper::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_arity0_async_handler_runs_side_effects_exactly_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        async fn probe() -> &'static str {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            "ok"
+        }
+
+        let req = Request::builder().body(Body::empty()).unwrap();
+        let fut = probe.call(req, Arc::new(()));
+        let res = fut.await;
+        assert_eq!(res.status(), hyper::StatusCode::OK);
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            1,
+            "handler body ran more than once for a single request"
+        );
+    }
+
+    #[test]
+    fn response_future_debug_does_not_panic() {
+        let ready = ResponseFuture::Ready(Some(Response::new(Body::empty())));
+        assert!(format!("{ready:?}").contains("Ready"));
+
+        let boxed = ResponseFuture::Boxed(Box::pin(async { Response::new(Body::empty()) }));
+        assert!(format!("{boxed:?}").contains("Boxed"));
+    }
+
+    /// A non-last extractor (`FromRequestParts`) that actually succeeds, paired with a
+    /// failing last extractor — covers the `Ok(v) => v` arm of the parts-extraction loop,
+    /// which every other test in this suite happens to only exercise via the `Err` arm.
+    #[tokio::test]
+    async fn test_handler_succeeds_on_parts_then_fails_on_last_extractor() {
+        async fn h(_p: SucceedParts, _r: FailReq) -> &'static str {
+            "unreachable"
+        }
+
+        let req = Request::builder().body(Body::empty()).unwrap();
+        let res = h.call(req, Arc::new(())).await;
+        assert_eq!(res.status(), hyper::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_async_handler_with_all_extractors_succeeding() {
+        async fn h(_p: SucceedParts, _r: SucceedReq) -> &'static str {
+            "ok"
+        }
+
+        let req = Request::builder().body(Body::empty()).unwrap();
+        let res = h.call(req, Arc::new(())).await;
+        assert_eq!(res.status(), hyper::StatusCode::OK);
+    }
+
+    /// Sync-handler variant of `test_handler_failures` — the parts-extraction `Err` branch
+    /// of the *sync* `impl_handler!` arm is otherwise never exercised.
+    #[tokio::test]
+    async fn test_sync_handler_fails_on_parts_extractor() {
+        fn h(_p: FailParts, _r: SucceedReq) -> &'static str {
+            "unreachable"
+        }
+
+        let req = Request::builder().body(Body::empty()).unwrap();
+        let res = h.call(req, Arc::new(())).await;
+        assert_eq!(res.status(), hyper::StatusCode::BAD_REQUEST);
+    }
+
+    /// Sync-handler variant covering the *sync* `impl_handler!` arm's last-extractor `Err`
+    /// branch.
+    #[tokio::test]
+    async fn test_sync_handler_fails_on_last_extractor() {
+        fn h(_p: SucceedParts, _r: FailReq) -> &'static str {
+            "unreachable"
+        }
+
+        let req = Request::builder().body(Body::empty()).unwrap();
+        let res = h.call(req, Arc::new(())).await;
+        assert_eq!(res.status(), hyper::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_sync_handler_with_all_extractors_succeeding() {
+        fn h(_p: SucceedParts, _r: SucceedReq) -> &'static str {
+            "ok"
+        }
+
+        let req = Request::builder().body(Body::empty()).unwrap();
+        let res = h.call(req, Arc::new(())).await;
+        assert_eq!(res.status(), hyper::StatusCode::OK);
     }
 }

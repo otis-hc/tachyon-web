@@ -97,4 +97,43 @@ mod tests {
         let resp2 = err2.into_response();
         assert_eq!(resp2.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
+
+    #[test]
+    fn io_error_converts_to_internal() {
+        let io_err = std::io::Error::other("disk on fire");
+        let err: Error = io_err.into();
+        assert!(matches!(err, Error::Internal(msg) if msg.contains("disk on fire")));
+    }
+
+    /// `hyper::Error` has no public constructor, so the only way to get a real one is to
+    /// actually drive a connection into a parse error — a malformed request line over an
+    /// in-memory duplex pipe, no real socket needed.
+    #[cfg(feature = "http1")]
+    #[tokio::test]
+    async fn hyper_error_converts_to_internal() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut client_io, server_io) = tokio::io::duplex(1024);
+        let svc = hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+            Ok::<_, std::io::Error>(Response::new(crate::http::response::Body::empty()))
+        });
+        let server = tokio::spawn(async move {
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(server_io), svc)
+                .await
+        });
+
+        client_io
+            .write_all(b"not a valid http request at all\r\n\r\n")
+            .await
+            .expect("write garbage");
+        client_io.shutdown().await.expect("shutdown write half");
+
+        let hyper_err = server
+            .await
+            .expect("server task join")
+            .expect_err("malformed request line must fail to parse");
+        let err: Error = hyper_err.into();
+        assert!(matches!(err, Error::Internal(_)));
+    }
 }

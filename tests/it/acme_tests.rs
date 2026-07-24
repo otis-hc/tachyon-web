@@ -19,7 +19,6 @@
     clippy::semicolon_if_nothing_returned,
     clippy::similar_names
 )]
-#![cfg(feature = "lets-encrypt")]
 
 use bytes::Bytes;
 use hyper::{Request, StatusCode};

@@ -198,7 +198,7 @@ dependencies = [
  "foldhash 0.2.0",
  "futures-core",
  "futures-util",
- "impl-more 0.3.4",
+ "impl-more 0.3.5",
  "itoa",
  "language-tags",
  "log",
@@ -3015,9 +3015,9 @@ checksum = "e8a5a9a0ff0086c7a148acb942baaabeadf9504d10400b5a05645853729b9cd2"
 
 [[package]]
 name = "impl-more"
-version = "0.3.4"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6fe6e7b5d5fa3d2327856122655a0f8fbde0e081e877835bf43bad1ca2780bc"
+checksum = "277ff51754a3f68f12f58446c5d006aa8baa4914ea273cce24a599cfaff33d4f"
 
 [[package]]
 name = "indexmap"
@@ -6112,6 +6112,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tachyon-i2p"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "243bc5917bf0f7d6d85242be68049b5243e0e43d02086ba22c95fda5ab875b15"
+dependencies = [
+ "i2pd-sys",
+ "tokio",
+]
+
+[[package]]
 name = "tachyon-web"
 version = "0.0.1"
 dependencies = [
@@ -6142,7 +6152,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2 0.6.5",
- "tachyon-i2p",
+ "tachyon-i2p 0.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "tempfile",
  "tokio",
  "tokio-rustls",

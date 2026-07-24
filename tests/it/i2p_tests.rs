@@ -12,7 +12,7 @@
 //! minutes; run it explicitly with:
 //!
 //! ```sh
-//! cargo test --features i2p --test i2p_tests -- --ignored
+//! cargo test --features i2p --test it -- --ignored
 //! ```
 
 #![allow(
@@ -21,7 +21,6 @@
     clippy::expect_used,
     clippy::uninlined_format_args
 )]
-#![cfg(feature = "i2p")]
 
 use tachyon_i2p::I2pRouter;
 use tachyon_web::Router;

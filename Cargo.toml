@@ -2,7 +2,7 @@
 name = "tachyon-web"
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.92"
 authors = ["Hacer"]
 readme = "README.md"
 license = "MIT OR Apache-2.0"
@@ -69,7 +69,7 @@ tor-rtcompat = { version = "0.44", default-features = false, features = ["tokio"
 tor-guardmgr = { version = "0.44", default-features = false, features = ["vanguards"], optional = true }
 tor-config = { version = "0.44", default-features = false, optional = true }
 # Optional native .i2p eepsite support (see the `i2p` feature).
-tachyon-i2p = { path = "tachyon-i2p", version = "0.0.1", optional = true, default-features = false }
+tachyon-i2p = { version = "0.0.1", optional = true, default-features = false }
 
 [dev-dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "cookies", "form"] }
@@ -107,9 +107,8 @@ sse = ["dep:futures-core", "dep:serde_json"]
 tor = [
     "dep:arti-client", "dep:tor-hsservice", "dep:tor-proto", "dep:tor-cell",
     "dep:futures-util", "dep:safelog", "dep:tor-rtcompat", "dep:tor-guardmgr", "dep:tor-config",
-    "tls", "cert-gen",
 ]
-i2p = ["dep:tachyon-i2p", "tachyon-i2p/aws-lc", "tls", "cert-gen"]
+i2p = ["dep:tachyon-i2p", "tachyon-i2p/aws-lc"]
 
 [workspace]
 members = [
@@ -134,6 +133,9 @@ salvo = "0.95"
 tower-http = "0.7"
 rustls = { version = "0.23", default-features = false }
 rustls-pki-types = "1"
+
+[profile.test]
+debug = "line-tables-only"
 
 [lints.rust]
 warnings = "deny"

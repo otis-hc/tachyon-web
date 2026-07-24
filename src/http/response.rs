@@ -644,4 +644,90 @@ mod tests {
         let r10 = res_err.into_response();
         assert_eq!(r10.status(), StatusCode::OK);
     }
+
+    #[test]
+    fn option_into_response_parts_some_and_none() {
+        let mut h = HeaderMap::new();
+        let _ = h.insert("x-opt", HeaderValue::from_static("present"));
+
+        let with_some = (Some(h), "body").into_response();
+        assert_eq!(with_some.headers().get("x-opt").unwrap(), "present");
+
+        let with_none = (None::<HeaderMap>, "body").into_response();
+        assert!(with_none.headers().get("x-opt").is_none());
+        assert_eq!(with_none.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn extension_into_response_parts_inserts_into_response_extensions() {
+        use crate::routing::extract::Extension;
+
+        #[derive(Clone)]
+        struct Marker(u32);
+
+        let resp = (Extension(Marker(42)), "body").into_response();
+        assert_eq!(resp.extensions().get::<Marker>().unwrap().0, 42);
+    }
+
+    #[test]
+    fn response_parts_extensions_mut_is_reachable_directly() {
+        let mut parts = ResponseParts {
+            res: Response::new(Body::empty()),
+        };
+        let _ = parts.extensions_mut().insert(7u32);
+        assert_eq!(parts.res.extensions().get::<u32>(), Some(&7));
+    }
+
+    #[test]
+    fn append_headers_appends_without_replacing() {
+        let mut existing = HeaderMap::new();
+        let _ = existing.insert("x-multi", HeaderValue::from_static("first"));
+
+        let resp = (
+            existing,
+            AppendHeaders([("x-multi", "second"), ("x-other", "value")]),
+            "body",
+        )
+            .into_response();
+
+        let all: Vec<_> = resp
+            .headers()
+            .get_all("x-multi")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(all, vec!["first", "second"]);
+        assert_eq!(resp.headers().get("x-other").unwrap(), "value");
+    }
+
+    #[test]
+    fn append_headers_rejects_an_invalid_header_name() {
+        let resp = (AppendHeaders([("bad header name", "value")]), "body").into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn append_headers_rejects_an_invalid_header_value() {
+        let resp = (
+            AppendHeaders([("x-ok-name", "bad\nvalue")]),
+            "body",
+        )
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn json_response_shrinks_its_thread_local_buffer_after_a_large_payload() {
+        // Drives the JSON writer buffer past 64 KiB so the post-serialize
+        // `shrink_to(1024)` branch actually runs, not just the common case.
+        let big = "x".repeat(80 * 1024);
+        let resp = Json(big.clone()).into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // A second, small payload on the same thread proves the buffer is still
+        // usable after being shrunk.
+        let resp2 = Json("small").into_response();
+        assert_eq!(resp2.status(), StatusCode::OK);
+    }
 }

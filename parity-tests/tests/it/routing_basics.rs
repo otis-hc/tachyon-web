@@ -130,3 +130,63 @@ async fn status_code_response_matches() {
 
     assert_same_response(axum_app, tachyon_app, || get("/teapot")).await;
 }
+
+/// `Router::merge` must adopt the one fallback present on either side, not
+/// silently drop it — an unmatched path on the merged router should still
+/// reach it, same as Axum.
+#[tokio::test]
+async fn merge_adopts_the_one_fallback_present() {
+    async fn handler() -> &'static str {
+        "h"
+    }
+    async fn fallback() -> &'static str {
+        "custom-fallback"
+    }
+
+    let axum_app = axum::Router::new().route("/r1", axum_get(handler)).merge(
+        axum::Router::new()
+            .route("/r2", axum_get(handler))
+            .fallback(fallback),
+    );
+    let tachyon_app = Router::new().route("/r1", t_get(handler)).merge(
+        Router::new()
+            .route("/r2", t_get(handler))
+            .fallback(fallback),
+    );
+
+    assert_same_response(axum_app, tachyon_app, || get("/does-not-exist")).await;
+}
+
+/// Merging two routers that both already have a `fallback` configured must
+/// panic on both frameworks — matching Axum's "Cannot merge two `Router`s
+/// that both have a fallback".
+#[test]
+fn merge_two_fallbacks_panics_on_both() {
+    async fn fb1() -> &'static str {
+        "fb1"
+    }
+    async fn fb2() -> &'static str {
+        "fb2"
+    }
+
+    let axum_panicked = std::panic::catch_unwind(|| {
+        axum::Router::<()>::new()
+            .fallback(fb1)
+            .merge(axum::Router::<()>::new().fallback(fb2))
+    })
+    .is_err();
+
+    let tachyon_panicked = std::panic::catch_unwind(|| {
+        Router::<()>::new()
+            .fallback(fb1)
+            .merge(Router::<()>::new().fallback(fb2))
+    })
+    .is_err();
+
+    assert_eq!(
+        axum_panicked, tachyon_panicked,
+        "axum and tachyon-web disagree on whether merging two routers that both \
+         have a fallback panics"
+    );
+    assert!(axum_panicked, "expected both frameworks to panic here");
+}

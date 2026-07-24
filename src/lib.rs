@@ -14,7 +14,7 @@
 //!    extractors (`Path`, `Query`, `Json`, `State`) in handler functions — the same ergonomic
 //!    patterns you already know.
 //!
-//! 2. **Drop-in replacement for of Axum workloads**: Most `axum` handlers compile against
+//! 2. **Drop-in replacement for Axum workloads**: Most `axum` handlers compile against
 //!    `tachyon-web` without modification. The main incompatibility is Tower middleware layers,
 //!    which Tachyon does not use — by design, to eliminate the overhead Tower introduces.
 //!
@@ -87,25 +87,30 @@
 //! For development or when you manage certificates externally:
 //!
 //! ```rust,no_run
-//! use tachyon_web::{Router, Server, get, tls};
+//! use tachyon_web::{Router, Server, get};
 //!
 //! async fn hello() -> &'static str { "secure hello" }
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-//!     let app = Router::new().route("/", get(hello));
+//!     #[cfg(feature = "cert-gen")]
+//!     {
+//!         use tachyon_web::tls;
 //!
-//!     // Generate an ephemeral self-signed cert (for development only).
-//!     let cert = tls::generate_self_signed_cert(vec!["localhost".to_string()])?;
+//!         let app = Router::new().route("/", get(hello));
 //!
-//!     Server::new(app)
-//!         .start_all(
-//!             "0.0.0.0:443",
-//!             Some("0.0.0.0:80"),  // optional HTTP → HTTPS redirect
-//!             cert.cert_pem,
-//!             cert.key_pem,
-//!         )
-//!         .await?;
+//!         // Generate an ephemeral self-signed cert (for development only).
+//!         let cert = tls::generate_self_signed_cert(vec!["localhost".to_string()])?;
+//!
+//!         Server::new(app)
+//!             .start_all(
+//!                 "0.0.0.0:443",
+//!                 Some("0.0.0.0:80"),  // optional HTTP → HTTPS redirect
+//!                 cert.cert_pem,
+//!                 cert.key_pem,
+//!             )
+//!             .await?;
+//!     }
 //!     Ok(())
 //! }
 //! ```

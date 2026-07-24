@@ -51,3 +51,53 @@ where
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use hyper::service::service_fn;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn no_peer_addr_is_the_unspecified_ipv4_wildcard() {
+        assert_eq!(NO_PEER_ADDR.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        assert_eq!(NO_PEER_ADDR.port(), 0);
+    }
+
+    /// Drives `serve_connection` over an in-memory duplex pipe (no real socket, no Tor/I2P
+    /// network needed) — this is the same helper both transports call, so exercising it once
+    /// here covers the HTTP1-vs-HTTP2 negotiation logic those transports share.
+    #[tokio::test]
+    async fn serve_connection_round_trips_a_request_over_a_duplex_pipe() {
+        let (mut client_io, server_io) = tokio::io::duplex(8 * 1024);
+
+        let svc = service_fn(|_req: Request<hyper::body::Incoming>| async {
+            Ok::<_, std::io::Error>(Response::new(Body::full(Bytes::from_static(
+                b"hello from conn",
+            ))))
+        });
+
+        let server = tokio::spawn(async move { serve_connection(server_io, svc).await });
+
+        client_io
+            .write_all(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write request");
+
+        let mut buf = Vec::new();
+        client_io.read_to_end(&mut buf).await.expect("read response");
+        let response = String::from_utf8_lossy(&buf);
+
+        assert!(response.contains("200"), "unexpected response: {response}");
+        assert!(
+            response.contains("hello from conn"),
+            "unexpected response: {response}"
+        );
+
+        server
+            .await
+            .expect("server task join")
+            .expect("serve_connection ok");
+    }
+}

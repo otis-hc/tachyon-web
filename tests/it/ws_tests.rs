@@ -9,7 +9,6 @@
     clippy::similar_names,
     clippy::panic
 )]
-#![cfg(feature = "ws")]
 
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;

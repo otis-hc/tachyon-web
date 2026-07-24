@@ -49,3 +49,9 @@ pub use cert_gen::{SelfSignedCert, generate_self_signed_cert};
 
 #[cfg(feature = "lets-encrypt")]
 pub mod acme;
+
+#[cfg(feature = "tls")]
+mod policy;
+
+#[cfg(feature = "tls")]
+pub use policy::TlsPolicy;

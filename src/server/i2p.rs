@@ -37,8 +37,11 @@
 //!
 //! - [`Server::serve_i2p`] — the simplest possible eepsite: a persistent destination (keys
 //!   stored under a data directory, so the address survives restarts), plaintext only.
-//! - [`Server::serve_i2p_config`], driven by an [`I2pConfig`] — adds an `on_ready` hook, a
-//!   custom keys-file location, and optional TLS.
+//! - [`Server::serve_i2p_config`], driven by an [`I2pConfig`] — adds an `on_ready` hook and a
+//!   custom keys-file location, always available under the `i2p` feature alone. Optional TLS
+//!   ([`I2pConfig::tls_config`], and [`I2pConfig::self_signed_tls`] specifically) additionally
+//!   requires enabling `tls` (and `cert-gen` for the self-signed convenience) alongside `i2p` —
+//!   see the [module docs](self) below and the `i2p` feature's own docs in `Cargo.toml`.
 //!
 //! # Crypto backend: `aws-lc` (default) vs FIPS
 //!
@@ -130,6 +133,7 @@ use crate::server::http::hyper_handler;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tachyon_i2p::{CryptoType, I2pRouter, SigType};
+#[cfg(feature = "tls")]
 use tokio_rustls::TlsAcceptor;
 
 /// How (or whether) an eepsite published via [`I2pConfig`] terminates TLS.
@@ -141,11 +145,13 @@ enum I2pTls {
     /// destination itself to present a certificate.
     None,
     /// TLS using an ephemeral self-signed certificate, generated for the eepsite's `.b32.i2p`
-    /// address once it's known.
+    /// address once it's known. Requires the `cert-gen` feature.
+    #[cfg(feature = "cert-gen")]
     SelfSigned,
     /// TLS using a caller-supplied config — e.g. the same `rustls::ServerConfig` used for a
     /// clearnet [`Server::serve_https_config`](crate::server::Server::serve_https_config)
-    /// listener.
+    /// listener. Requires the `tls` feature.
+    #[cfg(feature = "tls")]
     Custom(Arc<rustls::ServerConfig>),
 }
 
@@ -153,7 +159,9 @@ impl std::fmt::Debug for I2pTls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::None => f.write_str("None"),
+            #[cfg(feature = "cert-gen")]
             Self::SelfSigned => f.write_str("SelfSigned"),
+            #[cfg(feature = "tls")]
             Self::Custom(_) => f.write_str("Custom(..)"),
         }
     }
@@ -246,7 +254,8 @@ impl I2pConfig {
     /// Enables TLS using a caller-supplied `rustls::ServerConfig` instead of the plaintext
     /// default — for example, the exact same config passed to
     /// [`Server::serve_https_config`](crate::server::Server::serve_https_config) for a clearnet
-    /// listener.
+    /// listener. Requires the `tls` feature.
+    #[cfg(feature = "tls")]
     #[must_use]
     pub fn tls_config(mut self, config: rustls::ServerConfig) -> Self {
         self.tls = I2pTls::Custom(Arc::new(config));
@@ -254,7 +263,8 @@ impl I2pConfig {
     }
 
     /// Enables TLS using a freshly generated self-signed certificate for the eepsite's
-    /// `.b32.i2p` address, instead of the plaintext default.
+    /// `.b32.i2p` address, instead of the plaintext default. Requires the `cert-gen` feature.
+    #[cfg(feature = "cert-gen")]
     #[must_use]
     pub fn self_signed_tls(mut self) -> Self {
         self.tls = I2pTls::SelfSigned;
@@ -263,6 +273,10 @@ impl I2pConfig {
 
     /// Disables TLS (the default) after a prior [`tls_config`](Self::tls_config)/
     /// [`self_signed_tls`](Self::self_signed_tls) call.
+    // Only `const`-eligible when neither `Custom`/`SelfSigned` variant exists (their
+    // non-trivial `Drop` glue can't run in a `const fn`), i.e. only without `tls`/`cert-gen` —
+    // not worth splitting this method's signature across features for.
+    #[cfg_attr(not(feature = "tls"), allow(clippy::missing_const_for_fn))]
     #[must_use]
     pub fn no_tls(mut self) -> Self {
         self.tls = I2pTls::None;
@@ -358,6 +372,9 @@ where
     /// **See the [module docs](crate::server::i2p) for why this feature does not honor
     /// `tachyon-web`'s `forbid(unsafe_code)` guarantee.**
     ///
+    /// The self-signed certificate (when [`I2pConfig::self_signed_tls`] is used) shares this
+    /// server's crypto/TLS policy — see [`Server::tls_policy`].
+    ///
     /// # Errors
     /// Returns an error if the destination fails to load/create, or (when TLS is enabled) the
     /// TLS configuration is invalid.
@@ -380,42 +397,92 @@ where
             on_ready(&address);
         }
 
-        let tls_acceptor = match &config.tls {
-            I2pTls::None => None,
-            I2pTls::SelfSigned => {
-                let cert = crate::tls::generate_self_signed_cert(vec![address.clone()])?;
-                let rustls_config = crate::server::RustlsConfig::from_pem(
-                    cert.cert_pem.into_bytes(),
-                    cert.key_pem.into_bytes(),
-                )
-                .await?;
-                Some(TlsAcceptor::from(rustls_config.server_config))
-            }
-            I2pTls::Custom(server_config) => Some(TlsAcceptor::from(server_config.clone())),
-        };
-
-        let state = Arc::new(self);
-        loop {
-            let stream = match destination.accept().await {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::debug!("[i2p] accept error: {e}");
-                    continue;
+        #[cfg(feature = "tls")]
+        {
+            let tls_acceptor = match &config.tls {
+                I2pTls::None => None,
+                #[cfg(feature = "cert-gen")]
+                I2pTls::SelfSigned => {
+                    let cert = crate::tls::generate_self_signed_cert(vec![address.clone()])?;
+                    let server_config = self.effective_tls_policy().server_config_from_pem(
+                        cert.cert_pem.as_bytes(),
+                        cert.key_pem.as_bytes(),
+                    )?;
+                    Some(TlsAcceptor::from(Arc::new(server_config)))
                 }
+                I2pTls::Custom(server_config) => Some(TlsAcceptor::from(server_config.clone())),
             };
-            let state = state.clone();
-            let tls_acceptor = tls_acceptor.clone();
-            drop(tokio::spawn(async move {
-                if let Err(e) = handle_i2p_stream(state, stream, tls_acceptor).await {
-                    tracing::debug!("[i2p] connection error: {e}");
-                }
-            }));
+
+            let state = Arc::new(self);
+            loop {
+                let stream = match destination.accept().await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        // Unlike the TCP `accept()` loops (`serve_http`/`serve_https`), a
+                        // persistently failing `destination.accept()` (e.g. the underlying I2P
+                        // tunnel is down) has no OS-level resource-exhaustion signal to detect —
+                        // so back off unconditionally rather than risk a tight, CPU-spinning
+                        // retry loop if every future `accept()` keeps failing immediately.
+                        tracing::debug!("[i2p] accept error: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let state = state.clone();
+                let tls_acceptor = tls_acceptor.clone();
+                drop(tokio::spawn(async move {
+                    if let Err(e) = handle_i2p_stream(state, stream, tls_acceptor).await {
+                        tracing::debug!("[i2p] connection error: {e}");
+                    }
+                }));
+            }
+        }
+
+        // No `tls` feature compiled in at all: `config.tls` can only ever be `I2pTls::None`
+        // (the only variant that exists in this build), so this is unconditionally plaintext.
+        #[cfg(not(feature = "tls"))]
+        {
+            let state = Arc::new(self);
+            loop {
+                let stream = match destination.accept().await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::debug!("[i2p] accept error: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let state = state.clone();
+                drop(tokio::spawn(async move {
+                    if let Err(e) = handle_i2p_stream_plaintext(state, stream).await {
+                        tracing::debug!("[i2p] connection error: {e}");
+                    }
+                }));
+            }
         }
     }
 }
 
+/// Handles a single accepted I2P stream when the `tls` feature is off: plaintext HTTP dispatch
+/// only, sharing the same [`serve_connection`] helper (and thus HTTP/1.1-vs-HTTP/2 negotiation
+/// logic) `tor.rs` uses.
+#[cfg(not(feature = "tls"))]
+async fn handle_i2p_stream_plaintext<S>(
+    state: Arc<Server<S>>,
+    stream: tachyon_i2p::I2pStream,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let svc =
+        hyper::service::service_fn(move |req| hyper_handler(state.clone(), req, I2P_PEER_ADDR));
+    serve_connection(stream, svc).await
+}
+
 /// Handles a single accepted I2P stream: TLS (if configured) then HTTP dispatch, sharing the
 /// same [`serve_connection`] helper (and thus HTTP/1.1-vs-HTTP/2 negotiation logic) `tor.rs` uses.
+/// Requires the `tls` feature (see [`handle_i2p_stream_plaintext`] for the non-TLS build).
+#[cfg(feature = "tls")]
 async fn handle_i2p_stream<S>(
     state: Arc<Server<S>>,
     stream: tachyon_i2p::I2pStream,
@@ -461,6 +528,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "cert-gen")]
     #[test]
     fn i2p_config_builder_methods_are_chainable() {
         let config = I2pConfig::new("nick")
@@ -473,6 +541,17 @@ mod tests {
         assert!(config.tls_enabled());
 
         let config = config.no_tls();
+        assert!(!config.tls_enabled());
+    }
+
+    #[cfg(not(feature = "cert-gen"))]
+    #[test]
+    fn i2p_config_data_dir_is_chainable_without_cert_gen() {
+        let config = I2pConfig::new("nick").data_dir("/tmp/i2p-data");
+        assert_eq!(
+            config.keys_path(),
+            std::path::Path::new("/tmp/i2p-data/nick.keys")
+        );
         assert!(!config.tls_enabled());
     }
 
@@ -490,5 +569,33 @@ mod tests {
             config.crypto_type,
             tachyon_i2p::CryptoType::EciesMlkem768X25519
         );
+    }
+
+    #[test]
+    fn i2p_config_debug_does_not_panic() {
+        let debug = format!("{:?}", I2pConfig::new("nick"));
+        assert!(debug.contains("I2pConfig"));
+        assert!(debug.contains("nick"));
+    }
+
+    #[cfg(all(feature = "tls", feature = "cert-gen"))]
+    #[test]
+    fn tls_config_switches_to_a_custom_server_config() {
+        let policy = crate::tls::TlsPolicy::hardened();
+        let cert = crate::tls::generate_self_signed_cert(vec!["nick.b32.i2p".to_string()])
+            .expect("generate self-signed cert");
+        let server_config = policy
+            .server_config_from_pem(cert.cert_pem.as_bytes(), cert.key_pem.as_bytes())
+            .expect("build server config");
+
+        let config = I2pConfig::new("nick").tls_config(server_config);
+        assert!(matches!(config.tls, super::I2pTls::Custom(_)));
+        assert!(config.tls_enabled());
+    }
+
+    #[test]
+    fn on_ready_stores_the_callback() {
+        let config = I2pConfig::new("nick").on_ready(|_addr| {});
+        assert!(config.on_ready.is_some());
     }
 }

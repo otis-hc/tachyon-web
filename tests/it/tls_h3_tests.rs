@@ -8,7 +8,6 @@
     clippy::semicolon_if_nothing_returned,
     clippy::similar_names
 )]
-#![cfg(all(feature = "tls", feature = "http3"))]
 
 use reqwest::{Client, Version};
 use std::time::Duration;

@@ -8,13 +8,17 @@
 //! Two entry points are available:
 //!
 //! - [`Server::serve_tor`] / [`Server::serve_tor_with_client`] — the simplest possible onion
-//!   service: plaintext HTTP on virtual port 80, nothing else configurable.
+//!   service: plaintext HTTP on virtual port 80, nothing else configurable. Always available
+//!   under the `tor` feature alone — no TLS stack required.
 //! - [`Server::serve_onion`] / [`Server::serve_onion_with_client`], driven by an [`OnionConfig`] —
-//!   adds native HTTPS (virtual port 443, terminated with the *same* `rustls::ServerConfig` type
-//!   used by [`Server::serve_https_config`](crate::server::Server::serve_https_config), so a
+//!   adds custom state/cache directories, a vanguards toggle, and an `on_ready` hook for reading
+//!   the published `.onion` address, all available under `tor` alone. Native HTTPS (virtual port
+//!   443, terminated with the *same* `rustls::ServerConfig` type used by
+//!   [`Server::serve_https_config`](crate::server::Server::serve_https_config), so a
 //!   FIPS-constrained crypto provider or custom cert chain can be shared between the clearnet and
-//!   onion listeners), custom state/cache directories, a vanguards toggle, and an `on_ready` hook
-//!   for reading the published `.onion` address.
+//!   onion listeners) is additionally available when the `tls` feature is enabled alongside
+//!   `tor` — the self-signed-certificate convenience ([`OnionConfig::self_signed_tls`], the
+//!   default whenever it's available) further requires `cert-gen`.
 //!
 //! # Example
 //!
@@ -36,6 +40,9 @@
 //!
 //! # HTTPS, custom directories, and vanguards
 //!
+//! HTTPS support (this example) requires enabling `tls` (and `cert-gen` for the self-signed
+//! certificate shown here) alongside `tor` — see the [module docs](self) above.
+//!
 //! ```rust,no_run
 //! use tachyon_web::{Router, Server, get};
 //! use tachyon_web::server::tor::OnionConfig;
@@ -49,7 +56,8 @@
 //!     let config = OnionConfig::new("my-hidden-service")
 //!         .state_dir("/var/lib/tachyon/tor/state")
 //!         .cache_dir("/var/lib/tachyon/tor/cache")
-//!         // Default is a self-signed cert for the onion address; pass your own instead:
+//!         // Default (with `cert-gen` enabled) is a self-signed cert for the onion address;
+//!         // pass your own instead:
 //!         // .tls_config(my_rustls_server_config)
 //!         .redirect_http(false) // dual-stack by default: plaintext AND TLS both work
 //!         .on_ready(|addr| tracing::info!("reachable at https://{addr}"));
@@ -72,6 +80,7 @@
 //! against guard-discovery attacks and are enabled by default (arti's own "lite" mode).
 //! [`OnionConfig::vanguards`] overrides this at runtime, e.g. `OnionConfig::new(nickname).vanguards(false)`.
 
+#[cfg(feature = "tls")]
 use crate::http::response::Body;
 use crate::server::Server;
 use crate::server::conn::{NO_PEER_ADDR as ONION_PEER_ADDR, serve_connection};
@@ -79,10 +88,12 @@ use crate::server::http::hyper_handler;
 use arti_client::config::{CfgPath, TorClientConfigBuilder};
 use arti_client::{TorClient, TorClientConfig};
 use futures_util::StreamExt as _;
+#[cfg(feature = "tls")]
 use hyper::{Request, Response};
 use safelog::DisplayRedacted as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "tls")]
 use tokio_rustls::TlsAcceptor;
 use tor_cell::relaycell::msg::Connected;
 use tor_config::ExplicitOrAuto;
@@ -97,6 +108,8 @@ use tor_rtcompat::Runtime;
 /// inside the Tor network.
 const ONION_HTTP_PORT: u16 = 80;
 /// The virtual port HTTPS clients connect to, matching the clearnet `https://` convention.
+/// Only meaningful when the `tls` feature is enabled.
+#[cfg(feature = "tls")]
 const ONION_HTTPS_PORT: u16 = 443;
 
 /// How (or whether) an onion service published via [`OnionConfig`] terminates TLS.
@@ -105,11 +118,15 @@ enum OnionTls {
     /// Plaintext only — no virtual port 443 listener.
     None,
     /// TLS on virtual port 443 using an ephemeral self-signed certificate, generated for the
-    /// onion address once it's known. This is the default.
+    /// onion address once it's known. This is the default whenever `cert-gen` is enabled.
+    /// Requires the `cert-gen` feature.
+    #[cfg(feature = "cert-gen")]
     SelfSigned,
     /// TLS on virtual port 443 using a caller-supplied config — e.g. the same
     /// `rustls::ServerConfig` used for a clearnet [`Server::serve_https_config`] listener, so a
-    /// custom crypto provider or FIPS constraints carry over unchanged.
+    /// custom crypto provider or FIPS constraints carry over unchanged. Requires the `tls`
+    /// feature.
+    #[cfg(feature = "tls")]
     Custom(Arc<rustls::ServerConfig>),
 }
 
@@ -117,7 +134,9 @@ impl std::fmt::Debug for OnionTls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::None => f.write_str("None"),
+            #[cfg(feature = "cert-gen")]
             Self::SelfSigned => f.write_str("SelfSigned"),
+            #[cfg(feature = "tls")]
             Self::Custom(_) => f.write_str("Custom(..)"),
         }
     }
@@ -156,8 +175,10 @@ impl std::fmt::Debug for OnionConfig {
 impl OnionConfig {
     /// Creates a new configuration for a service published under `nickname`.
     ///
-    /// Defaults: TLS enabled with a self-signed certificate (virtual port 443, alongside
-    /// plaintext on virtual port 80 — see [`redirect_http`](Self::redirect_http)), no forced
+    /// Defaults: TLS enabled with a self-signed certificate if the `cert-gen` feature is
+    /// enabled (virtual port 443, alongside plaintext on virtual port 80 — see
+    /// [`redirect_http`](Self::redirect_http)); plaintext-only otherwise (or always, if the
+    /// `tls` feature isn't enabled at all — see the [module docs](self)). No forced
     /// HTTP→HTTPS redirect, and vanguards on — see [`vanguards`](Self::vanguards) to change it.
     /// `nickname` is validated (as an [`HsNickname`]) when the service is actually launched.
     #[must_use]
@@ -166,7 +187,10 @@ impl OnionConfig {
             nickname: nickname.into(),
             state_dir: None,
             cache_dir: None,
+            #[cfg(feature = "cert-gen")]
             tls: OnionTls::SelfSigned,
+            #[cfg(not(feature = "cert-gen"))]
+            tls: OnionTls::None,
             redirect_http: false,
             vanguards: true,
             on_ready: None,
@@ -192,14 +216,21 @@ impl OnionConfig {
 
     /// Disables HTTPS entirely — only plaintext HTTP on virtual port 80 is served, matching
     /// [`Server::serve_tor`].
+    // Only `const`-eligible when neither `Custom`/`SelfSigned` variant exists (their non-trivial
+    // `Drop` glue — an `Arc<rustls::ServerConfig>` — can't run in a `const fn`), i.e. only
+    // without `tls`/`cert-gen` — not worth splitting this method's signature across features
+    // for.
+    #[cfg_attr(not(feature = "tls"), allow(clippy::missing_const_for_fn))]
     #[must_use]
     pub fn no_tls(mut self) -> Self {
         self.tls = OnionTls::None;
         self
     }
 
-    /// Re-enables HTTPS with a freshly generated self-signed certificate (the default), after a
-    /// prior [`no_tls`](Self::no_tls) or [`tls_config`](Self::tls_config) call.
+    /// Re-enables HTTPS with a freshly generated self-signed certificate (the default when this
+    /// feature is available), after a prior [`no_tls`](Self::no_tls) or
+    /// [`tls_config`](Self::tls_config) call. Requires the `cert-gen` feature.
+    #[cfg(feature = "cert-gen")]
     #[must_use]
     pub fn self_signed_tls(mut self) -> Self {
         self.tls = OnionTls::SelfSigned;
@@ -210,7 +241,8 @@ impl OnionConfig {
     /// self-signed certificate — for example, the exact same config passed to
     /// [`Server::serve_https_config`](crate::server::Server::serve_https_config) for the clearnet
     /// listener, so a custom crypto provider, FIPS constraints, or a real cert chain carry over
-    /// unchanged.
+    /// unchanged. Requires the `tls` feature.
+    #[cfg(feature = "tls")]
     #[must_use]
     pub fn tls_config(mut self, config: rustls::ServerConfig) -> Self {
         self.tls = OnionTls::Custom(Arc::new(config));
@@ -222,7 +254,8 @@ impl OnionConfig {
     /// `false` (the default): plaintext and TLS are both served — a dual-stack onion service,
     /// same as browsing a clearnet site over either `http://` or `https://`. `true`: port 80
     /// instead issues a `308 Permanent Redirect` to the equivalent `https://` URL, forcing all
-    /// traffic onto TLS. Has no effect when TLS is disabled ([`no_tls`](Self::no_tls)).
+    /// traffic onto TLS. Has no effect when TLS is disabled ([`no_tls`](Self::no_tls)) or the
+    /// `tls` feature isn't enabled.
     #[must_use]
     pub const fn redirect_http(mut self, enable: bool) -> Self {
         self.redirect_http = enable;
@@ -255,7 +288,8 @@ impl OnionConfig {
     }
 
     /// Whether HTTPS is enabled (via the default self-signed cert or a custom
-    /// [`tls_config`](Self::tls_config)) — `false` after [`no_tls`](Self::no_tls).
+    /// [`tls_config`](Self::tls_config)) — `false` after [`no_tls`](Self::no_tls), and always
+    /// `false` when the `tls` feature isn't enabled.
     #[must_use]
     pub const fn tls_enabled(&self) -> bool {
         !matches!(self.tls, OnionTls::None)
@@ -290,8 +324,9 @@ where
     /// calls (via `serve_tor_with_client`) rather than bootstrapping one per service.
     ///
     /// This is the plaintext-only entry point (virtual port 80 only, no HTTPS, no
-    /// configuration). For native onion HTTPS, custom state/cache directories, or the other
-    /// [`OnionConfig`] options, use [`serve_onion`](Server::serve_onion) instead.
+    /// configuration) — available under the `tor` feature alone, no TLS stack required. For
+    /// native onion HTTPS (needs the `tls` feature too), custom state/cache directories, or the
+    /// other [`OnionConfig`] options, use [`serve_onion`](Server::serve_onion) instead.
     ///
     /// # Errors
     /// Returns an error if the Tor client fails to bootstrap, `nickname` is not a valid
@@ -300,6 +335,14 @@ where
         self,
         nickname: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // Install this server's crypto/TLS policy as rustls's process-wide default *before*
+        // bootstrapping — arti reads this global default for its own relay/channel TLS
+        // connections (it has no API to accept a `ClientConfig` directly). See `TlsPolicy`'s
+        // docs. Idempotent: a no-op if something already installed a default. Only relevant
+        // (and only compiled) when this crate's own `tls` feature is enabled — without it,
+        // arti simply falls back to whatever crypto provider it installs on its own.
+        #[cfg(feature = "tls")]
+        self.effective_tls_policy().install_as_process_default();
         let client = TorClient::create_bootstrapped(TorClientConfig::default()).await?;
         self.serve_tor_with_client(&client, nickname).await
     }
@@ -311,6 +354,14 @@ where
     /// HTTP client expects); anything else has its circuit shut down immediately. Requests are
     /// dispatched through the same handling pipeline as [`serve_http`](Server::serve_http) —
     /// HTTP/1.1, plus h2c with the `http2` feature — one Tokio task per stream.
+    ///
+    /// Since `client` is already bootstrapped, arti has already constructed its internal
+    /// relay/channel TLS provider from whatever `rustls::crypto::CryptoProvider` was installed
+    /// process-wide *before this call* — install one yourself (e.g.
+    /// `server.effective_tls_policy()`, or simply `TlsPolicy::hardened().install_as_process_default()`,
+    /// both requiring this crate's `tls` feature) before bootstrapping `client` if that matters
+    /// to you; it's too late to affect `client` by the time this function runs.
+    /// [`serve_tor`](Server::serve_tor) does this for you because it owns the bootstrap.
     ///
     /// # Errors
     /// Returns an error if `nickname` is not a valid [`HsNickname`], or the onion service
@@ -391,6 +442,9 @@ where
                 .mode(ExplicitOrAuto::Explicit(VanguardMode::Disabled));
         }
 
+        // See the equivalent comment in `serve_tor` — must happen before bootstrapping.
+        #[cfg(feature = "tls")]
+        self.effective_tls_policy().install_as_process_default();
         let client_config = builder.build()?;
         let client = TorClient::create_bootstrapped(client_config).await?;
         self.serve_onion_with_client(&client, config).await
@@ -400,12 +454,22 @@ where
     /// already-bootstrapped [`TorClient`], and serves requests arriving over it, blocking until
     /// the service stops.
     ///
-    /// Dispatch depends on `config`: virtual port 80 serves plaintext HTTP unless
-    /// [`redirect_http`](OnionConfig::redirect_http) is enabled (in which case it issues a
-    /// `308` to the `https://` equivalent); virtual port 443 terminates TLS — self-signed by
-    /// default, or a caller-supplied config via [`tls_config`](OnionConfig::tls_config) — and is
-    /// only listened on unless [`no_tls`](OnionConfig::no_tls) was called. Anything else has its
-    /// circuit shut down immediately.
+    /// Dispatch depends on `config` and on which features are compiled in: virtual port 80
+    /// serves plaintext HTTP unless [`redirect_http`](OnionConfig::redirect_http) is enabled
+    /// (in which case it issues a `308` to the `https://` equivalent) — both only possible with
+    /// the `tls` feature enabled; virtual port 443 terminates TLS — self-signed by default with
+    /// `cert-gen`, or a caller-supplied config via [`tls_config`](OnionConfig::tls_config) with
+    /// just `tls` — and is only listened on if the `tls` feature is enabled and
+    /// [`no_tls`](OnionConfig::no_tls) wasn't called. Without the `tls` feature at all, this
+    /// behaves exactly like [`serve_tor_with_client`](Server::serve_tor_with_client): plaintext
+    /// on virtual port 80 only. Anything else has its circuit shut down immediately.
+    ///
+    /// Since `client` is already bootstrapped, install a `CryptoProvider` process-wide
+    /// yourself *before* bootstrapping it if you want arti's relay/channel TLS to share this
+    /// server's policy — see the equivalent note on
+    /// [`serve_tor_with_client`](Server::serve_tor_with_client). The self-signed certificate on
+    /// virtual port 443 always uses this server's [`TlsPolicy`](crate::tls::TlsPolicy)
+    /// (see [`Server::tls_policy`]), regardless of what's installed process-wide.
     ///
     /// # Errors
     /// Returns an error if `config.nickname` is not a valid [`HsNickname`], the onion service
@@ -444,50 +508,78 @@ where
             on_ready(host);
         }
 
-        let tls_acceptor = match &config.tls {
-            OnionTls::None => None,
-            OnionTls::SelfSigned => {
-                let domain = onion_host
-                    .clone()
-                    .unwrap_or_else(|| "onion-service.invalid".to_string());
-                let cert = crate::tls::generate_self_signed_cert(vec![domain])?;
-                let rustls_config = crate::server::RustlsConfig::from_pem(
-                    cert.cert_pem.into_bytes(),
-                    cert.key_pem.into_bytes(),
-                )
-                .await?;
-                Some(TlsAcceptor::from(rustls_config.server_config))
-            }
-            OnionTls::Custom(server_config) => Some(TlsAcceptor::from(server_config.clone())),
-        };
-        let onion_host: Arc<str> = Arc::from(onion_host.unwrap_or_default());
-        let redirect_http = config.redirect_http;
-
-        let state = Arc::new(self);
-        let stream_requests = tor_hsservice::handle_rend_requests(request_stream);
-        tokio::pin!(stream_requests);
-
-        while let Some(stream_request) = stream_requests.next().await {
-            let state = state.clone();
-            let tls_acceptor = tls_acceptor.clone();
-            let onion_host = onion_host.clone();
-            drop(tokio::spawn(async move {
-                if let Err(e) = handle_onion_stream(
-                    state,
-                    stream_request,
-                    tls_acceptor,
-                    redirect_http,
-                    onion_host,
-                )
-                .await
-                {
-                    tracing::debug!("[tor] connection error: {e}");
+        #[cfg(feature = "tls")]
+        {
+            let tls_acceptor = match &config.tls {
+                OnionTls::None => None,
+                #[cfg(feature = "cert-gen")]
+                OnionTls::SelfSigned => {
+                    let domain = onion_host
+                        .clone()
+                        .unwrap_or_else(|| "onion-service.invalid".to_string());
+                    let cert = crate::tls::generate_self_signed_cert(vec![domain])?;
+                    // Shares this server's crypto/TLS policy (see `Server::tls_policy`) rather
+                    // than stock rustls defaults, so a hardened/FIPS/custom provider set for
+                    // clearnet applies here too.
+                    let server_config = self.effective_tls_policy().server_config_from_pem(
+                        cert.cert_pem.as_bytes(),
+                        cert.key_pem.as_bytes(),
+                    )?;
+                    Some(TlsAcceptor::from(Arc::new(server_config)))
                 }
-            }));
+                OnionTls::Custom(server_config) => Some(TlsAcceptor::from(server_config.clone())),
+            };
+            let onion_host: Arc<str> = Arc::from(onion_host.unwrap_or_default());
+            let redirect_http = config.redirect_http;
+
+            let state = Arc::new(self);
+            let stream_requests = tor_hsservice::handle_rend_requests(request_stream);
+            tokio::pin!(stream_requests);
+
+            while let Some(stream_request) = stream_requests.next().await {
+                let state = state.clone();
+                let tls_acceptor = tls_acceptor.clone();
+                let onion_host = onion_host.clone();
+                drop(tokio::spawn(async move {
+                    if let Err(e) = handle_onion_stream(
+                        state,
+                        stream_request,
+                        tls_acceptor,
+                        redirect_http,
+                        onion_host,
+                    )
+                    .await
+                    {
+                        tracing::debug!("[tor] connection error: {e}");
+                    }
+                }));
+            }
+
+            drop(service);
+            Ok(())
         }
 
-        drop(service);
-        Ok(())
+        // No `tls` feature compiled in at all: `config.tls` can only ever be `OnionTls::None`
+        // (the only variant that exists in this build), so this is functionally identical to
+        // `serve_tor_with_client`'s plaintext-only dispatch.
+        #[cfg(not(feature = "tls"))]
+        {
+            let state = Arc::new(self);
+            let stream_requests = tor_hsservice::handle_rend_requests(request_stream);
+            tokio::pin!(stream_requests);
+
+            while let Some(stream_request) = stream_requests.next().await {
+                let state = state.clone();
+                drop(tokio::spawn(async move {
+                    if let Err(e) = handle_plaintext_only_stream(state, stream_request).await {
+                        tracing::debug!("[tor] connection error: {e}");
+                    }
+                }));
+            }
+
+            drop(service);
+            Ok(())
+        }
     }
 }
 
@@ -514,28 +606,40 @@ async fn wait_until_reachable(service: &tor_hsservice::RunningOnionService) {
 /// targeted and the service's current TLS/redirect configuration. Kept as a pure function
 /// (see the `tests` module below) independent of arti's stream types so the dispatch rules can
 /// be unit-tested without a live Tor connection.
+///
+/// `Redirect`/`ServeTls` only exist when the `tls` feature is enabled — without it, an onion
+/// service can only ever be plaintext, so [`route_onion_request`] never has a reason to produce
+/// them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OnionAction {
     /// Shut the circuit down — not a port this service answers on.
     Reject,
     /// Serve the app directly over plaintext HTTP.
     ServePlaintext,
-    /// Issue a `308 Permanent Redirect` to the `https://` equivalent.
+    /// Issue a `308 Permanent Redirect` to the `https://` equivalent. Requires the `tls`
+    /// feature.
+    #[cfg(feature = "tls")]
     Redirect,
-    /// Perform a TLS handshake, then serve the app over it.
+    /// Perform a TLS handshake, then serve the app over it. Requires the `tls` feature.
+    #[cfg(feature = "tls")]
     ServeTls,
 }
 
+#[cfg_attr(not(feature = "tls"), allow(unused_variables))]
 const fn route_onion_request(port: u16, tls_enabled: bool, redirect_http: bool) -> OnionAction {
     match port {
+        #[cfg(feature = "tls")]
         ONION_HTTP_PORT if tls_enabled && redirect_http => OnionAction::Redirect,
         ONION_HTTP_PORT => OnionAction::ServePlaintext,
+        #[cfg(feature = "tls")]
         ONION_HTTPS_PORT if tls_enabled => OnionAction::ServeTls,
         _ => OnionAction::Reject,
     }
 }
 
-/// Builds the `Location` header value for a plaintext→TLS onion redirect.
+/// Builds the `Location` header value for a plaintext→TLS onion redirect. Requires the `tls`
+/// feature.
+#[cfg(feature = "tls")]
 fn redirect_location(onion_host: &str, path_and_query: &str) -> String {
     format!("https://{onion_host}{path_and_query}")
 }
@@ -566,7 +670,9 @@ where
 }
 
 /// Handles a single rendezvous stream for [`Server::serve_onion_with_client`], dispatching per
-/// [`route_onion_request`].
+/// [`route_onion_request`]. Requires the `tls` feature (see [`OnionAction`]'s docs for why the
+/// non-TLS case never needs this — it reuses [`handle_plaintext_only_stream`] instead).
+#[cfg(feature = "tls")]
 async fn handle_onion_stream<S>(
     state: Arc<Server<S>>,
     stream_request: StreamRequest,
@@ -623,7 +729,8 @@ where
 }
 
 /// Builds the `308 Permanent Redirect` response for a plaintext request when
-/// [`OnionConfig::redirect_http`] is enabled.
+/// [`OnionConfig::redirect_http`] is enabled. Requires the `tls` feature.
+#[cfg(feature = "tls")]
 fn redirect_response(req: &Request<hyper::body::Incoming>, onion_host: &str) -> Response<Body> {
     let path_and_query = req
         .uri()
@@ -639,7 +746,9 @@ fn redirect_response(req: &Request<hyper::body::Incoming>, onion_host: &str) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{OnionAction, OnionConfig, redirect_location, route_onion_request};
+    #[cfg(feature = "tls")]
+    use super::redirect_location;
+    use super::{OnionAction, OnionConfig, parse_nickname, route_onion_request};
 
     #[test]
     fn plaintext_serves_port_80_and_rejects_everything_else() {
@@ -651,6 +760,7 @@ mod tests {
         assert_eq!(route_onion_request(22, false, false), OnionAction::Reject);
     }
 
+    #[cfg(feature = "tls")]
     #[test]
     fn tls_dual_stack_serves_both_ports_without_redirect() {
         assert_eq!(
@@ -660,6 +770,7 @@ mod tests {
         assert_eq!(route_onion_request(443, true, false), OnionAction::ServeTls);
     }
 
+    #[cfg(feature = "tls")]
     #[test]
     fn tls_with_redirect_forces_port_80_to_redirect() {
         assert_eq!(route_onion_request(80, true, true), OnionAction::Redirect);
@@ -681,6 +792,7 @@ mod tests {
         assert_eq!(route_onion_request(8080, true, true), OnionAction::Reject);
     }
 
+    #[cfg(feature = "tls")]
     #[test]
     fn redirect_location_builds_the_https_equivalent_url() {
         assert_eq!(
@@ -693,13 +805,24 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "cert-gen")]
     #[test]
-    fn onion_config_defaults_are_sensible() {
+    fn onion_config_defaults_to_self_signed_tls_when_cert_gen_is_enabled() {
         let config = OnionConfig::new("test-nickname");
         assert_eq!(config.nickname, "test-nickname");
         assert!(config.vanguards);
         assert!(!config.redirect_http);
         assert!(matches!(config.tls, super::OnionTls::SelfSigned));
+    }
+
+    #[cfg(not(feature = "cert-gen"))]
+    #[test]
+    fn onion_config_defaults_to_no_tls_without_cert_gen() {
+        let config = OnionConfig::new("test-nickname");
+        assert_eq!(config.nickname, "test-nickname");
+        assert!(config.vanguards);
+        assert!(!config.redirect_http);
+        assert!(matches!(config.tls, super::OnionTls::None));
     }
 
     #[test]
@@ -721,5 +844,93 @@ mod tests {
         assert!(config.redirect_http);
         assert!(!config.vanguards);
         assert!(matches!(config.tls, super::OnionTls::None));
+    }
+
+    #[test]
+    fn parse_nickname_accepts_a_valid_name() {
+        assert!(parse_nickname("valid-nickname").is_ok());
+    }
+
+    #[test]
+    fn parse_nickname_rejects_an_invalid_name_and_echoes_it_back() {
+        // Onion service nicknames are restricted (e.g. no spaces) — `HsNickname::from_str`
+        // rejects this, and `parse_nickname` wraps that error with the offending value since
+        // the underlying error doesn't otherwise include it.
+        let err = parse_nickname("not a valid nickname!!").unwrap_err();
+        assert!(err.to_string().contains("not a valid nickname!!"));
+    }
+
+    #[test]
+    fn onion_config_debug_does_not_panic() {
+        let debug = format!("{:?}", OnionConfig::new("nick"));
+        assert!(debug.contains("OnionConfig"));
+        assert!(debug.contains("nick"));
+    }
+
+    #[cfg(all(feature = "tls", feature = "cert-gen"))]
+    #[test]
+    fn tls_config_switches_to_a_custom_server_config() {
+        let policy = crate::tls::TlsPolicy::hardened();
+        let cert = crate::tls::generate_self_signed_cert(vec!["nick.onion".to_string()])
+            .expect("generate self-signed cert");
+        let server_config = policy
+            .server_config_from_pem(cert.cert_pem.as_bytes(), cert.key_pem.as_bytes())
+            .expect("build server config");
+
+        let config = OnionConfig::new("nick").tls_config(server_config);
+        assert!(matches!(config.tls, super::OnionTls::Custom(_)));
+        // `OnionTls::Custom`'s `Debug` impl deliberately doesn't dump the whole
+        // `rustls::ServerConfig` — just proves the variant is reachable and formats.
+        assert!(format!("{:?}", config).contains("nickname"));
+    }
+
+    #[test]
+    fn on_ready_stores_the_callback() {
+        let config = OnionConfig::new("nick").on_ready(|_addr| {});
+        assert!(config.on_ready.is_some());
+    }
+
+    #[cfg(all(feature = "tls", feature = "http1"))]
+    #[tokio::test]
+    async fn redirect_response_builds_a_308_to_the_https_equivalent() {
+        use hyper::Request;
+        use hyper::service::service_fn;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client_io, server_io) = tokio::io::duplex(8 * 1024);
+        let onion_host: std::sync::Arc<str> = std::sync::Arc::from("abcd1234.onion");
+
+        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+            let onion_host = onion_host.clone();
+            async move { Ok::<_, std::io::Error>(super::redirect_response(&req, &onion_host)) }
+        });
+        let server = tokio::spawn(async move {
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(server_io), svc)
+                .await
+        });
+
+        client_io
+            .write_all(b"GET /foo?x=1 HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write request");
+
+        let mut buf = Vec::new();
+        client_io
+            .read_to_end(&mut buf)
+            .await
+            .expect("read response");
+        let response = String::from_utf8_lossy(&buf);
+
+        assert!(response.contains("308"), "unexpected response: {response}");
+        assert!(
+            response.contains("location: https://abcd1234.onion/foo?x=1"),
+            "unexpected response: {response}"
+        );
+
+        server
+            .await
+            .expect("server task join")
+            .expect("serve_connection ok");
     }
 }

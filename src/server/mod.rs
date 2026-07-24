@@ -152,7 +152,7 @@ where
                         max_body_size: server.max_body_size,
                         max_connections: server.max_connections,
                         #[cfg(feature = "tls")]
-                        custom_crypto_provider: server.custom_crypto_provider.clone(),
+                        tls_policy: server.tls_policy.clone(),
                     };
 
                     let _ = serve_fn(server_clone, listener).await;
@@ -206,8 +206,11 @@ pub struct Server<S> {
     /// Default: 25,600 — matching `actix-server`'s own per-worker
     /// `max_concurrent_connections`.
     pub max_connections: usize,
+    /// Crypto/TLS policy shared across every listener this `Server` runs — see
+    /// [`Server::tls_policy`]. `None` means each listener falls back to
+    /// [`TlsPolicy::hardened`](crate::tls::TlsPolicy::hardened).
     #[cfg(feature = "tls")]
-    pub(crate) custom_crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
+    pub(crate) tls_policy: Option<crate::tls::TlsPolicy>,
 }
 
 impl<S> Clone for Server<S>
@@ -220,7 +223,7 @@ where
             max_body_size: self.max_body_size,
             max_connections: self.max_connections,
             #[cfg(feature = "tls")]
-            custom_crypto_provider: self.custom_crypto_provider.clone(),
+            tls_policy: self.tls_policy.clone(),
         }
     }
 }
@@ -239,7 +242,7 @@ impl Server<()> {
             max_body_size: 2 * 1024 * 1024, // 2 MiB (matches Axum's `DefaultBodyLimit` default)
             max_connections: 25_600, // matches actix-server's per-worker default (see field doc)
             #[cfg(feature = "tls")]
-            custom_crypto_provider: None,
+            tls_policy: None,
         }
     }
 }
@@ -278,11 +281,55 @@ where
     /// Sets a custom `rustls::crypto::CryptoProvider` to be used for TLS operations.
     ///
     /// This overrides the default provider (which uses `aws-lc-rs` with customized Kex and AEAD).
+    /// Shorthand for `.tls_policy(TlsPolicy::with_provider(provider))` — use
+    /// [`tls_policy`](Self::tls_policy) directly if you also want to restrict protocol
+    /// versions (e.g. TLS 1.3-only) or install this provider process-wide for arti's Tor
+    /// relay connections.
     #[cfg(feature = "tls")]
     #[must_use]
-    pub fn crypto_provider(mut self, provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
-        self.custom_crypto_provider = Some(provider);
+    pub fn crypto_provider(self, provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
+        self.tls_policy(crate::tls::TlsPolicy::with_provider(provider))
+    }
+
+    /// Sets the crypto/TLS policy shared by every listener this `Server` runs: clearnet HTTPS
+    /// (static cert or Let's Encrypt), the onion `.onion` HTTPS termination, and the I2P
+    /// eepsite's optional TLS layer. All three derive their `rustls::ServerConfig` (including
+    /// self-signed certs) from the same [`TlsPolicy`](crate::tls::TlsPolicy) instead of each
+    /// reconstructing their own defaults.
+    ///
+    /// Defaults to [`TlsPolicy::hardened`](crate::tls::TlsPolicy::hardened) if never called.
+    ///
+    /// See [`TlsPolicy`](crate::tls::TlsPolicy)'s docs for how this interacts with Tor's
+    /// relay/channel TLS layer (a separate concern from HTTPS termination).
+    #[cfg(feature = "tls")]
+    #[must_use]
+    pub fn tls_policy(mut self, policy: crate::tls::TlsPolicy) -> Self {
+        self.tls_policy = Some(policy);
         self
+    }
+
+    /// Returns the effective [`TlsPolicy`](crate::tls::TlsPolicy) for this server: the one set
+    /// via [`tls_policy`](Self::tls_policy)/[`crypto_provider`](Self::crypto_provider), or
+    /// [`TlsPolicy::hardened`](crate::tls::TlsPolicy::hardened) if neither was called.
+    ///
+    /// Only consumed by the entry points that actually build a `rustls::ServerConfig`
+    /// themselves — or, for `tor`, that install this policy's provider as rustls's
+    /// process-wide default before bootstrapping (see `TlsPolicy`'s docs): `start_all`/
+    /// `start_all_inner` (`cert-gen`), `serve_all_acme` (`lets-encrypt`, which implies
+    /// `cert-gen`), `Server::serve_tor`/`serve_onion` (`tor` + `tls`, for the process-wide
+    /// install — the plaintext-only `_with_client` variants never call this since they don't
+    /// own the bootstrap), and the onion/i2p self-signed-cert paths in `server/tor.rs`/
+    /// `server/i2p.rs` (both require `cert-gen`, already covered by that disjunct — a
+    /// caller-supplied `OnionTls::Custom`/`I2pTls::Custom` config, needing only `tls`, doesn't
+    /// call this at all). Gated the same way so builds that don't actually reach any of these
+    /// paths don't trip `-D dead-code`.
+    #[cfg(any(
+        feature = "cert-gen",
+        feature = "lets-encrypt",
+        all(feature = "tor", feature = "tls"),
+    ))]
+    pub(crate) fn effective_tls_policy(&self) -> crate::tls::TlsPolicy {
+        self.tls_policy.clone().unwrap_or_default()
     }
 
     /// Starts a pure plaintext HTTP server on a parsed `SocketAddr`.
@@ -417,7 +464,7 @@ where
             max_body_size: self.max_body_size,
             max_connections: self.max_connections,
             #[cfg(feature = "tls")]
-            custom_crypto_provider: self.custom_crypto_provider.clone(),
+            tls_policy: self.tls_policy.clone(),
         };
         drop(tokio::spawn(async move {
             let _ = server_h3.serve_h3(quic_server).await;
@@ -552,12 +599,11 @@ where
         // Start the background renewal loop before attempting to serve.
         acme.start();
 
-        // Build the TLS config backed by the ACME hot-swap resolver.
-        let provider = self.get_crypto_provider();
-        let versions: &[&rustls::SupportedProtocolVersion] =
-            &[&rustls::version::TLS13, &rustls::version::TLS12];
-        let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(versions)
+        // Build the TLS config backed by the ACME hot-swap resolver, sharing the same
+        // crypto/TLS policy as the onion/i2p listeners (see `Server::tls_policy`).
+        let policy = self.effective_tls_policy();
+        let mut tls_config = rustls::ServerConfig::builder_with_provider(policy.provider())
+            .with_protocol_versions(policy.versions())
             .map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -602,7 +648,7 @@ where
                 router: self.router.clone(),
                 max_body_size: self.max_body_size,
                 max_connections: self.max_connections,
-                custom_crypto_provider: self.custom_crypto_provider.clone(),
+                tls_policy: self.tls_policy.clone(),
             };
             drop(tokio::spawn(async move {
                 let _ = server_h3.serve_h3(quic_server).await;
@@ -669,14 +715,13 @@ where
                 )
             })?;
 
-        let provider = self.get_crypto_provider();
-        // See the equivalent comment in `serve_all_acme` — both TLS 1.3 and 1.2
-        // are offered by default; pass a custom `rustls::ServerConfig` via
-        // `start_https_with_config` for stricter version pinning.
-        let versions: &[&rustls::SupportedProtocolVersion] =
-            &[&rustls::version::TLS13, &rustls::version::TLS12];
-        let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(versions)
+        // Shares the same crypto/TLS policy as the onion/i2p listeners — see
+        // `Server::tls_policy`. Call `.tls_policy(TlsPolicy::hardened().tls13_only())` (or a
+        // fully custom `TlsPolicy`) for stricter version pinning than the default (TLS 1.3
+        // and 1.2 both offered).
+        let policy = self.effective_tls_policy();
+        let mut tls_config = rustls::ServerConfig::builder_with_provider(policy.provider())
+            .with_protocol_versions(policy.versions())
             .map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -738,7 +783,7 @@ where
                 router: self.router.clone(),
                 max_body_size: self.max_body_size,
                 max_connections: self.max_connections,
-                custom_crypto_provider: self.custom_crypto_provider.clone(),
+                tls_policy: self.tls_policy.clone(),
             };
             drop(tokio::spawn(async move {
                 let _ = server_h3.serve_h3(quic_server).await;
@@ -758,51 +803,6 @@ where
 
         Ok(())
     }
-
-    #[cfg(any(feature = "cert-gen", feature = "lets-encrypt"))]
-    fn get_crypto_provider(&self) -> Arc<rustls::crypto::CryptoProvider> {
-        self.custom_crypto_provider.as_ref().map_or_else(
-            || {
-                // Construct our specialized default provider with custom kx_groups and cipher suites order
-                static DEFAULT_PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> = std::sync::OnceLock::new();
-                DEFAULT_PROVIDER.get_or_init(|| {
-                    let kx_groups = vec![
-                        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
-                        rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768,
-                        rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
-                        rustls::crypto::aws_lc_rs::kx_group::MLKEM768,
-                        rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
-                        rustls::crypto::aws_lc_rs::kx_group::X25519,
-                        rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
-                    ];
-
-                    // Both TLS 1.3 and 1.2 suites are always offered — pass a custom
-                    // `crypto_provider`/`ServerConfig` (see `Server::crypto_provider`)
-                    // if you need to pin to a narrower set.
-                    let cipher_suites = vec![
-                        // TLS 1.3
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
-                        // TLS 1.2
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                        rustls::crypto::aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-                    ];
-
-                    Arc::new(rustls::crypto::CryptoProvider {
-                        cipher_suites,
-                        kx_groups,
-                        ..rustls::crypto::aws_lc_rs::default_provider()
-                    })
-                }).clone()
-            },
-            Clone::clone,
-        )
-    }
 }
 
 /// Enforces FIPS compliance on the cryptographic module.
@@ -810,7 +810,12 @@ where
 /// returns an error to prevent server startup.
 #[allow(dead_code, clippy::unnecessary_wraps, clippy::missing_const_for_fn)]
 pub(crate) fn enforce_fips_compliance() -> Result<(), std::io::Error> {
-    #[cfg(feature = "fips")]
+    // `aws_lc_rs` (the crate) is only linked at all when `tls` is enabled (see `dep:aws-lc-rs`
+    // in Cargo.toml) — `tor`/`i2p` no longer pull `tls` in unconditionally, so a
+    // `tor`/`i2p` + `fips` build with `tls` left off has no top-level crypto provider of ours
+    // to check here. (`tachyon-i2p/fips`, forwarded by this crate's own `fips` feature, still
+    // governs `libi2pd`'s *own* separately-linked crypto backend independently of this check.)
+    #[cfg(all(feature = "fips", feature = "tls"))]
     {
         if let Err(e) = aws_lc_rs::try_fips_mode() {
             return Err(std::io::Error::other(format!(
@@ -828,7 +833,7 @@ pub(crate) fn enforce_fips_compliance() -> Result<(), std::io::Error> {
 /// TLS never advertises a protocol the connection-handling code (gated on the
 /// same features, see `server/http.rs`) has no branch to serve it with.
 #[cfg(feature = "tls")]
-fn alpn_protocols(include_h3: bool) -> Vec<Vec<u8>> {
+pub(crate) fn alpn_protocols(include_h3: bool) -> Vec<Vec<u8>> {
     let mut protocols = Vec::with_capacity(3);
     if include_h3 {
         protocols.push(b"h3".to_vec());
@@ -1109,5 +1114,133 @@ impl HttpsServer {
         server
             .start_https_with_config_addr(self.addr, rustls_config)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routing::Router;
+
+    /// `Server::clone()` is a hand-written impl (not `#[derive(Clone)]`, since the field
+    /// list is feature-gated) — this proves it actually copies every field rather than
+    /// silently dropping one when a new field is added.
+    #[test]
+    fn clone_preserves_body_size_and_max_connections() {
+        let server = Server::new(Router::new())
+            .max_body_size(4096)
+            .max_connections(7);
+        let cloned = server.clone();
+        assert_eq!(cloned.max_body_size, 4096);
+        assert_eq!(cloned.max_connections, 7);
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn clone_preserves_tls_policy() {
+        let server = Server::new(Router::new())
+            .tls_policy(crate::tls::TlsPolicy::hardened().tls13_only());
+        assert!(server.tls_policy.is_some());
+        let cloned = server.clone();
+        assert!(cloned.tls_policy.is_some());
+    }
+
+    #[test]
+    fn max_connections_builder_sets_field() {
+        let server = Server::new(Router::new()).max_connections(42);
+        assert_eq!(server.max_connections, 42);
+        // Default is untouched by an unrelated builder call.
+        assert_eq!(server.max_body_size, 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn is_resource_exhaustion_matches_known_codes() {
+        assert!(is_resource_exhaustion(&std::io::Error::from_raw_os_error(
+            24
+        )));
+        assert!(is_resource_exhaustion(&std::io::Error::from_raw_os_error(
+            23
+        )));
+        assert!(is_resource_exhaustion(&std::io::Error::from_raw_os_error(
+            10024
+        )));
+    }
+
+    #[test]
+    fn is_resource_exhaustion_false_for_unrelated_errors() {
+        assert!(!is_resource_exhaustion(&std::io::Error::from_raw_os_error(
+            2
+        )));
+        assert!(!is_resource_exhaustion(&std::io::Error::other(
+            "not an os error"
+        )));
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn rustls_config_debug_smoke() {
+        let cert = crate::tls::generate_self_signed_cert(vec!["localhost".to_string()])
+            .expect("generate self-signed cert");
+        let mut server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert_der], cert.key_der)
+            .expect("build server config");
+        server_config.alpn_protocols = alpn_protocols(false);
+        let config = RustlsConfig {
+            server_config: Arc::new(server_config),
+        };
+        let dbg = format!("{config:?}");
+        assert!(dbg.contains("RustlsConfig"));
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn rustls_config_from_pem_rejects_garbage_input() {
+        let err = RustlsConfig::from_pem(b"not a cert".to_vec(), b"not a key".to_vec())
+            .await
+            .expect_err("garbage PEM must not build a config");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn rustls_config_from_pem_builds_from_a_valid_self_signed_cert() {
+        let cert = crate::tls::generate_self_signed_cert(vec!["localhost".to_string()])
+            .expect("generate self-signed cert");
+        let config = RustlsConfig::from_pem(
+            cert.cert_pem.into_bytes(),
+            cert.key_pem.into_bytes(),
+        )
+        .await
+        .expect("build config from valid PEM");
+        assert!(!config.server_config.alpn_protocols.is_empty());
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn bind_rustls_and_https_server_builders() {
+        let cert = crate::tls::generate_self_signed_cert(vec!["localhost".to_string()])
+            .expect("generate self-signed cert");
+        let mut server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert_der], cert.key_der)
+            .expect("build server config");
+        server_config.alpn_protocols = alpn_protocols(false);
+        let config = RustlsConfig {
+            server_config: Arc::new(server_config),
+        };
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().expect("parse addr");
+
+        let https_server = bind_rustls(addr, config);
+        assert_eq!(https_server.addr, addr);
+        assert!(!https_server.serve_http3);
+        let dbg = format!("{https_server:?}");
+        assert!(dbg.contains("HttpsServer"));
+        assert!(dbg.contains("serve_http3: false"));
+
+        let https_server = https_server.serve_http3(true);
+        assert!(https_server.serve_http3);
+        let dbg = format!("{https_server:?}");
+        assert!(dbg.contains("serve_http3: true"));
     }
 }

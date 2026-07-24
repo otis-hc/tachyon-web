@@ -11,7 +11,7 @@
 //! explicitly with:
 //!
 //! ```sh
-//! cargo test --features tor --test tor_tests -- --ignored
+//! cargo test --features tor --test it -- --ignored
 //! ```
 
 #![allow(
@@ -20,7 +20,6 @@
     clippy::expect_used,
     clippy::uninlined_format_args
 )]
-#![cfg(feature = "tor")]
 
 use tachyon_web::Router;
 use tachyon_web::server::tor::OnionConfig;
