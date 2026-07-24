@@ -80,6 +80,14 @@ rather than assembled from five separate crates.
   symlink-escape hardening in the static file server, and an opt-in
   cross-site WebSocket hijacking (CSWSH) guard you can enable once for the
   whole app.
+- **Native `.onion` and `.i2p` support, no sidecar processes.** Publish the
+  same `Router` directly as a Tor v3 hidden service (`Server::serve_onion`,
+  built on pure-Rust `arti-client`/`tor-hsservice` — no external `tor` daemon)
+  or an I2P eepsite (`Server::serve_i2p`, built on an embedded `libi2pd` — no
+  external `i2pd` process, no SAM/BOB bridge), including simultaneously
+  alongside your regular clearnet listener. See
+  [`examples/onion_i2p_server.rs`](examples/onion_i2p_server.rs) and the
+  `tor`/`i2p` feature flags below.
 
 ## Quick start
 
@@ -104,8 +112,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 ```
 
 More complete examples (path/query/JSON extraction, middleware, shared state,
-static file serving, sync handlers) live in [`examples/`](examples/) and run
-with `cargo run --example <name>`.
+static file serving, sync handlers, serving over Tor/I2P) live in
+[`examples/`](examples/) and run with `cargo run --example <name>` (some,
+like `onion_i2p_server`, need extra feature flags — see the example file).
 
 ## HTTPS, in one call
 
@@ -229,6 +238,8 @@ its own extras like `ws`, these default off too:
 | `sse` |  | Server-Sent Events (`response::sse::{Event, Sse, KeepAlive}`) |
 | `tower` |  | Bridge `tower::Service`/`tower::Layer` (e.g. existing `tower-http` layers) into the router — also implements `tower::Service` for `CompiledRouter` so `app.oneshot(req)` works |
 | `fips` |  | Enforce FIPS-mode cryptography at startup; refuses to start otherwise |
+| `tor` |  | Native Tor v3 `.onion` hidden-service support (`Server::serve_tor`/`serve_onion`), via pure-Rust `arti-client`/`tor-hsservice` — no external `tor` daemon |
+| `i2p` |  | Native I2P `.b32.i2p` eepsite support (`Server::serve_i2p`/`serve_i2p_config`), via an embedded `libi2pd` router — no external `i2pd` process. **Note:** unlike every other feature in this crate, `i2p` links C++ code through an FFI shim (`tachyon-i2p`/`i2pd-sys`), so it does not sit behind the crate's `#![forbid(unsafe_code)]` guarantee — see `tachyon_web::server::i2p` module docs before using it for anything security-sensitive |
 
 At least one of `http1`/`http2` must stay enabled (there's a friendly
 `compile_error!` if you disable both — a server with no protocol support isn't

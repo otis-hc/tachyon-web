@@ -140,9 +140,6 @@ tower-http = "0.7"
 rustls = { version = "0.23", default-features = false }
 rustls-pki-types = "1"
 
-[profile.test]
-debug = "line-tables-only"
-
 [lints.rust]
 warnings = "deny"
 future_incompatible = "deny"
@@ -162,6 +159,13 @@ expect_used = "deny"
 panic = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+[[example]]
+name = "onion_i2p_server"
+required-features = ["tor", "i2p"]
+
+[profile.test]
+debug = "line-tables-only"
 
 [package.metadata.docs.rs]
 all-features = true
