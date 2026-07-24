@@ -256,10 +256,7 @@ async fn test_layer_wraps_every_route_via_tower_layer() {
         .compile()
         .expect("compile");
 
-    let req = Request::builder()
-        .uri("/")
-        .body(Body::empty())
-        .unwrap();
+    let req = Request::builder().uri("/").body(Body::empty()).unwrap();
     let resp = router.handle_request(req).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_to_string(resp.into_body()).await;
@@ -287,10 +284,7 @@ async fn test_route_layer_does_not_wrap_the_fallback() {
         .compile()
         .expect("compile");
 
-    let req = Request::builder()
-        .uri("/")
-        .body(Body::empty())
-        .unwrap();
+    let req = Request::builder().uri("/").body(Body::empty()).unwrap();
     let resp = router.handle_request(req).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_to_string(resp.into_body()).await;
@@ -324,10 +318,7 @@ async fn test_layer_surfaces_service_not_ready_as_500() {
         .compile()
         .expect("compile");
 
-    let req = Request::builder()
-        .uri("/")
-        .body(Body::empty())
-        .unwrap();
+    let req = Request::builder().uri("/").body(Body::empty()).unwrap();
     let resp = router.handle_request(req).await;
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
@@ -350,10 +341,7 @@ async fn test_layer_surfaces_service_call_failure_as_500() {
         .compile()
         .expect("compile");
 
-    let req = Request::builder()
-        .uri("/")
-        .body(Body::empty())
-        .unwrap();
+    let req = Request::builder().uri("/").body(Body::empty()).unwrap();
     let resp = router.handle_request(req).await;
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
@@ -393,10 +381,7 @@ async fn test_route_service_surfaces_service_not_ready_as_500() {
         .compile()
         .expect("compile");
 
-    let req = Request::builder()
-        .uri("/svc")
-        .body(Body::empty())
-        .unwrap();
+    let req = Request::builder().uri("/svc").body(Body::empty()).unwrap();
     let resp = router.handle_request(req).await;
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
@@ -412,10 +397,7 @@ async fn test_route_service_surfaces_service_call_failure_as_500() {
         .compile()
         .expect("compile");
 
-    let req = Request::builder()
-        .uri("/svc")
-        .body(Body::empty())
-        .unwrap();
+    let req = Request::builder().uri("/svc").body(Body::empty()).unwrap();
     let resp = router.handle_request(req).await;
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
@@ -444,10 +426,7 @@ async fn test_fallback_service_routes_unmatched_requests() {
         .expect("compile");
 
     // A registered route is unaffected by the fallback service.
-    let req = Request::builder()
-        .uri("/")
-        .body(Body::empty())
-        .unwrap();
+    let req = Request::builder().uri("/").body(Body::empty()).unwrap();
     let resp = router.handle_request(req).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_to_string(resp.into_body()).await;

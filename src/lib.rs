@@ -159,12 +159,14 @@
 //! }
 //! ```
 //!
-//! **⚠️ Unlike every other feature in this crate, `i2p` does not honor the `forbid(unsafe_code)`
-//! guarantee stated below.** `libi2pd` is a C++ library with no stable C ABI, so supporting it at
-//! all requires an FFI boundary — one written for this project
-//! ([`i2pd-sys`](https://docs.rs/i2pd-sys)/[`tachyon-i2p`](https://docs.rs/tachyon-i2p)), not a
-//! long-established independently-audited pure-Rust dependency the way `arti-client` is for
-//! `tor`. See [`server::i2p`] for the full disclosure before enabling this in anything
+//! **⚠️ Unlike every other feature in this crate, `i2p` pulls in a dependency that itself
+//! contains `unsafe` code — the `#![forbid(unsafe_code)]` below still holds for
+//! `tachyon-web`'s own source (it cannot be locally overridden by any feature), but it says
+//! nothing about the FFI boundary this feature links in.** `libi2pd` is a C++ library with no
+//! stable C ABI, so supporting it at all requires an `unsafe` FFI boundary — one written for
+//! this project ([`i2pd-sys`](https://docs.rs/i2pd-sys)/[`tachyon-i2p`](https://docs.rs/tachyon-i2p)),
+//! not a long-established independently-audited pure-Rust dependency the way `arti-client` is
+//! for `tor`. See [`server::i2p`] for the full disclosure before enabling this in anything
 //! security-sensitive.
 
 #![forbid(unsafe_code, elided_lifetimes_in_paths)]

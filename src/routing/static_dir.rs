@@ -21,7 +21,13 @@ type HashMap<K, V> = rustc_hash::FxHashMap<K, V>;
 /// Defaults: enabled, 64 MiB total cap, 2 MiB per-file cap.
 #[derive(Clone, Debug)]
 pub struct CacheConfig {
-    /// Whether RAM caching is enabled at all. Set `false` to serve every request from disk.
+    /// Whether RAM caching is *permitted*. This only takes effect once
+    /// [`ServeDir::preload`] is actually called — `enabled: true` alone does not
+    /// populate the cache; it just means a subsequent `.preload().await` won't be a
+    /// no-op. [`Router::serve_static`](crate::routing::Router::serve_static), the
+    /// most common entry point, never calls `.preload()`, so caching stays off by
+    /// default there even though this field defaults to `true`. Set `false` to make
+    /// `.preload()` itself a no-op and always serve from disk.
     pub enabled: bool,
     /// Maximum total RAM used by the cache in bytes. Default: 64 MiB.
     pub max_total_bytes: usize,
@@ -123,7 +129,10 @@ struct StaticAsset {
     content_gz: Option<Bytes>,
     /// Pre-compressed brotli variant, if available alongside the original file.
     content_br: Option<Bytes>,
-    /// `ETag` value (hex of xxhash of raw content).
+    /// `ETag` value: hex-encoded content length plus a cheap rolling-hash fingerprint
+    /// of the content's first 8 and last 4 bytes (see `make_etag`) — not a
+    /// cryptographic or full-content hash, so it's sized for change-detection, not
+    /// collision resistance.
     etag: String,
     headers: hyper::HeaderMap,
 }
@@ -185,6 +194,16 @@ pub struct ServeDir {
 
 impl ServeDir {
     /// Create a `ServeDir` that reads files from disk on every request.
+    ///
+    /// `path` is canonicalized once, here, so later traversal checks
+    /// (`is_safe_path`) compare against a symlink-resolved base. If `path`
+    /// doesn't exist yet at construction time, canonicalization is skipped and
+    /// `base_path` falls back to an uncanonicalized (but absolute) path —
+    /// [`preload`](Self::preload) retries canonicalization once the directory
+    /// exists. If you construct a `ServeDir` for a directory that doesn't exist
+    /// yet and never call `preload`, and any path component involved is later a
+    /// symlink, traversal checks may spuriously reject legitimate requests;
+    /// prefer creating the directory before calling `new`.
     pub fn new(path: impl AsRef<Path>) -> Self {
         let base = path.as_ref().to_path_buf();
         let base = std::fs::canonicalize(&base)
@@ -227,6 +246,13 @@ impl ServeDir {
         if !self.cache_config.enabled {
             return Ok(self);
         }
+        // `base_path` may not have been canonicalized in `new()` if the directory
+        // didn't exist yet at construction time — retry now that `preload` is
+        // about to walk it (and thus requires it to exist), so subsequent
+        // request-time traversal checks compare against a symlink-resolved base.
+        if let Ok(canonical) = fs::canonicalize(&self.base_path).await {
+            self.base_path = canonical;
+        }
         let mut cache = HashMap::default();
         let mut current_total = 0usize;
         Self::crawl_dir(
@@ -239,6 +265,10 @@ impl ServeDir {
         )
         .await?;
         // Also store the index file under the empty string key for root lookups.
+        // `StaticAsset::content`/`content_gz`/`content_br` are `Bytes`, so this clone
+        // shares the same underlying buffer rather than duplicating it — the extra
+        // `HashMap` entry (key, headers, etag) is real but negligible overhead, not
+        // counted against `max_total_bytes` since it isn't proportional to file size.
         if let Some(ref idx) = self.index_file
             && let Some(asset) = cache.get(idx.as_str()).cloned()
         {
@@ -294,9 +324,18 @@ impl ServeDir {
                 continue;
             }
 
-            // Skip compressed sidecar files — they are loaded as variants of their base.
+            // Skip compressed sidecar files — but only when they actually *are* a sidecar
+            // of some other cached file (i.e. the uncompressed base file exists next to
+            // them). A standalone downloadable archive with no uncompressed sibling (e.g.
+            // `release.tar.gz`) has no base to be loaded as a variant of, so it must still
+            // be crawled and cached under its own key — otherwise it 404s in preloaded mode
+            // while serving fine from disk in dynamic mode.
             let path_str = path.to_string_lossy();
-            if path_str.ends_with(".gz") || path_str.ends_with(".br") {
+            if let Some(base_str) = path_str
+                .strip_suffix(".gz")
+                .or_else(|| path_str.strip_suffix(".br"))
+                && fs::metadata(base_str).await.is_ok()
+            {
                 continue;
             }
 

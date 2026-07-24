@@ -12,8 +12,11 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error if the server fails to initialize or run.
+    /// Returns an error if FIPS compliance enforcement fails. The accept loop
+    /// itself never surfaces per-connection errors as an `Err`; it just stops
+    /// when `quic_server.accept()` returns `None`.
     pub async fn serve_h3(self, mut quic_server: s2n_quic::Server) -> Result<(), std::io::Error> {
+        crate::server::enforce_fips_compliance()?;
         let state = Arc::new(self);
         let connection_semaphore = Arc::new(tokio::sync::Semaphore::new(state.max_connections));
 
@@ -256,7 +259,10 @@ mod tests {
 
     /// Starts a real `Server::serve_h3` on loopback (OS-assigned port) serving `app`. Returns the
     /// bound address and the self-signed cert's PEM (for the client to trust).
-    async fn start_h3_server(app: Router<()>, max_body_size: Option<usize>) -> (std::net::SocketAddr, String) {
+    fn start_h3_server(
+        app: Router<()>,
+        max_body_size: Option<usize>,
+    ) -> (std::net::SocketAddr, String) {
         let cert = crate::tls::generate_self_signed_cert(vec!["localhost".to_string()])
             .expect("generate self-signed cert");
         let config = build_server_config(&cert.cert_pem, &cert.key_pem);
@@ -296,7 +302,7 @@ mod tests {
         let client_tls = s2n_quic::provider::tls::rustls::Client::builder()
             .with_certificate(cert_pem)
             .expect("with_certificate")
-            .with_application_protocols(["h3"].into_iter())
+            .with_application_protocols(std::iter::once("h3"))
             .expect("with_application_protocols")
             .build()
             .expect("build client tls");
@@ -347,7 +353,7 @@ mod tests {
         let app = Router::new()
             .route("/", get(hello))
             .route("/echo", post(echo));
-        let (addr, cert_pem) = start_h3_server(app, None).await;
+        let (addr, cert_pem) = start_h3_server(app, None);
 
         let (mut send_request, driver_task) = h3_connect(addr, &cert_pem).await;
 
@@ -365,10 +371,7 @@ mod tests {
             .finish()
             .await
             .expect("finish GET request stream");
-        let get_response = get_stream
-            .recv_response()
-            .await
-            .expect("recv GET response");
+        let get_response = get_stream.recv_response().await.expect("recv GET response");
         assert_eq!(get_response.status(), hyper::StatusCode::OK);
         let get_body = recv_all(&mut get_stream).await;
         assert_eq!(get_body, b"hello from h3");
@@ -411,7 +414,7 @@ mod tests {
     #[tokio::test]
     async fn h3_post_over_max_body_size_is_rejected() {
         let app = Router::new().route("/echo", post(echo));
-        let (addr, cert_pem) = start_h3_server(app, Some(8)).await;
+        let (addr, cert_pem) = start_h3_server(app, Some(8));
 
         let (mut send_request, driver_task) = h3_connect(addr, &cert_pem).await;
 
@@ -430,10 +433,7 @@ mod tests {
             .send_data(Bytes::from(payload))
             .await
             .expect("send POST body");
-        stream
-            .finish()
-            .await
-            .expect("finish POST request stream");
+        stream.finish().await.expect("finish POST request stream");
         let response = stream.recv_response().await.expect("recv response");
         assert_eq!(response.status(), hyper::StatusCode::PAYLOAD_TOO_LARGE);
 

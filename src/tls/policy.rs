@@ -210,6 +210,7 @@ fn hardened_provider() -> Arc<CryptoProvider> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::TlsPolicy;
 
@@ -249,7 +250,9 @@ mod tests {
     #[test]
     fn install_as_process_default_is_idempotent() {
         TlsPolicy::hardened().install_as_process_default();
-        TlsPolicy::hardened().tls13_only().install_as_process_default();
+        TlsPolicy::hardened()
+            .tls13_only()
+            .install_as_process_default();
     }
 
     #[cfg(all(feature = "cert-gen", any(feature = "tor", feature = "i2p")))]

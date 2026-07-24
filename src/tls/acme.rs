@@ -301,8 +301,9 @@ impl AcmeManager {
     /// # Arguments
     /// - `cache_dir`: Directory used for storing account credentials and the certificate/key pair.
     ///   Must be writable by the process. Survives across server restarts.
-    /// - `domains`: The domain names to include in the certificate (SANs).
-    ///   The first domain is treated as the primary CN.
+    /// - `domains`: The domain names to include in the certificate as Subject Alternative
+    ///   Names. The issued certificate has no Subject/CN set — TLS clients validate against
+    ///   the SAN list, not the (legacy, deprecated) CN field.
     /// - `email`: Contact address sent to Let's Encrypt. Used for expiry warnings.
     /// - `is_staging`: If `true`, targets `acme-staging-v02.api.letsencrypt.org` instead of
     ///   production. Staging issues untrusted certificates but has much more lenient rate limits.
@@ -402,7 +403,15 @@ impl AcmeManager {
                                 self.resolver.update_cert(certified_key);
                                 backoff = BACKOFF_INITIAL; // success — reset backoff
                             }
-                            Err(e) => error!("[acme] Failed to build TLS signing key: {e}"),
+                            Err(e) => {
+                                error!(
+                                    "[acme] Failed to build TLS signing key: {e}. Retrying in {:?}",
+                                    backoff
+                                );
+                                tokio::time::sleep(backoff).await;
+                                backoff = (backoff * 2).min(BACKOFF_MAX);
+                                continue;
+                            }
                         }
                     }
                     Err(e) => {
@@ -554,8 +563,9 @@ impl AcmeManager {
 
     /// Runs the full ACME HTTP-01 challenge flow and returns the new certificate chain + key.
     ///
-    /// A mutex guard prevents two concurrent `provision_cert` calls from racing
-    /// (e.g., if the server is restarted during an ongoing challenge).
+    /// A mutex guard prevents two concurrent `provision_cert` calls (both driven by
+    /// [`run_loop`][Self::run_loop] today) from racing each other — e.g. two overlapping
+    /// HTTP-01 challenge flows stomping on each other's [`ACTIVE_CHALLENGES`] entries.
     async fn provision_cert(
         &self,
     ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), AcmeError> {
@@ -633,7 +643,9 @@ impl AcmeManager {
         let private_key_pem = key_pair.serialize_pem();
 
         // 8. Persist to disk for future restarts.
-        self.save_certs_and_key(&cert_chain_pem, &private_key_pem)?;
+        if let Err(e) = self.save_certs_and_key(&cert_chain_pem, &private_key_pem) {
+            error!("[acme] Failed to persist certificate to cache directory: {e}");
+        }
 
         // 9. Parse PEM → DER for immediate use in rustls.
         let mut cert_reader = std::io::BufReader::new(cert_chain_pem.as_bytes());

@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/tachyon-web.svg)](https://crates.io/crates/tachyon-web)
 [![Docs.rs](https://img.shields.io/docsrs/tachyon-web)](https://docs.rs/tachyon-web)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-[![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](#minimum-supported-rust-version)
+[![Rust](https://img.shields.io/badge/rust-1.92%2B-orange.svg)](#minimum-supported-rust-version)
 
 > ## ⚠️ Pre-release software — read before depending on this
 >
@@ -91,7 +91,7 @@ rather than assembled from five separate crates.
 
 ## Quick start
 
-```rust,no_run
+```rust
 use tachyon_web::{Router, Server, get};
 use tachyon_web::http::response::Html;
 use tokio::net::TcpListener;
@@ -120,7 +120,7 @@ like `onion_i2p_server`, need extra feature flags — see the example file).
 
 For development, generate a throwaway self-signed certificate:
 
-```rust,no_run
+```rust
 use tachyon_web::{Router, Server, get, tls};
 
 async fn hello() -> &'static str { "secure hello" }
@@ -147,35 +147,32 @@ For production, `serve_all_acme` handles the entire Let's Encrypt lifecycle —
 account registration, the HTTP-01 challenge flow, disk caching, and renewal
 30 days before expiry — with no separate tooling:
 
-```rust,no_run
+```rust
 use tachyon_web::{Router, Server, get};
 
 async fn hello() -> &'static str { "Hello, secure world!" }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    #[cfg(feature = "lets-encrypt")]
-    {
-        let app = Router::new().route("/", get(hello));
+    let app = Router::new().route("/", get(hello));
 
-        Server::new(app)
-            .serve_all_acme(
-                "0.0.0.0:443",                          // HTTPS / HTTP/2 / HTTP/3
-                "0.0.0.0:80",                           // HTTP redirect + ACME challenges
-                vec!["example.com".to_string()],        // domains (must resolve to this server)
-                "admin@example.com".to_string(),        // Let's Encrypt contact email
-                "/var/cache/tachyon/certs",             // persistent cert cache (survives restarts)
-                false,                                  // false = production LE, true = staging
-            )
-            .await?;
-    }
+    Server::new(app)
+        .serve_all_acme(
+            "0.0.0.0:443",                          // HTTPS / HTTP/2 / HTTP/3
+            "0.0.0.0:80",                           // HTTP redirect + ACME challenges
+            vec!["example.com".to_string()],        // domains (must resolve to this server)
+            "admin@example.com".to_string(),        // Let's Encrypt contact email
+            "/var/cache/tachyon/certs",             // persistent cert cache (survives restarts)
+            false,                                  // false = production LE, true = staging
+        )
+        .await?;
     Ok(())
 }
 ```
 
 ## WebSockets
 
-```rust,no_run
+```rust
 use tachyon_web::ws::{WebSocket, WebSocketUpgrade};
 use tachyon_web::http::Response;
 use tachyon_web::http::response::Body;
@@ -271,7 +268,7 @@ would be redundant.
 
 ## Minimum supported Rust version
 
-Rust **1.89**, edition 2024. Bumping the MSRV is not considered a breaking
+Rust **1.92**, edition 2024. Bumping the MSRV is not considered a breaking
 change while the crate is pre-1.0.
 
 ## Acknowledgements

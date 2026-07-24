@@ -76,8 +76,9 @@
 //! async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 //!     let app = Router::new().route("/", get(hello));
 //!
-//!     // Publishes the service, prints its `.b32.i2p` address once reachable, then blocks
-//!     // serving requests arriving over I2P streams.
+//!     // Publishes the service, prints its `.b32.i2p` address as soon as the destination is
+//!     // created (not necessarily reachable on the network yet), then blocks serving requests
+//!     // arriving over I2P streams.
 //!     Server::new(app).serve_i2p("my-eepsite").await?;
 //!     Ok(())
 //! }
@@ -321,7 +322,8 @@ where
     S: Clone + Send + Sync + 'static,
 {
     /// Publishes this router as an I2P eepsite and serves requests arriving over it, blocking
-    /// until the service stops.
+    /// indefinitely — the accept loop retries forever on error and has no graceful-stop
+    /// mechanism today; abort the surrounding task (e.g. via `JoinHandle::abort`) to end it.
     ///
     /// Starts a fresh [`I2pRouter`] and a persistent destination under
     /// `./.tachyon-i2p/<nickname>.keys` — plaintext only, no other configuration. For a custom
@@ -343,7 +345,9 @@ where
     }
 
     /// Publishes this router as an I2P eepsite according to `config`, starting a fresh
-    /// [`I2pRouter`], and serves requests arriving over it, blocking until the service stops.
+    /// [`I2pRouter`], and serves requests arriving over it, blocking indefinitely — the accept
+    /// loop retries forever on error and has no graceful-stop mechanism today; abort the
+    /// surrounding task (e.g. via `JoinHandle::abort`) to end it.
     ///
     /// **See the [module docs](crate::server::i2p) for why this feature does not honor
     /// `tachyon-web`'s `forbid(unsafe_code)` guarantee.**
@@ -367,7 +371,8 @@ where
     /// [`I2pRouter`] (only one may run per process — this is how a second eepsite, or a second
     /// destination used purely as an outbound client, shares the same router instead of hitting
     /// [`tachyon_i2p::I2pError::AlreadyRunning`]), and serves requests arriving over it, blocking
-    /// until the service stops.
+    /// indefinitely — the accept loop retries forever on error and has no graceful-stop
+    /// mechanism today; abort the surrounding task (e.g. via `JoinHandle::abort`) to end it.
     ///
     /// **See the [module docs](crate::server::i2p) for why this feature does not honor
     /// `tachyon-web`'s `forbid(unsafe_code)` guarantee.**
@@ -376,14 +381,16 @@ where
     /// server's crypto/TLS policy — see [`Server::tls_policy`].
     ///
     /// # Errors
-    /// Returns an error if the destination fails to load/create, or (when TLS is enabled) the
-    /// TLS configuration is invalid.
+    /// Returns an error if `nickname` contains path separators or `..` (it's used verbatim to
+    /// build the destination keys file path, as `<data_dir>/<nickname>.keys`), the destination
+    /// fails to load/create, or (when TLS is enabled) the TLS configuration is invalid.
     pub async fn serve_i2p_config_with_router(
         self,
         router: &I2pRouter,
         config: I2pConfig,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         crate::server::enforce_fips_compliance()?;
+        validate_nickname(&config.nickname)?;
 
         let keys_path = config.keys_path();
         let is_public = true;
@@ -463,6 +470,18 @@ where
     }
 }
 
+/// Rejects nicknames that could escape [`I2pConfig::data_dir`] when used to build the
+/// destination keys file path (`<data_dir>/<nickname>.keys`) — unlike the Tor `nickname`, which
+/// is validated as a typed `HsNickname` before any file I/O, I2P has no equivalent typed
+/// nickname to lean on, so it's checked directly here.
+fn validate_nickname(nickname: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if nickname.is_empty() || nickname.contains(['/', '\\']) || nickname == "." || nickname == ".."
+    {
+        return Err(format!("invalid I2P eepsite nickname {nickname:?}").into());
+    }
+    Ok(())
+}
+
 /// Handles a single accepted I2P stream when the `tls` feature is off: plaintext HTTP dispatch
 /// only, sharing the same [`serve_connection`] helper (and thus HTTP/1.1-vs-HTTP/2 negotiation
 /// logic) `tor.rs` uses.
@@ -515,7 +534,22 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::I2pConfig;
+    use super::{I2pConfig, validate_nickname};
+
+    #[test]
+    fn validate_nickname_accepts_a_normal_name() {
+        assert!(validate_nickname("my-eepsite").is_ok());
+    }
+
+    #[test]
+    fn validate_nickname_rejects_path_traversal() {
+        assert!(validate_nickname("..").is_err());
+        assert!(validate_nickname(".").is_err());
+        assert!(validate_nickname("").is_err());
+        assert!(validate_nickname("../../etc/passwd").is_err());
+        assert!(validate_nickname("a/b").is_err());
+        assert!(validate_nickname("a\\b").is_err());
+    }
 
     #[test]
     fn i2p_config_defaults_are_sensible() {

@@ -59,11 +59,16 @@ impl IntoResponse for Error {
                 .header("content-type", "text/plain; charset=utf-8")
                 .body(crate::http::response::Body::full(Bytes::from(message)))
                 .unwrap_or_else(|_| Response::new(crate::http::response::Body::empty())),
-            Self::Internal(msg) => Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .header("content-type", "text/plain; charset=utf-8")
-                .body(crate::http::response::Body::full(Bytes::from(msg)))
-                .unwrap_or_else(|_| Response::new(crate::http::response::Body::empty())),
+            Self::Internal(msg) => {
+                tracing::error!("internal error: {msg}");
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .header("content-type", "text/plain; charset=utf-8")
+                    .body(crate::http::response::Body::full(Bytes::from_static(
+                        b"Internal Server Error",
+                    )))
+                    .unwrap_or_else(|_| Response::new(crate::http::response::Body::empty()))
+            }
         }
     }
 }

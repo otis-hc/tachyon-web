@@ -476,6 +476,10 @@ fn decode_query_param(s: &str) -> std::borrow::Cow<'_, str> {
 /// - A single scalar: `Path<u32>` on a route with exactly one param.
 /// - A tuple: `Path<(String, u32)>`, deserialized positionally in route order.
 /// - A struct/map: `Path<MyStruct>`, deserialized by param name (the common case).
+///
+/// Routes with no path parameters (e.g. `/health`) never populate a params
+/// list, so `Path<()>` or any other zero-field extractor deserializes
+/// successfully against an empty parameter set on those routes.
 #[derive(Debug, Clone)]
 pub struct Path<T>(pub T);
 
@@ -725,14 +729,15 @@ where
         parts: &mut hyper::http::request::Parts,
         _state: &S,
     ) -> Result<Self, Self::Rejection> {
+        // Routes with no path parameters never insert a `PathParams`
+        // extension (see `CompiledRouter::handle_request`'s parameterless
+        // fast path), so a missing extension means "zero params" rather than
+        // an error — extractors like `Path<()>` must still succeed on those
+        // routes instead of getting a spurious 500.
         let params = parts
             .extensions
             .get::<PathParams>()
-            .map(|p| p.0.as_slice())
-            .ok_or_else(|| Error::Rejection {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message: "No path parameters found in request extensions".to_string(),
-            })?;
+            .map_or(&[][..], |p| p.0.as_slice());
 
         T::deserialize(PathDeserializer { params })
             .map(Path)
@@ -1547,9 +1552,12 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         let Form(payload) = Form::<FormPayload>::from_request(req, &()).await.unwrap();
-        assert_eq!(payload, FormPayload {
-            foo: "bar".to_string(),
-        });
+        assert_eq!(
+            payload,
+            FormPayload {
+                foo: "bar".to_string(),
+            }
+        );
     }
 
     #[cfg(feature = "query")]
@@ -1582,7 +1590,12 @@ mod tests {
         let RawQuery(q) = RawQuery::from_request_parts(&mut with_query, &()).unwrap();
         assert_eq!(q.as_deref(), Some("a=1&b=2"));
 
-        let mut without_query = Request::builder().uri("/path").body(()).unwrap().into_parts().0;
+        let mut without_query = Request::builder()
+            .uri("/path")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
         let RawQuery(q2) = RawQuery::from_request_parts(&mut without_query, &()).unwrap();
         assert!(q2.is_none());
     }
@@ -1726,7 +1739,7 @@ mod tests {
 
     struct IdentifierVisitor;
 
-    impl<'de> serde::de::Visitor<'de> for IdentifierVisitor {
+    impl serde::de::Visitor<'_> for IdentifierVisitor {
         type Value = String;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

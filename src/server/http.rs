@@ -106,7 +106,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error if FIPS compliance enforcement fails or the listener encounters an I/O error.
+    /// Returns an error if FIPS compliance enforcement fails. Per-connection I/O
+    /// errors (accept failures, handshake failures, etc.) are logged and do not
+    /// terminate the accept loop.
     pub async fn serve_http(self, listener: TcpListener) -> Result<(), std::io::Error> {
         crate::server::enforce_fips_compliance()?;
         let state = Arc::new(self);
@@ -219,7 +221,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error if FIPS compliance enforcement fails or the listener encounters an I/O error.
+    /// Returns an error if FIPS compliance enforcement fails. Per-connection I/O
+    /// errors (accept failures, handshake failures, etc.) are logged and do not
+    /// terminate the accept loop.
     #[cfg(feature = "tls")]
     pub async fn serve_https(
         self,
@@ -256,12 +260,22 @@ where
             let state = state.clone();
 
             let serve_fut = async move {
-                let Ok(Ok(tls_stream)) =
-                    tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream)).await
-                else {
-                    drop(permit);
-                    return;
-                };
+                let tls_stream =
+                    match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream))
+                        .await
+                    {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(e)) => {
+                            tracing::debug!("[https] TLS handshake error: {}", e);
+                            drop(permit);
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::debug!("[https] TLS handshake timed out");
+                            drop(permit);
+                            return;
+                        }
+                    };
 
                 // Inspect TLS connection ALPN before consuming the stream.
                 // Copy bytes out so the borrow ends before the move.
@@ -331,7 +345,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error if FIPS compliance enforcement fails or the listener encounters an I/O error.
+    /// Returns an error if FIPS compliance enforcement fails. Per-connection I/O
+    /// errors (accept failures, handshake failures, etc.) are logged and do not
+    /// terminate the accept loop.
     #[cfg(feature = "tls")]
     pub async fn serve_https_config(
         self,

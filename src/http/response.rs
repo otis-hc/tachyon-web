@@ -236,17 +236,32 @@ where
     T: Serialize,
 {
     fn into_response(self) -> Response<Body> {
-        let result = JSON_WRITE_BUF.with(|buf| {
-            let mut b = buf.borrow_mut();
-            b.clear();
-            let res = match serde_json::to_writer(&mut *b, &self.0) {
-                Ok(()) => Ok(Bytes::copy_from_slice(&b)),
-                Err(err) => Err(err),
-            };
-            if b.capacity() > 65536 {
-                b.shrink_to(1024);
+        // `try_borrow_mut` (rather than `borrow_mut`) so that a `Serialize` impl
+        // which re-enters this function on the same thread (e.g. by serializing a
+        // nested `Json<_>` internally) falls back to a fresh, non-shared buffer
+        // instead of panicking on an already-borrowed `RefCell` — a panic path the
+        // crate's `deny(clippy::panic/unwrap_used/expect_used)` lints can't catch
+        // since it originates inside `RefCell` itself, not an explicit unwrap.
+        #[allow(clippy::single_match_else)]
+        let result = JSON_WRITE_BUF.with(|buf| match buf.try_borrow_mut() {
+            Ok(mut b) => {
+                b.clear();
+                let res = match serde_json::to_writer(&mut *b, &self.0) {
+                    Ok(()) => Ok(Bytes::copy_from_slice(&b)),
+                    Err(err) => Err(err),
+                };
+                if b.capacity() > 65536 {
+                    b.shrink_to(1024);
+                }
+                res
             }
-            res
+            Err(_) => {
+                let mut b = Vec::with_capacity(1024);
+                match serde_json::to_writer(&mut b, &self.0) {
+                    Ok(()) => Ok(Bytes::from(b)),
+                    Err(err) => Err(err),
+                }
+            }
         });
 
         match result {
@@ -499,6 +514,13 @@ pub struct Redirect {
 
 impl Redirect {
     /// Create a `303 See Other` redirect to the given URI.
+    ///
+    /// If `uri` contains bytes that aren't valid in an HTTP header value (e.g. a
+    /// stray `\n` or `\r`), this crate's `deny(clippy::panic)` policy rules out
+    /// panicking the way Axum's equivalent does — instead the `Location` header
+    /// silently falls back to `/`. Validate/sanitize `uri` yourself if it's ever
+    /// built from user-controlled or templated data, since a silent fallback to
+    /// `/` is easy to miss.
     #[must_use]
     pub fn to(uri: &str) -> Self {
         Self {
@@ -508,6 +530,8 @@ impl Redirect {
     }
 
     /// Create a `307 Temporary Redirect` redirect to the given URI.
+    ///
+    /// See [`Redirect::to`]'s docs for the fallback behavior on an invalid `uri`.
     #[must_use]
     pub fn temporary(uri: &str) -> Self {
         Self {
@@ -517,6 +541,8 @@ impl Redirect {
     }
 
     /// Create a `308 Permanent Redirect` redirect to the given URI.
+    ///
+    /// See [`Redirect::to`]'s docs for the fallback behavior on an invalid `uri`.
     #[must_use]
     pub fn permanent(uri: &str) -> Self {
         Self {
@@ -708,11 +734,7 @@ mod tests {
 
     #[test]
     fn append_headers_rejects_an_invalid_header_value() {
-        let resp = (
-            AppendHeaders([("x-ok-name", "bad\nvalue")]),
-            "body",
-        )
-            .into_response();
+        let resp = (AppendHeaders([("x-ok-name", "bad\nvalue")]), "body").into_response();
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
@@ -722,7 +744,7 @@ mod tests {
         // Drives the JSON writer buffer past 64 KiB so the post-serialize
         // `shrink_to(1024)` branch actually runs, not just the common case.
         let big = "x".repeat(80 * 1024);
-        let resp = Json(big.clone()).into_response();
+        let resp = Json(big).into_response();
         assert_eq!(resp.status(), StatusCode::OK);
 
         // A second, small payload on the same thread proves the buffer is still

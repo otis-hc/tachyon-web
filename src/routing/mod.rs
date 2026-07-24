@@ -216,15 +216,17 @@ where
 
     /// Returns the `Allow` header value listing all registered HTTP methods.
     ///
-    /// Builds the string with a single pre-sized allocation and avoids
+    /// Builds the string with a single pre-sized allocation (sized for the
+    /// worst case: all nine methods plus a synthesized `HEAD`) and avoids
     /// an intermediate `Vec` — called only on 405 responses.
     ///
     /// Matches Axum's format: comma-joined with no space, and — since a `GET`
-    /// handler transparently answers `HEAD` requests too (see
-    /// `handle_request`'s `is_head` fallback) — `HEAD` is listed whenever
-    /// `GET` is registered, even without an explicit `HEAD` handler.
+    /// handler transparently answers `HEAD` requests too when no explicit
+    /// `HEAD` handler is registered (see `handle_request`'s
+    /// `falls_back_to_get` logic) — `HEAD` is listed whenever `GET` is
+    /// registered, even without an explicit `HEAD` handler.
     fn allow_header(&self) -> String {
-        let mut out = String::with_capacity(48);
+        let mut out = String::with_capacity(56);
         let implicit_head = self.handlers[IDX_GET].is_some() && self.handlers[IDX_HEAD].is_none();
         for (i, name) in METHOD_NAMES.iter().enumerate() {
             if self.handlers[i].is_some() {
@@ -267,6 +269,15 @@ where
                 }
                 *mine = Some(handler);
             }
+        }
+        // `nest_prefix` isn't recomputed at `compile()` time (unlike
+        // `param_names`/`matched_path`), so a prefix carried by either side
+        // must survive the merge — otherwise a route registered via both
+        // `.nest()` and a plain `.route()` at the same final path would
+        // silently lose its prefix-stripping behavior depending on
+        // registration order.
+        if self.nest_prefix.is_none() {
+            self.nest_prefix = other.nest_prefix;
         }
         Ok(self)
     }
@@ -729,6 +740,11 @@ where
     }
 
     /// Serve an entire directory as static files — the simplest, Nginx-like API.
+    ///
+    /// Serves directly from disk on every request; it does not call
+    /// [`static_dir::ServeDir::preload`], so `CacheConfig::enabled`'s default of
+    /// `true` has no effect here. Use [`serve_dir`](Self::serve_dir) with a
+    /// manually-preloaded `ServeDir` if you want the in-memory RAM cache.
     ///
     /// Do not point `dir_path` at a directory that can ever contain files an
     /// untrusted user chose the bytes of (e.g. an upload folder mixed into the
@@ -1477,15 +1493,25 @@ where
         let method = req.method();
         let idx = method_index(method);
 
-        // HEAD falls back to GET handler — respond with empty body after GET runs.
+        // HEAD uses an explicit HEAD handler when registered; otherwise it
+        // falls back to the GET handler, with the body discarded afterwards.
         let is_head = *method == Method::HEAD;
-        let effective_idx = if is_head { Some(IDX_GET) } else { idx };
+        let falls_back_to_get =
+            is_head && method_router.handlers[IDX_HEAD].is_none() && idx == Some(IDX_HEAD);
+        let effective_idx = if falls_back_to_get {
+            Some(IDX_GET)
+        } else {
+            idx
+        };
 
         let handler = effective_idx.and_then(|i| method_router.handlers[i].as_ref());
 
         if let Some(h) = handler {
             let mut resp = h.call(req, self.state.clone()).await;
-            if is_head && effective_idx == Some(IDX_GET) {
+            // Per HTTP semantics, a HEAD response must never carry a body,
+            // regardless of whether it came from an explicit HEAD handler or
+            // the implicit GET fallback.
+            if is_head {
                 *resp.body_mut() = Body::empty();
             }
             resp
@@ -2177,22 +2203,31 @@ mod tests {
         async fn handle_trace() -> &'static str {
             "trace"
         }
-        async fn handle_head() -> &'static str {
-            "head-only"
+        async fn handle_head() -> Response<Body> {
+            Response::builder()
+                .header("x-handler", "head")
+                .body(Body::full(Bytes::from_static(b"head-only")))
+                .unwrap_or_else(|_| Response::new(Body::empty()))
         }
-        async fn handle_get_for_head() -> &'static str {
-            "get-for-head"
+        async fn handle_get_for_head() -> Response<Body> {
+            Response::builder()
+                .header("x-handler", "get")
+                .body(Body::full(Bytes::from_static(b"get-for-head")))
+                .unwrap_or_else(|_| Response::new(Body::empty()))
+        }
+        async fn handle_get_only() -> &'static str {
+            "get-only"
         }
 
         let app = Router::new()
             .route("/opts", options(handle_options))
             .route("/tracer", trace(handle_trace))
-            // HEAD requests always dispatch through the GET handler (see
-            // `CompiledRouter::handle_request`'s `is_head` fallback), so
-            // chaining `.get()` after the `head()` free function still
-            // exercises `head()` itself while giving the route something to
-            // actually answer a real HEAD request with.
+            // An explicit HEAD handler must take priority over the implicit
+            // GET fallback (see `CompiledRouter::handle_request`'s
+            // `falls_back_to_get` logic).
             .route("/headroute", head(handle_head).get(handle_get_for_head))
+            // No explicit HEAD handler here, so HEAD must still fall back to GET.
+            .route("/getonly", get(handle_get_only))
             .with_state::<()>(())
             .compile()
             .expect("compile");
@@ -2213,22 +2248,44 @@ mod tests {
             .to_bytes();
         assert_eq!(&body[..], b"trace");
 
+        // The explicit HEAD handler must be the one that actually runs.
         let resp = app.handle_request(make_req("HEAD", "/headroute")).await;
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-handler")
+                .map(hyper::header::HeaderValue::as_bytes),
+            Some(&b"head"[..])
+        );
         let body = http_body_util::BodyExt::collect(resp.into_body())
             .await
             .unwrap()
             .to_bytes();
         assert!(body.is_empty(), "HEAD responses must have an empty body");
 
-        // Confirm the underlying GET handler (not the HEAD-only one) is what
-        // actually answers HEAD, per this router's documented HEAD semantics.
+        // GET on the same route still goes to the GET handler.
         let get_resp = app.handle_request(make_req("GET", "/headroute")).await;
+        assert_eq!(
+            get_resp
+                .headers()
+                .get("x-handler")
+                .map(hyper::header::HeaderValue::as_bytes),
+            Some(&b"get"[..])
+        );
         let get_body = http_body_util::BodyExt::collect(get_resp.into_body())
             .await
             .unwrap()
             .to_bytes();
         assert_eq!(&get_body[..], b"get-for-head");
+
+        // No HEAD handler registered: HEAD must fall back to the GET handler.
+        let resp = app.handle_request(make_req("HEAD", "/getonly")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(body.is_empty(), "HEAD responses must have an empty body");
     }
 
     // ── into_make_service() (Axum API-parity no-op) ──────────────────────────────
@@ -2387,10 +2444,8 @@ mod tests {
     #[tokio::test]
     async fn test_nest_strips_prefix_preserves_query_string() {
         async fn echo_full(uri: hyper::Uri) -> String {
-            match uri.query() {
-                Some(q) => format!("{}?{q}", uri.path()),
-                None => uri.path().to_string(),
-            }
+            uri.query()
+                .map_or_else(|| uri.path().to_string(), |q| format!("{}?{q}", uri.path()))
         }
 
         let api = Router::new().route("/users/{id}", get(echo_full));
@@ -2416,10 +2471,8 @@ mod tests {
     #[tokio::test]
     async fn test_normalize_trailing_slash_preserves_query_string() {
         async fn echo_full(uri: hyper::Uri) -> String {
-            match uri.query() {
-                Some(q) => format!("{}?{q}", uri.path()),
-                None => uri.path().to_string(),
-            }
+            uri.query()
+                .map_or_else(|| uri.path().to_string(), |q| format!("{}?{q}", uri.path()))
         }
 
         let app = Router::new()

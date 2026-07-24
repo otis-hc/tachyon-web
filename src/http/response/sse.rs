@@ -297,7 +297,14 @@ where
             Body::stream(EventStreamBody {
                 stream: KeepAliveStream {
                     stream: self.stream,
-                    interval: tokio::time::interval(keep_alive.interval),
+                    // `tokio::time::interval`'s first tick always fires immediately —
+                    // start the clock one interval in the future instead, so the first
+                    // keep-alive ping only fires after the stream has actually been
+                    // idle for `keep_alive.interval`, matching the documented behavior.
+                    interval: tokio::time::interval_at(
+                        tokio::time::Instant::now() + keep_alive.interval,
+                        keep_alive.interval,
+                    ),
                     comment_event: keep_alive.event,
                 },
             })
@@ -420,5 +427,45 @@ mod tests {
         let frame = body.frame().await.unwrap().unwrap();
         let data = frame.into_data().unwrap();
         assert_eq!(&data[..], b": ping\n\n");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_keep_alive_does_not_ping_before_first_interval_elapses() {
+        use std::time::Duration;
+
+        struct NeverStream;
+        impl Stream for NeverStream {
+            type Item = Result<Event, Infallible>;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+
+        // Constructed directly (rather than through `Sse::into_response`) so this
+        // test exercises `KeepAliveStream::poll_next` itself without also routing
+        // through the `Body`/`EventStreamBody` wire-format layer.
+        let interval = Duration::from_secs(1);
+        let mut kas = std::pin::pin!(KeepAliveStream {
+            stream: NeverStream,
+            interval: tokio::time::interval_at(tokio::time::Instant::now() + interval, interval),
+            comment_event: Event::new().comment("ping"),
+        });
+
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        // Polling immediately (no time advanced) must not yield a ping — the
+        // stream hasn't been idle for a full interval yet. This regression-tests
+        // `tokio::time::interval`'s "first tick fires immediately" behavior,
+        // which previously leaked through as a spurious ping.
+        assert!(
+            kas.as_mut().poll_next(&mut cx).is_pending(),
+            "keep-alive must not fire before the configured interval elapses"
+        );
+
+        tokio::time::advance(interval).await;
+        assert!(
+            kas.as_mut().poll_next(&mut cx).is_ready(),
+            "keep-alive must fire once the interval has actually elapsed"
+        );
     }
 }

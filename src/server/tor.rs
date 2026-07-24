@@ -594,7 +594,13 @@ fn parse_nickname(nickname: &str) -> Result<HsNickname, Box<dyn std::error::Erro
 /// Awaits `service`'s status stream until it reports full reachability.
 async fn wait_until_reachable(service: &tor_hsservice::RunningOnionService) {
     let mut status_events = service.status_events();
-    while let Some(status) = status_events.next().await {
+    loop {
+        let Some(status) = status_events.next().await else {
+            tracing::warn!(
+                "[tor] onion service status stream ended before reporting full reachability"
+            );
+            return;
+        };
         if status.state().is_fully_reachable() {
             break;
         }
@@ -881,7 +887,7 @@ mod tests {
         assert!(matches!(config.tls, super::OnionTls::Custom(_)));
         // `OnionTls::Custom`'s `Debug` impl deliberately doesn't dump the whole
         // `rustls::ServerConfig` — just proves the variant is reachable and formats.
-        assert!(format!("{:?}", config).contains("nickname"));
+        assert!(format!("{config:?}").contains("nickname"));
     }
 
     #[test]

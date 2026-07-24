@@ -61,7 +61,10 @@ mod tests {
 
     #[test]
     fn no_peer_addr_is_the_unspecified_ipv4_wildcard() {
-        assert_eq!(NO_PEER_ADDR.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        assert_eq!(
+            NO_PEER_ADDR.ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        );
         assert_eq!(NO_PEER_ADDR.port(), 0);
     }
 
@@ -86,7 +89,10 @@ mod tests {
             .expect("write request");
 
         let mut buf = Vec::new();
-        client_io.read_to_end(&mut buf).await.expect("read response");
+        client_io
+            .read_to_end(&mut buf)
+            .await
+            .expect("read response");
         let response = String::from_utf8_lossy(&buf);
 
         assert!(response.contains("200"), "unexpected response: {response}");

@@ -56,6 +56,10 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default handshake timeout for TLS connections.
 #[cfg(feature = "tls")]
 pub(crate) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long [`Server::serve_all_acme`] waits for the first certificate to be
+/// cached or provisioned before starting the TLS listener regardless.
+#[cfg(feature = "lets-encrypt")]
+const FIRST_CERT_TIMEOUT: Duration = Duration::from_secs(30);
 
 thread_local! {
     pub(crate) static IS_LOCAL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -92,11 +96,17 @@ where
     let mut handles = Vec::new();
     let server = Arc::new(server);
     let serve_fn = Arc::new(serve_fn);
+    // Each worker thread reports whether it managed to bind its listener, so
+    // that a totally unbindable address (e.g. permission denied, or already
+    // in use on every core) produces a real `Err` instead of hanging forever
+    // on the `pending()` below with only a log line to show for it.
+    let (bind_tx, bind_rx) = std::sync::mpsc::channel::<Result<(), std::io::Error>>();
 
     for i in 0..cores {
         let server = server.clone();
         let serve_fn = serve_fn.clone();
         let core_id = core_ids.get(i).copied();
+        let bind_tx = bind_tx.clone();
         let handle = std::thread::Builder::new()
             .name(format!("tachyon-worker-{i}"))
             .stack_size(512 * 1024)
@@ -140,9 +150,13 @@ where
 
                     let listener_res = bind_reuseport(addr).and_then(TcpListener::from_std);
                     let listener = match listener_res {
-                        Ok(l) => l,
+                        Ok(l) => {
+                            let _ = bind_tx.send(Ok(()));
+                            l
+                        }
                         Err(e) => {
                             tracing::error!("Worker bind error: {e}");
+                            let _ = bind_tx.send(Err(e));
                             return;
                         }
                     };
@@ -159,6 +173,28 @@ where
                 });
             })?;
         handles.push(handle);
+    }
+    drop(bind_tx);
+
+    // Wait for every worker to report its bind outcome. If none of them
+    // managed to bind, surface that as a real error instead of hanging on
+    // `pending()` forever with nothing but a log line to show for it.
+    let bind_results = tokio::task::spawn_blocking(move || bind_rx.iter().collect::<Vec<_>>())
+        .await
+        .unwrap_or_default();
+    let bound = bind_results.iter().filter(|r| r.is_ok()).count();
+    if bound == 0 {
+        return Err(bind_results
+            .into_iter()
+            .find_map(std::result::Result::err)
+            .unwrap_or_else(|| {
+                std::io::Error::other("all worker threads failed to bind their listener")
+            }));
+    }
+    if bound < cores {
+        tracing::warn!(
+            "Only {bound}/{cores} worker threads bound successfully; running in a degraded state"
+        );
     }
 
     let _ = handles;
@@ -202,6 +238,17 @@ pub struct Server<S> {
     /// `max_connections × number of cores`, not a single global cap. Size this
     /// accordingly if you're relying on it for downstream resource planning (e.g.
     /// a connection-pooled database sized to the server's max concurrency).
+    ///
+    /// This per-core sharding applies to [`serve_http`] and [`serve_https`]
+    /// (and anything built on them, like [`serve_all_acme`]). HTTP/3
+    /// ([`serve_h3`]) runs a single QUIC endpoint with its own connection
+    /// semaphore, not sharded across the worker pool — for H3 traffic the
+    /// effective ceiling is `max_connections` alone.
+    ///
+    /// [`serve_http`]: Server::serve_http
+    /// [`serve_https`]: Server::serve_https
+    /// [`serve_all_acme`]: Server::serve_all_acme
+    /// [`serve_h3`]: Server::serve_h3
     ///
     /// Default: 25,600 — matching `actix-server`'s own per-worker
     /// `max_concurrent_connections`.
@@ -530,7 +577,9 @@ where
     /// 3. Binds an HTTP listener on `cleartext_addr` that:
     ///    - Serves ACME HTTP-01 challenge responses (required for cert issuance).
     ///    - Redirects all other requests to HTTPS with `308 Permanent Redirect`.
-    /// 4. Once the first certificate is ready, starts the TLS listener.
+    /// 4. Waits (up to 30s) for the first certificate to be cached or
+    ///    provisioned, then starts the TLS listener regardless of whether
+    ///    that wait timed out.
     /// 5. Optionally starts HTTP/3 QUIC listener (if the `http3` feature is enabled).
     ///
     /// # Arguments
@@ -598,6 +647,27 @@ where
 
         // Start the background renewal loop before attempting to serve.
         acme.start();
+
+        // Give the renewal loop a bounded window to load a cached cert or
+        // provision a fresh one before the TLS listener starts accepting —
+        // otherwise every connection that lands before the first cert is
+        // ready fails its handshake. If provisioning is still in flight after
+        // the timeout (e.g. a slow ACME order), proceed anyway rather than
+        // hang startup forever; those early connections will fail until the
+        // cert lands, same as today, but the common case (cached or
+        // fast-issued cert) now actually gets served from the start.
+        let wait_start = tokio::time::Instant::now();
+        while !resolver.has_certificate() {
+            if wait_start.elapsed() >= FIRST_CERT_TIMEOUT {
+                tracing::warn!(
+                    "[acme] No certificate ready after {:?}; starting TLS listener anyway — \
+                     connections will fail until provisioning completes",
+                    FIRST_CERT_TIMEOUT
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
 
         // Build the TLS config backed by the ACME hot-swap resolver, sharing the same
         // crypto/TLS policy as the onion/i2p listeners (see `Server::tls_policy`).
@@ -1126,6 +1196,7 @@ mod tests {
     /// list is feature-gated) — this proves it actually copies every field rather than
     /// silently dropping one when a new field is added.
     #[test]
+    #[allow(clippy::redundant_clone)] // the point of this test is exercising `Clone` itself.
     fn clone_preserves_body_size_and_max_connections() {
         let server = Server::new(Router::new())
             .max_body_size(4096)
@@ -1137,9 +1208,10 @@ mod tests {
 
     #[cfg(feature = "tls")]
     #[test]
+    #[allow(clippy::redundant_clone)] // the point of this test is exercising `Clone` itself.
     fn clone_preserves_tls_policy() {
-        let server = Server::new(Router::new())
-            .tls_policy(crate::tls::TlsPolicy::hardened().tls13_only());
+        let server =
+            Server::new(Router::new()).tls_policy(crate::tls::TlsPolicy::hardened().tls13_only());
         assert!(server.tls_policy.is_some());
         let cloned = server.clone();
         assert!(cloned.tls_policy.is_some());
@@ -1207,12 +1279,9 @@ mod tests {
     async fn rustls_config_from_pem_builds_from_a_valid_self_signed_cert() {
         let cert = crate::tls::generate_self_signed_cert(vec!["localhost".to_string()])
             .expect("generate self-signed cert");
-        let config = RustlsConfig::from_pem(
-            cert.cert_pem.into_bytes(),
-            cert.key_pem.into_bytes(),
-        )
-        .await
-        .expect("build config from valid PEM");
+        let config = RustlsConfig::from_pem(cert.cert_pem.into_bytes(), cert.key_pem.into_bytes())
+            .await
+            .expect("build config from valid PEM");
         assert!(!config.server_config.alpn_protocols.is_empty());
     }
 
