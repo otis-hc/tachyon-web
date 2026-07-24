@@ -2,7 +2,7 @@
 name = "tachyon-i2p"
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.92"
 authors = ["Hacer"]
 readme = "README.md"
 license = "MIT OR Apache-2.0"

@@ -25,9 +25,9 @@ hyper-util = { version = "0.1", default-features = false, features = ["tokio", "
 http-body-util = "0.1"
 
 # QUIC & HTTP/3
-s2n-quic = { version = "1", default-features = false, features = ["provider-tls-rustls"], optional = true }
+s2n-quic = { version = "1.84", default-features = false, features = ["provider-tls-rustls"], optional = true }
 h3 = { version = "0.0.8", optional = true }
-s2n-quic-h3 = { version = "0.1", optional = true }
+s2n-quic-h3 = { version = "0.2", optional = true }
 
 # TLS & Cryptography
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"], optional = true }
@@ -53,12 +53,14 @@ rustc-hash = "2"
 
 # Optional Tower interop (see the `tower` feature) — not used on the native hot path.
 tower = { version = "0.5", default-features = false, features = ["util"], optional = true }
+
 # Optional WebSocket support (see the `ws` feature).
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
-# Optional Server-Sent Events support (see the `sse` feature) — just the `Stream`
-# trait definition, not the much heavier `futures`/`futures-util` combinator crates.
+
+# Optional Server-Sent Events support (see the `sse` feature).
 futures-core = { version = "0.3", default-features = false, optional = true }
+
 # Optional native .onion hidden-service support (see the `tor` feature).
 arti-client = { version = "0.44", default-features = false, features = ["tokio", "rustls", "onion-service-service", "onion-service-client", "vanguards", "static-sqlite"], optional = true }
 tor-hsservice = { version = "0.44", default-features = false, optional = true }
@@ -68,6 +70,7 @@ safelog = { version = "0.9", default-features = false, optional = true }
 tor-rtcompat = { version = "0.44", default-features = false, features = ["tokio"], optional = true }
 tor-guardmgr = { version = "0.44", default-features = false, features = ["vanguards"], optional = true }
 tor-config = { version = "0.44", default-features = false, optional = true }
+
 # Optional native .i2p eepsite support (see the `i2p` feature).
 tachyon-i2p = { version = "0.0.1", optional = true, default-features = false }
 
@@ -100,7 +103,10 @@ query = []
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:aws-lc-rs", "dep:rustls-pemfile"]
 cert-gen = ["dep:rcgen", "tls"]
 http3 = ["dep:s2n-quic", "dep:h3", "dep:s2n-quic-h3", "tls"]
-fips = ["aws-lc-rs?/fips", "rustls?/fips", "instant-acme?/fips", "rcgen?/fips", "tachyon-i2p?/fips"]
+fips = [
+    "aws-lc-rs?/fips", "rustls?/fips", "instant-acme?/fips", "rcgen?/fips", 
+    "tachyon-i2p?/fips", "s2n-quic-h3?/fips", "s2n-quic?/provider-tls-fips",
+]
 lets-encrypt = ["dep:instant-acme", "dep:webpki", "dep:serde_json", "tls", "cert-gen"]
 tower = ["dep:tower"]
 sse = ["dep:futures-core", "dep:serde_json"]
