@@ -11,6 +11,7 @@
 //! Per-suite feature gates mirror what each file previously declared with
 //! `#![cfg(feature = "...")]`.
 
+#[cfg(feature = "cookies")]
 mod advanced_tests;
 mod e2e_tests;
 mod integration_tests;

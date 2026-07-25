@@ -765,15 +765,14 @@ mod extractor_unit {
     }
 
     #[tokio::test]
-    async fn path_extractor_missing_returns_500() {
-        // No PathParams in extensions → should 500
+    async fn path_extractor_missing_returns_400() {
         let req = Request::builder()
             .uri("/user/1")
             .body(Body::empty())
             .unwrap();
         let result = Path::<UserParams>::from_request(req, &()).await;
         let resp = tachyon_web::IntoResponse::into_response(result.unwrap_err());
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

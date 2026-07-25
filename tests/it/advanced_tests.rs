@@ -31,14 +31,14 @@ struct SubmitData {
 }
 
 // 1. Cookies Test
-async fn handle_cookies(mut cookies: Cookies) -> (Cookies, Html<String>) {
+async fn handle_cookies(cookies: Cookies) -> (Cookies, Html<String>) {
     let visited = if let Some(cookie) = cookies.get("visited") {
         cookie.value().to_string()
     } else {
         "no".to_string()
     };
 
-    cookies.add(Cookie::new("visited", "yes"));
+    let cookies = cookies.add(Cookie::new("visited", "yes"));
 
     (cookies, Html(format!("Visited before: {}", visited)))
 }

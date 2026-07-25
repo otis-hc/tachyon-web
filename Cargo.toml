@@ -6,7 +6,7 @@ rust-version = "1.92"
 authors = ["Hacer"]
 readme = "README.md"
 license = "MIT OR Apache-2.0"
-description = "Web framework"
+description = "A fast, Axum-compatible async web framework with native TLS, HTTP/3, Tor (.onion), and I2P (.i2p) support"
 repository = "https://tee-git.com/hacer-bark/tachyon-web"
 homepage = "https://tee-git.com/hacer-bark/tachyon-web"
 documentation = "https://docs.rs/tachyon-web"
@@ -47,7 +47,7 @@ bytes = "1"
 tracing = "0.1"
 matchit = "0.9"
 socket2 = { version = "0.6", features = ["all"] }
-cookie = { version = "0.18", features = ["percent-encode"] }
+cookie = { version = "0.18", features = ["percent-encode"], optional = true }
 core_affinity = "0.8"
 rustc-hash = "2"
 
@@ -85,14 +85,15 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [features]
 default = [
-    "json", "matched-path", "original-uri", 
-    "http1", "http2", "tower-log", "form", "query",
+    "json", "matched-path", "original-uri",
+    "http1", "http2", "tower-log", "form", "query", "cookies",
 ]
 
 # Axum-parity features
 http1 = ["hyper/http1", "hyper-util/http1"]
 http2 = ["hyper/http2", "hyper-util/http2"]
 json = ["dep:serde_json"]
+cookies = ["dep:cookie"]
 matched-path = []
 original-uri = []
 tower-log = ["tower?/log"]

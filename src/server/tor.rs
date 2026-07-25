@@ -499,6 +499,13 @@ where
         if let Some(host) = &onion_host {
             tracing::info!("[tor] onion service published at {host}");
         }
+        tracing::info!(
+            vanguards = config.vanguards,
+            tls = config.tls_enabled(),
+            "[tor] hardening posture: vanguards={}, tls={}",
+            if config.vanguards { "on" } else { "off" },
+            if config.tls_enabled() { "on" } else { "off" },
+        );
 
         wait_until_reachable(&service).await;
 
@@ -592,7 +599,7 @@ fn parse_nickname(nickname: &str) -> Result<HsNickname, Box<dyn std::error::Erro
 }
 
 /// Awaits `service`'s status stream until it reports full reachability. This tracks real Tor
-/// network activity (introduction points built, descriptor accepted by HsDirs) with no built-in
+/// network activity (introduction points built, descriptor accepted by `HsDirs`) with no built-in
 /// timeout, so it can legitimately take minutes on a slow or first-run bootstrap — every state
 /// transition is logged so that wait doesn't look hung.
 async fn wait_until_reachable(service: &tor_hsservice::RunningOnionService) {

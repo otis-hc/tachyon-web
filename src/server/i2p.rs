@@ -116,14 +116,14 @@
 //! [`tachyon_i2p::SigType::Eddsa25519`], the I2P network's own current default.
 //!
 //! [`I2pConfig::crypto_type`] is different: it controls which encryption algorithm(s) the
-//! destination's LeaseSet2 *advertises*, and applies on every run, not just first-time
-//! generation (the identity's own certificate is always plain ElGamal regardless — that's a
+//! destination's `LeaseSet2` *advertises*, and applies on every run, not just first-time
+//! generation (the identity's own certificate is always plain `ElGamal` regardless — that's a
 //! hard requirement of real I2P clients, not something this crate exposes a choice over). Not
-//! calling it at all (the default) already publishes a hybrid ElGamal + ECIES-X25519 set, plus
+//! calling it at all (the default) already publishes a hybrid `ElGamal` + ECIES-X25519 set, plus
 //! the post-quantum `ML-KEM-768` hybrid variant too if this was built against a
 //! post-quantum-capable crypto backend — maximizing both reachability and, when available,
 //! "harvest now, decrypt later" resistance, with no explicit opt-in needed. Call it only to
-//! *narrow* that down to one specific algorithm, e.g. for a smaller LeaseSet2 or to deliberately
+//! *narrow* that down to one specific algorithm, e.g. for a smaller `LeaseSet2` or to deliberately
 //! exclude the post-quantum component:
 //!
 //! ```rust,no_run
@@ -250,16 +250,16 @@ impl I2pConfig {
         self
     }
 
-    /// Overrides which encryption algorithm this destination's LeaseSet2 advertises as usable —
+    /// Overrides which encryption algorithm this destination's `LeaseSet2` advertises as usable —
     /// convenience for the common single-algorithm case; see
     /// [`encryption_types`](Self::encryption_types) (which this is built on) for the general
     /// case, including "prefer post-quantum but still accept classical" multi-algorithm setups.
     /// See [`tachyon_i2p::CryptoType`]'s own docs for the available options.
     ///
     /// Not calling this at all (the default) publishes libi2pd's own automatic hybrid set —
-    /// ElGamal + ECIES-X25519, plus ML-KEM-768+X25519 if this was built against a
+    /// `ElGamal` + ECIES-X25519, plus ML-KEM-768+X25519 if this was built against a
     /// post-quantum-capable crypto backend — which is what most callers want. Call this to
-    /// *narrow* that down to exactly one algorithm instead, e.g. for a smaller LeaseSet2 or to
+    /// *narrow* that down to exactly one algorithm instead, e.g. for a smaller `LeaseSet2` or to
     /// deliberately exclude the post-quantum component.
     #[must_use]
     pub fn crypto_type(mut self, crypto: CryptoType) -> Self {
@@ -267,14 +267,14 @@ impl I2pConfig {
         self
     }
 
-    /// Overrides which encryption algorithm(s) this destination's LeaseSet2 advertises as usable
+    /// Overrides which encryption algorithm(s) this destination's `LeaseSet2` advertises as usable
     /// — unlike [`signature_type`](Self::signature_type), this applies on *every* run, not just
-    /// first-time key generation (the identity's own certificate is always plain ElGamal
+    /// first-time key generation (the identity's own certificate is always plain `ElGamal`
     /// regardless of this setting, per real I2P clients' requirements — this only controls the
     /// destination's advertised encryption capability).
     ///
     /// Order matters: the **first** entry becomes the preferred type (published first in the
-    /// actual LeaseSet2, and what a peer that understands multiple of the listed types will
+    /// actual `LeaseSet2`, and what a peer that understands multiple of the listed types will
     /// choose), with every later entry a fallback for peers that don't recognize it — publishing
     /// something a given peer doesn't understand at all is harmless, not an error, since it
     /// simply skips entries it can't use and tries the next one. This is how to express "prefer

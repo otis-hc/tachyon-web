@@ -15,6 +15,7 @@ use crate::http::error::Error;
 use crate::http::response::Body;
 use bytes::Bytes;
 
+#[cfg(feature = "cookies")]
 use cookie::{Cookie, CookieJar};
 use hyper::header::HeaderMap;
 use hyper::{Method, StatusCode, Uri};
@@ -1061,12 +1062,14 @@ where
 }
 
 /// Extractor for reading and managing Cookies.
+#[cfg(feature = "cookies")]
 #[derive(Debug, Clone)]
 pub struct Cookies {
     /// The internal cookie jar
     pub jar: CookieJar,
 }
 
+#[cfg(feature = "cookies")]
 impl Cookies {
     /// Create a new empty Cookies jar.
     #[must_use]
@@ -1082,23 +1085,38 @@ impl Cookies {
         self.jar.get(name)
     }
 
-    /// Add a new cookie to the jar.
-    pub fn add(&mut self, cookie: Cookie<'static>) {
+    /// Adds `cookie` to the jar, returning `Self` for chaining — the request handler pattern is
+    /// `async fn handler(jar: Cookies) -> (Cookies, T) { (jar.add(...), body) }`, matching
+    /// `axum-extra`'s `CookieJar`. Returning the jar from a handler (anywhere in an
+    /// [`IntoResponseParts`](crate::http::response::IntoResponseParts) tuple) is what actually
+    /// applies it — only the cookies that changed (added or removed) are serialized into
+    /// `Set-Cookie` headers, via [`cookie::CookieJar::delta`], not the whole jar.
+    // Named to match `axum-extra`'s `CookieJar::add` exactly (the point of this method), not
+    // `std::ops::Add` — the two aren't actually confusable in practice (different arity/purpose).
+    #[allow(clippy::should_implement_trait)]
+    #[must_use]
+    pub fn add(mut self, cookie: Cookie<'static>) -> Self {
         self.jar.add(cookie);
+        self
     }
 
-    /// Remove a cookie from the jar.
-    pub fn remove(&mut self, cookie: Cookie<'static>) {
+    /// Removes `cookie` from the jar (queuing a `Set-Cookie` that expires it immediately once
+    /// this jar is returned from a handler), returning `Self` for chaining — see [`add`](Self::add).
+    #[must_use]
+    pub fn remove(mut self, cookie: Cookie<'static>) -> Self {
         self.jar.remove(cookie);
+        self
     }
 }
 
+#[cfg(feature = "cookies")]
 impl Default for Cookies {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "cookies")]
 impl<S> FromRequestParts<S> for Cookies {
     type Rejection = Infallible;
 
@@ -1305,6 +1323,7 @@ impl_from_request_via_parts!(RawQuery);
 impl_from_request_via_parts!(HeaderMap);
 impl_from_request_via_parts!(Method);
 impl_from_request_via_parts!(Uri);
+#[cfg(feature = "cookies")]
 impl_from_request_via_parts!(Cookies);
 impl_from_request_via_parts!(Host);
 #[cfg(feature = "original-uri")]
@@ -1444,13 +1463,13 @@ mod tests {
         assert_eq!(extracted_req.uri().path(), "/path");
     }
 
+    #[cfg(feature = "cookies")]
     #[test]
     fn test_cookies_remove() {
         use cookie::Cookie;
-        let mut cookies = Cookies::new();
-        cookies.add(Cookie::new("foo", "bar"));
+        let cookies = Cookies::new().add(Cookie::new("foo", "bar"));
         assert_eq!(cookies.get("foo").unwrap().value(), "bar");
-        cookies.remove(Cookie::new("foo", ""));
+        let cookies = cookies.remove(Cookie::new("foo", ""));
         assert!(cookies.get("foo").is_none());
     }
 
@@ -1600,6 +1619,7 @@ mod tests {
         assert!(q2.is_none());
     }
 
+    #[cfg(feature = "cookies")]
     #[test]
     fn test_cookies_default() {
         let cookies = Cookies::default();

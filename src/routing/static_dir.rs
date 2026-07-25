@@ -839,12 +839,9 @@ mod tests {
             StatusCode::NOT_FOUND
         );
 
-        // Safe path rejected
-        // Let's pass a path that traverses out, but bypasses basic check check if possible?
-        // Actually canonicalize will fail on nonexistent path, so we can't easily traverse out to a real file unless we target one.
-        // But canonicalize of "/etc/passwd" might succeed if it exists.
+        // Path traversal targeting a file that actually exists on disk (so
+        // canonicalization succeeds) must still be rejected.
         let sd_traversal = ServeDir::new(dir.path());
-        // Requesting a path that goes outside the directory structure
         let res = sd_traversal
             .handle_request("../../../../../../../../../etc/passwd")
             .await;

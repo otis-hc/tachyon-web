@@ -10,7 +10,7 @@
 //! Both services publish over the anonymity network they belong to, which takes real time.
 //! The i2p `on_ready` fires quickly (as soon as the local destination exists — not necessarily
 //! reachable yet). Tor's is slower and has no fixed upper bound: it only fires once the onion
-//! service's descriptor has actually been accepted by HsDirs on the live network, which is
+//! service's descriptor has actually been accepted by `HsDirs` on the live network, which is
 //! commonly tens of seconds but, especially on a first run with no cached consensus, can take
 //! several minutes. Run with `RUST_LOG=info` to watch that bootstrap progress (each Tor state
 //! transition is logged) instead of wondering whether it hung.
@@ -39,12 +39,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let app = Router::new().route("/", get(hello));
 
-    // Each `serve_*` call consumes its `Server` and blocks for the service's lifetime, so
-    // build one `Server` per transport (from a cheaply-cloned `Router`) and drive them
-    // concurrently on their own tasks.
-    let onion_server = Server::new(app.clone());
-    let i2p_server = Server::new(app);
-
     let onion_config = OnionConfig::new("tachyon-example")
         // Persist keys/state next to the example instead of Arti's default OS state dir,
         // so re-running this example keeps the same .onion address.
@@ -56,19 +50,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .data_dir("./.tachyon-i2p")
         .on_ready(|addr| println!("[i2p]  reachable at http://{addr}"));
 
-    let mut onion_task = tokio::spawn(onion_server.serve_onion(onion_config));
-    let mut i2p_task = tokio::spawn(i2p_server.serve_i2p_config(i2p_config));
-
-    tokio::select! {
-        result = &mut onion_task => {
-            i2p_task.abort();
-            result??;
-        }
-        result = &mut i2p_task => {
-            onion_task.abort();
-            result??;
-        }
-    }
+    // `MultiServer` owns the multi-transport boilerplate: one task per `.with_*` transport,
+    // driven concurrently, torn down together as soon as any one of them finishes.
+    Server::new(app)
+        .with_onion(onion_config)
+        .with_i2p(i2p_config)
+        .serve()
+        .await?;
 
     Ok(())
 }

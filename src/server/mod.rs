@@ -25,6 +25,32 @@
 //! [`serve_tor`]: Server::serve_tor
 //! [`serve_i2p`]: Server::serve_i2p
 //! [`CompiledRouter`]: crate::routing::CompiledRouter
+//!
+//! # Publishing over more than one transport at once
+//!
+//! Each `serve_*` method above consumes its `Server` and blocks for that one transport's
+//! lifetime — the right building block for a single-transport deployment. To publish the same
+//! app over **several** transports at once (e.g. clearnet HTTPS *and* a `.onion` mirror *and*
+//! a `.i2p` mirror, all from one process), prefer [`MultiServer`] over hand-rolling
+//! `tokio::spawn` + `tokio::select!` around the individual `serve_*` calls yourself — it owns
+//! exactly that boilerplate:
+//!
+//! ```rust,no_run
+//! # async fn example() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+//! use tachyon_web::{Router, Server, get};
+//!
+//! let app: Router = Router::new().route("/", get(|| async { "hi" }));
+//! let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
+//!
+//! Server::new(app)
+//!     .with_http(listener)
+//!     // .with_onion(onion_config)   // requires the `tor` feature
+//!     // .with_i2p(i2p_config)       // requires the `i2p` feature
+//!     .serve()
+//!     .await?;
+//! # Ok(())
+//! # }
+//! ```
 
 #[cfg(any(feature = "tor", feature = "i2p"))]
 pub(crate) mod conn;
@@ -33,8 +59,11 @@ mod h3;
 mod http;
 #[cfg(feature = "i2p")]
 pub mod i2p;
+mod multi;
 #[cfg(feature = "tor")]
 pub mod tor;
+
+pub use multi::MultiServer;
 
 use crate::routing::CompiledRouter;
 use std::future::Future;
@@ -63,6 +92,29 @@ const FIRST_CERT_TIMEOUT: Duration = Duration::from_secs(30);
 
 thread_local! {
     pub(crate) static IS_LOCAL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Samples a delay uniformly from `[min, max)` for [`Server::response_jitter`].
+///
+/// Not a CSPRNG — this only needs enough variance to blunt naive response-time
+/// correlation, not to resist an adversary who can influence the seed, so a
+/// `RandomState` hasher (itself seeded from the OS's own random source at
+/// construction) reseeded with the current time is sufficient without pulling in a
+/// dedicated `rand` dependency for one call site.
+pub(crate) fn jittered_delay(min: Duration, max: Duration) -> Duration {
+    use std::hash::{BuildHasher, Hasher};
+
+    if max <= min {
+        return min;
+    }
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    hasher.write_u128(now_nanos);
+    let span_nanos = max.checked_sub(min).unwrap_or(max).as_nanos().max(1);
+    let offset_nanos = (u128::from(hasher.finish()) % span_nanos).min(u128::from(u64::MAX));
+    min + Duration::from_nanos(u64::try_from(offset_nanos).unwrap_or(u64::MAX))
 }
 
 fn bind_reuseport(addr: std::net::SocketAddr) -> Result<std::net::TcpListener, std::io::Error> {
@@ -161,13 +213,7 @@ where
                         }
                     };
 
-                    let server_clone = Server {
-                        router: server.router.clone(),
-                        max_body_size: server.max_body_size,
-                        max_connections: server.max_connections,
-                        #[cfg(feature = "tls")]
-                        tls_policy: server.tls_policy.clone(),
-                    };
+                    let server_clone = (*server).clone();
 
                     let _ = serve_fn(server_clone, listener).await;
                 });
@@ -176,12 +222,11 @@ where
     }
     drop(bind_tx);
 
-    // Wait for every worker to report its bind outcome. If none of them
-    // managed to bind, surface that as a real error instead of hanging on
-    // `pending()` forever with nothing but a log line to show for it.
-    let bind_results = tokio::task::spawn_blocking(move || bind_rx.iter().collect::<Vec<_>>())
-        .await
-        .unwrap_or_default();
+    let bind_results = tokio::task::spawn_blocking(move || {
+        (0..cores).filter_map(|_| bind_rx.recv().ok()).collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
     let bound = bind_results.iter().filter(|r| r.is_ok()).count();
     if bound == 0 {
         return Err(bind_results
@@ -258,6 +303,9 @@ pub struct Server<S> {
     /// [`TlsPolicy::hardened`](crate::tls::TlsPolicy::hardened).
     #[cfg(feature = "tls")]
     pub(crate) tls_policy: Option<crate::tls::TlsPolicy>,
+    /// Random per-response delay range added before every response is returned — see
+    /// [`Server::response_jitter`]. `None` (the default) adds no delay.
+    pub(crate) response_jitter: Option<(Duration, Duration)>,
 }
 
 impl<S> Clone for Server<S>
@@ -271,6 +319,7 @@ where
             max_connections: self.max_connections,
             #[cfg(feature = "tls")]
             tls_policy: self.tls_policy.clone(),
+            response_jitter: self.response_jitter,
         }
     }
 }
@@ -287,9 +336,10 @@ impl Server<()> {
         Self {
             router: compiled,
             max_body_size: 2 * 1024 * 1024, // 2 MiB (matches Axum's `DefaultBodyLimit` default)
-            max_connections: 25_600, // matches actix-server's per-worker default (see field doc)
+            max_connections: 25_600,
             #[cfg(feature = "tls")]
             tls_policy: None,
+            response_jitter: None,
         }
     }
 }
@@ -322,6 +372,26 @@ where
     #[must_use]
     pub const fn max_connections(mut self, limit: usize) -> Self {
         self.max_connections = limit;
+        self
+    }
+
+    /// Adds a random delay, uniformly sampled from `[min, max)`, before every response this
+    /// `Server` returns — on every transport it serves (clearnet, `.onion`, `.i2p` alike, since
+    /// they all funnel through the same response path).
+    ///
+    /// Off by default. This exists to blunt naive **response-time correlation**: if you run the
+    /// same app on both clearnet and a `.onion`/`.i2p` mirror (e.g. via [`MultiServer`]), an
+    /// observer positioned to time both could otherwise try to match requests between them by
+    /// how long the handler took to respond. Jitter alone does not make correlation impossible —
+    /// it raises the number of samples an observer needs, nothing more — so treat it as one
+    /// layer among several (network-level timing is a much stronger signal than this addresses),
+    /// not a complete mitigation.
+    ///
+    /// `min == max` (or `max <= min`) always waits exactly `min` — use this for a fixed
+    /// per-response delay instead of a random range.
+    #[must_use]
+    pub const fn response_jitter(mut self, min: Duration, max: Duration) -> Self {
+        self.response_jitter = Some((min, max));
         self
     }
 
@@ -377,6 +447,54 @@ where
     ))]
     pub(crate) fn effective_tls_policy(&self) -> crate::tls::TlsPolicy {
         self.tls_policy.clone().unwrap_or_default()
+    }
+
+    /// Begins publishing this app over **multiple transports at once** — see
+    /// [`MultiServer`] and the [module docs](self#publishing-over-more-than-one-transport-at-once).
+    ///
+    /// Adds a plaintext clearnet HTTP transport bound to `listener`; chain more `.with_*` calls
+    /// (`.with_https`/`.with_h3`/`.with_onion`/`.with_i2p`) to add further transports, then
+    /// finish with `.serve().await`.
+    pub fn with_http(self, listener: TcpListener) -> MultiServer<S> {
+        MultiServer::new(self).with_http(listener)
+    }
+
+    /// Begins publishing this app over **multiple transports at once** — see
+    /// [`MultiServer`] and the [module docs](self#publishing-over-more-than-one-transport-at-once).
+    ///
+    /// Adds a clearnet HTTPS transport bound to `listener`, terminated with `config`. Requires
+    /// the `tls` feature.
+    #[cfg(feature = "tls")]
+    pub fn with_https(self, listener: TcpListener, config: rustls::ServerConfig) -> MultiServer<S> {
+        MultiServer::new(self).with_https(listener, config)
+    }
+
+    /// Begins publishing this app over **multiple transports at once** — see
+    /// [`MultiServer`] and the [module docs](self#publishing-over-more-than-one-transport-at-once).
+    ///
+    /// Adds an HTTP/3-over-QUIC transport. Requires the `http3` feature.
+    #[cfg(feature = "http3")]
+    pub fn with_h3(self, quic_server: s2n_quic::Server) -> MultiServer<S> {
+        MultiServer::new(self).with_h3(quic_server)
+    }
+
+    /// Begins publishing this app over **multiple transports at once** — see
+    /// [`MultiServer`] and the [module docs](self#publishing-over-more-than-one-transport-at-once).
+    ///
+    /// Adds a Tor `.onion` hidden-service transport. Requires the `tor` feature.
+    #[cfg(feature = "tor")]
+    pub fn with_onion(self, config: tor::OnionConfig) -> MultiServer<S> {
+        MultiServer::new(self).with_onion(config)
+    }
+
+    /// Begins publishing this app over **multiple transports at once** — see
+    /// [`MultiServer`] and the [module docs](self#publishing-over-more-than-one-transport-at-once).
+    ///
+    /// Adds an I2P `.b32.i2p` eepsite transport. Requires the `i2p` feature
+    /// ([⚠️ breaks `forbid(unsafe_code)`](i2p)).
+    #[cfg(feature = "i2p")]
+    pub fn with_i2p(self, config: i2p::I2pConfig) -> MultiServer<S> {
+        MultiServer::new(self).with_i2p(config)
     }
 
     /// Starts a pure plaintext HTTP server on a parsed `SocketAddr`.
@@ -506,13 +624,7 @@ where
             .with_io(tls_addr)?
             .start()?;
 
-        let server_h3 = Self {
-            router: self.router.clone(),
-            max_body_size: self.max_body_size,
-            max_connections: self.max_connections,
-            #[cfg(feature = "tls")]
-            tls_policy: self.tls_policy.clone(),
-        };
+        let server_h3 = self.clone();
         drop(tokio::spawn(async move {
             let _ = server_h3.serve_h3(quic_server).await;
         }));
@@ -714,12 +826,7 @@ where
                 .with_io(tls_addr)?
                 .start()?;
 
-            let server_h3 = Self {
-                router: self.router.clone(),
-                max_body_size: self.max_body_size,
-                max_connections: self.max_connections,
-                tls_policy: self.tls_policy.clone(),
-            };
+            let server_h3 = self.clone();
             drop(tokio::spawn(async move {
                 let _ = server_h3.serve_h3(quic_server).await;
             }));
@@ -849,12 +956,7 @@ where
                 .with_io(tls_addr)?
                 .start()?;
 
-            let server_h3 = Self {
-                router: self.router.clone(),
-                max_body_size: self.max_body_size,
-                max_connections: self.max_connections,
-                tls_policy: self.tls_policy.clone(),
-            };
+            let server_h3 = self.clone();
             drop(tokio::spawn(async move {
                 let _ = server_h3.serve_h3(quic_server).await;
             }));

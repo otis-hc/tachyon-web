@@ -172,11 +172,15 @@
 #![forbid(unsafe_code, elided_lifetimes_in_paths)]
 #![allow(clippy::multiple_crate_versions)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 #[cfg(not(any(feature = "http1", feature = "http2")))]
 compile_error!(
     "tachyon-web requires at least one of the \"http1\" or \"http2\" features to serve anything"
 );
 
+/// Opt-in response hardening for `.onion`/`.i2p` routes — see [`anonymity_guard`](anonymity::anonymity_guard).
+#[cfg(any(feature = "tor", feature = "i2p"))]
+pub mod anonymity;
 pub mod http;
 pub mod routing;
 pub mod server;
@@ -195,6 +199,8 @@ pub use http::response::{
     AppendHeaders, Html, IntoResponse, IntoResponseParts, Redirect, ResponseParts,
 };
 pub use routing::extract;
+#[cfg(feature = "cookies")]
+pub use routing::extract::Cookies;
 #[cfg(feature = "form")]
 pub use routing::extract::Form;
 #[cfg(feature = "json")]
@@ -204,8 +210,7 @@ pub use routing::extract::OriginalUri;
 #[cfg(feature = "query")]
 pub use routing::extract::Query;
 pub use routing::extract::{
-    ConnectInfo, Cookies, Extension, FromRef, FromRequest, FromRequestParts, Host, Path, RawQuery,
-    State,
+    ConnectInfo, Extension, FromRef, FromRequest, FromRequestParts, Host, Path, RawQuery, State,
 };
 pub use routing::handler::{BoxedFuture, BoxedHandler, Handler};
 pub use routing::middleware::{MiddlewarePosition, Next};
@@ -216,4 +221,4 @@ pub use routing::{
 };
 #[cfg(feature = "tls")]
 pub use server::{HttpsServer, RustlsConfig, bind_rustls};
-pub use server::{Server, serve};
+pub use server::{MultiServer, Server, serve};

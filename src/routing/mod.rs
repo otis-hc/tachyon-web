@@ -491,8 +491,6 @@ pub struct Router<S = ()> {
     state: Option<Arc<S>>,
     /// Opt-in trailing-slash normalization (see [`Router::normalize_trailing_slash`]).
     normalize_trailing_slash: bool,
-    #[cfg(feature = "ws")]
-    ws_allowed_origins: Option<Arc<[std::borrow::Cow<'static, str>]>>,
     /// Lazily populated the first time this exact `Router` is driven as a
     /// `tower::Service` (see the `impl Service<...> for Router<S>` below) —
     /// lets `Router` be used as a drop-in `tower::Service`/`.oneshot()`
@@ -590,8 +588,6 @@ where
             method_not_allowed_fallback: None,
             state: None,
             normalize_trailing_slash: false,
-            #[cfg(feature = "ws")]
-            ws_allowed_origins: None,
             #[cfg(feature = "tower")]
             compiled: None,
         }
@@ -618,34 +614,38 @@ where
         self
     }
 
-    /// Configure a single, app-wide `Origin` allow-list applied to **every**
-    /// [`crate::ws::WebSocketUpgrade`] handled by this router — closing
-    /// cross-site WebSocket hijacking (CSWSH) for the whole app in one call,
-    /// instead of relying on each handler remembering to call
-    /// [`WebSocketUpgrade::allowed_origins`](crate::ws::WebSocketUpgrade::allowed_origins)
-    /// individually (easy to forget on just one of several WS routes in a
-    /// larger app).
+    /// Opt out of search-engine indexing — appropriate default hardening for `.onion`/`.i2p`
+    /// deployments, where a crawlable mirror is itself an unintentional discovery/deanonymization
+    /// leak (some operators don't realize search engines index onion mirrors at all).
     ///
-    /// A route that calls `WebSocketUpgrade::allowed_origins(...)` itself
-    /// always overrides this app-wide default for that one route — this only
-    /// sets the fallback used by routes that don't configure their own.
+    /// Adds `X-Robots-Tag: noindex, nofollow` to every response from this router (routes and
+    /// fallback alike), and — unless the app already registers its own `/robots.txt` route —
+    /// serves a blanket `User-agent: *\nDisallow: /` there too.
     ///
-    /// Requests without a matching `Origin` header are rejected with `403
-    /// Forbidden`, matching `WebSocketUpgrade::allowed_origins`'s semantics.
-    /// Requires the `ws` feature.
-    #[cfg(feature = "ws")]
+    /// # Example
+    /// ```rust
+    /// use tachyon_web::{Router, get};
+    ///
+    /// let router: Router = Router::new()
+    ///     .route("/", get(|| async { "hi" }))
+    ///     .no_index();
+    /// ```
     #[must_use]
-    pub fn ws_allowed_origins<I>(mut self, origins: I) -> Self
-    where
-        I: IntoIterator,
-        I::Item: Into<std::borrow::Cow<'static, str>>,
-    {
-        self.ws_allowed_origins = Some(origins.into_iter().map(Into::into).collect());
-        #[cfg(feature = "tower")]
-        {
-            self.compiled = None;
+    pub fn no_index(mut self) -> Self {
+        if !self.routes.iter().any(|(path, _)| path == "/robots.txt") {
+            self = self.route(
+                "/robots.txt",
+                get(|| async { "User-agent: *\nDisallow: /\n" }),
+            );
         }
-        self
+        self.hoop(|req: Request<Body>, next: middleware::Next<S>| async move {
+            let mut resp = next.run(req).await;
+            let _ = resp.headers_mut().insert(
+                hyper::header::HeaderName::from_static("x-robots-tag"),
+                hyper::header::HeaderValue::from_static("noindex, nofollow"),
+            );
+            resp
+        })
     }
 
     /// Set the application state for this router, transitioning it to
@@ -684,8 +684,6 @@ where
             method_not_allowed_fallback: new_method_not_allowed_fallback,
             state: None,
             normalize_trailing_slash: self.normalize_trailing_slash,
-            #[cfg(feature = "ws")]
-            ws_allowed_origins: self.ws_allowed_origins,
             #[cfg(feature = "tower")]
             compiled: None,
         }
@@ -1210,8 +1208,6 @@ where
             method_not_allowed_fallback: self.method_not_allowed_fallback,
             state,
             normalize_trailing_slash: self.normalize_trailing_slash,
-            #[cfg(feature = "ws")]
-            ws_allowed_origins: self.ws_allowed_origins,
         })
     }
 }
@@ -1269,8 +1265,6 @@ pub struct CompiledRouter<S> {
     method_not_allowed_fallback: Option<BoxedHandler<S>>,
     state: Arc<S>,
     normalize_trailing_slash: bool,
-    #[cfg(feature = "ws")]
-    ws_allowed_origins: Option<Arc<[std::borrow::Cow<'static, str>]>>,
 }
 
 impl<S> std::fmt::Debug for CompiledRouter<S> {
@@ -1420,13 +1414,6 @@ where
 
         if self.normalize_trailing_slash {
             strip_trailing_slash(&mut req);
-        }
-
-        #[cfg(feature = "ws")]
-        if let Some(origins) = &self.ws_allowed_origins {
-            let _ = req
-                .extensions_mut()
-                .insert(crate::ws::WsAllowedOrigins(origins.clone()));
         }
 
         let path = req.uri().path();
@@ -2122,46 +2109,6 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[cfg(feature = "ws")]
-    #[tokio::test]
-    async fn test_ws_allowed_origins_is_threaded_into_request_extensions() {
-        use crate::routing::extract::Extension;
-        use crate::ws::WsAllowedOrigins;
-
-        async fn reads_ws_policy(Extension(policy): Extension<WsAllowedOrigins>) -> &'static str {
-            if policy.0.iter().any(|o| o == "https://example.com") {
-                "has-policy"
-            } else {
-                "wrong-policy"
-            }
-        }
-
-        let with_policy = Router::new()
-            .route("/ws", get(reads_ws_policy))
-            .ws_allowed_origins(["https://example.com"])
-            .with_state::<()>(())
-            .compile()
-            .expect("compile");
-        let resp = with_policy.handle_request(make_req("GET", "/ws")).await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = http_body_util::BodyExt::collect(resp.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        assert_eq!(&body[..], b"has-policy");
-
-        // Without configuring `ws_allowed_origins`, no `WsAllowedOrigins` extension
-        // is inserted at all, so the same handler's `Extension` extractor rejects
-        // with 500 — proof the extension is genuinely absent, not just empty.
-        let without_policy = Router::new()
-            .route("/ws", get(reads_ws_policy))
-            .with_state::<()>(())
-            .compile()
-            .expect("compile");
-        let resp = without_policy.handle_request(make_req("GET", "/ws")).await;
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
     // ── MethodRouter::hoop() (single-middleware shorthand) ──────────────────────
 
     #[tokio::test]
@@ -2429,8 +2376,6 @@ mod tests {
             method_not_allowed_fallback: None,
             state: None,
             normalize_trailing_slash: false,
-            #[cfg(feature = "ws")]
-            ws_allowed_origins: None,
             #[cfg(feature = "tower")]
             compiled: None,
         };

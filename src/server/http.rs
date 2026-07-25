@@ -5,7 +5,7 @@ use crate::server::{IS_LOCAL_WORKER, REQUEST_TIMEOUT, Server};
 use bytes::Bytes;
 use hyper::body::{Body as HyperBody, Frame, SizeHint};
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response};
+use hyper::{Request, Response};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -370,21 +370,10 @@ where
 {
     let (parts, incoming_body) = req.into_parts();
 
-    // The body is *not* buffered here. It's handed to the router as a live stream
-    // (`Body::Stream`) and only collected into memory when — and if — a handler's
-    // extractor actually asks for it (`Bytes`, `String`, `Json`, `Form` all collect
-    // lazily via `Body::collect_bytes`, enforcing `max_body_size` at that point via
-    // the `MaxBodySize` extension below). Handlers that only need `Path`/`Query`/
-    // `State`/headers never pay for buffering a body they never touch, and handlers
-    // that want true streaming can extract `BodyStream` or `Request<Body>` directly.
-    let body = if parts.method == Method::GET || parts.method == Method::HEAD {
-        Body::empty()
-    } else {
-        Body::stream(DeadlineBody {
-            inner: incoming_body,
-            deadline: tokio::time::sleep(REQUEST_TIMEOUT),
-        })
-    };
+    let body = Body::stream(DeadlineBody {
+        inner: incoming_body,
+        deadline: tokio::time::sleep(REQUEST_TIMEOUT),
+    });
 
     let mut rebuild_req = Request::from_parts(parts, body);
     #[cfg(feature = "original-uri")]
@@ -402,5 +391,10 @@ where
         .insert(crate::routing::extract::MaxBodySize(state.max_body_size));
 
     let resp = state.router.handle_request(rebuild_req).await;
+
+    if let Some((min, max)) = state.response_jitter {
+        tokio::time::sleep(crate::server::jittered_delay(min, max)).await;
+    }
+
     Ok(resp)
 }

@@ -417,6 +417,7 @@ where
     }
 }
 
+#[cfg(feature = "cookies")]
 impl IntoResponseParts for crate::routing::extract::Cookies {
     type Error = std::convert::Infallible;
 

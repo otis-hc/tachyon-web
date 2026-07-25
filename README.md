@@ -76,10 +76,6 @@ rather than assembled from five separate crates.
   HTTP/2 (cleartext or over TLS), and HTTP/3 (QUIC) are handled by the same
   `Router` and the same handlers; you choose which protocols to serve at the
   `Server` call site, not at the routing layer.
-- **Security features built in, not bolted on.** Path-traversal and
-  symlink-escape hardening in the static file server, and an opt-in
-  cross-site WebSocket hijacking (CSWSH) guard you can enable once for the
-  whole app.
 - **Native `.onion` and `.i2p` support, no sidecar processes.** Publish the
   same `Router` directly as a Tor v3 hidden service (`Server::serve_onion`,
   built on pure-Rust `arti-client`/`tor-hsservice` — no external `tor` daemon)
@@ -193,20 +189,13 @@ async fn handle_socket(mut socket: WebSocket) {
 let _app: Router<()> = Router::new().route("/ws", get(handler));
 ```
 
-Requires the `ws` feature. For endpoints authenticated via cookies/session
-state, close cross-site WebSocket hijacking (CSWSH) with an `Origin`
-allow-list — set once for every WebSocket route via
-`Router::ws_allowed_origins(...)`, or per-route via
-`WebSocketUpgrade::allowed_origins(...)`.
+Requires the `ws` feature.
 
 ## Feature flags
 
 Every flag below is real and load-bearing — it's either compiled into a
 default build right now, or it gates actual code and dependencies that
-disappear when it's off. (An earlier draft of this list carried a couple of
-Axum-named flags — `tokio`, `tracing` — that didn't gate anything in Tachyon;
-we cut them rather than ship a feature flag that's decoration. If a flag is
-listed, flipping it does something.)
+disappear when it's off. If a flag is listed, flipping it does something.
 
 Where a capability also exists in Axum, we kept Axum's own flag name and
 default so porting a `Cargo.toml` over is a non-event:
@@ -220,6 +209,7 @@ default so porting a `Cargo.toml` over is a non-event:
 | `original-uri` | ✅ | Enables capturing of every request's original URI and the `OriginalUri` extractor |
 | `form` | ✅ | Enables the `Form` extractor |
 | `query` | ✅ | Enables the `Query` extractor |
+| `cookies` | ✅ | Enables request `Cookie` parsing and the `Cookies` extractor/`IntoResponseParts` jar (matching `axum-extra`'s `CookieJar`), and the `cookie` dependency it needs |
 | `tower-log` | ✅ | Enables `tower`'s own `log` feature — only has an effect together with the `tower` feature below |
 | `ws` |  | WebSocket support (RFC 6455) |
 
