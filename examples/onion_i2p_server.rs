@@ -7,10 +7,13 @@
 //! cargo run --example onion_i2p_server --features tor,i2p
 //! ```
 //!
-//! Both services publish over the anonymity network they belong to, which takes real
-//! time — expect anywhere from several seconds to a couple of minutes before either
-//! address becomes reachable. Watch the logs (`RUST_LOG=info cargo run ...`) or the
-//! `on_ready` callbacks below for the moment each address is live.
+//! Both services publish over the anonymity network they belong to, which takes real time.
+//! The i2p `on_ready` fires quickly (as soon as the local destination exists — not necessarily
+//! reachable yet). Tor's is slower and has no fixed upper bound: it only fires once the onion
+//! service's descriptor has actually been accepted by HsDirs on the live network, which is
+//! commonly tens of seconds but, especially on a first run with no cached consensus, can take
+//! several minutes. Run with `RUST_LOG=info` to watch that bootstrap progress (each Tor state
+//! transition is logged) instead of wondering whether it hung.
 //!
 //! Keys/state persist across restarts as long as you reuse the same nickname and
 //! directories: the onion service keeps its `.onion` address, and the eepsite keeps its
@@ -32,6 +35,8 @@ async fn hello() -> &'static str {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    tracing_subscriber::fmt::init();
+
     let app = Router::new().route("/", get(hello));
 
     // Each `serve_*` call consumes its `Server` and blocks for the service's lifetime, so
@@ -45,18 +50,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // so re-running this example keeps the same .onion address.
         .state_dir("./.tachyon-tor/state")
         .cache_dir("./.tachyon-tor/cache")
-        .on_ready(|addr| println!("[tor]  reachable at https://{addr}"));
+        .on_ready(|addr| println!("[tor]  reachable at http://{addr}"));
 
     let i2p_config = I2pConfig::new("tachyon-example")
         .data_dir("./.tachyon-i2p")
         .on_ready(|addr| println!("[i2p]  reachable at http://{addr}"));
 
-    let onion_task = tokio::spawn(onion_server.serve_onion(onion_config));
-    let i2p_task = tokio::spawn(i2p_server.serve_i2p_config(i2p_config));
+    let mut onion_task = tokio::spawn(onion_server.serve_onion(onion_config));
+    let mut i2p_task = tokio::spawn(i2p_server.serve_i2p_config(i2p_config));
 
-    let (onion_result, i2p_result) = tokio::join!(onion_task, i2p_task);
-    onion_result??;
-    i2p_result??;
+    tokio::select! {
+        result = &mut onion_task => {
+            i2p_task.abort();
+            result??;
+        }
+        result = &mut i2p_task => {
+            onion_task.abort();
+            result??;
+        }
+    }
 
     Ok(())
 }

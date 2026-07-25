@@ -108,16 +108,23 @@
 //! Reusing the same `nickname` (and data directory) across restarts keeps the same `.b32.i2p`
 //! address — the destination's keys file is created on first run and reused after that.
 //!
-//! # Choosing the identity's signature/encryption algorithms
+//! # Choosing the identity's signature algorithm, and the destination's encryption capability
 //!
-//! [`I2pConfig::signature_type`]/[`I2pConfig::crypto_type`] control which algorithms are used
-//! **the first time** a destination's keys are generated (irrelevant once a keys file already
-//! exists — an existing destination keeps whatever it was originally created with). The defaults
-//! ([`tachyon_i2p::SigType::Eddsa25519`], [`tachyon_i2p::CryptoType::EciesX25519`]) match the I2P
-//! network's own current defaults, maximizing reachability; the post-quantum `ML-KEM` hybrid
-//! [`CryptoType`](tachyon_i2p::CryptoType) variants trade some of that reachability (a peer
-//! running an older I2P implementation may not understand them yet) for the strongest available
-//! confidentiality:
+//! [`I2pConfig::signature_type`] controls the identity's signature algorithm, used **the first
+//! time** a destination's keys are generated (irrelevant once a keys file already exists — an
+//! existing destination keeps whatever it was originally created with); it defaults to
+//! [`tachyon_i2p::SigType::Eddsa25519`], the I2P network's own current default.
+//!
+//! [`I2pConfig::crypto_type`] is different: it controls which encryption algorithm(s) the
+//! destination's LeaseSet2 *advertises*, and applies on every run, not just first-time
+//! generation (the identity's own certificate is always plain ElGamal regardless — that's a
+//! hard requirement of real I2P clients, not something this crate exposes a choice over). Not
+//! calling it at all (the default) already publishes a hybrid ElGamal + ECIES-X25519 set, plus
+//! the post-quantum `ML-KEM-768` hybrid variant too if this was built against a
+//! post-quantum-capable crypto backend — maximizing both reachability and, when available,
+//! "harvest now, decrypt later" resistance, with no explicit opt-in needed. Call it only to
+//! *narrow* that down to one specific algorithm, e.g. for a smaller LeaseSet2 or to deliberately
+//! exclude the post-quantum component:
 //!
 //! ```rust,no_run
 //! use tachyon_web::server::i2p::I2pConfig;
@@ -125,7 +132,7 @@
 //!
 //! let config = I2pConfig::new("my-eepsite")
 //!     .signature_type(SigType::Eddsa25519)
-//!     .crypto_type(CryptoType::EciesMlkem768X25519);
+//!     .crypto_type(CryptoType::EciesX25519); // classical-only, no ML-KEM component
 //! ```
 
 use crate::server::Server;
@@ -179,7 +186,7 @@ pub struct I2pConfig {
     nickname: String,
     data_dir: Option<PathBuf>,
     sig_type: SigType,
-    crypto_type: CryptoType,
+    encryption_types: Vec<CryptoType>,
     tls: I2pTls,
     on_ready: Option<OnReadyHook>,
 }
@@ -190,7 +197,7 @@ impl std::fmt::Debug for I2pConfig {
             .field("nickname", &self.nickname)
             .field("data_dir", &self.data_dir)
             .field("sig_type", &self.sig_type)
-            .field("crypto_type", &self.crypto_type)
+            .field("encryption_types", &self.encryption_types)
             .field("tls", &self.tls)
             .finish_non_exhaustive()
     }
@@ -203,17 +210,20 @@ impl I2pConfig {
     ///
     /// Defaults: plaintext only (see the [module docs](self) for why TLS defaults off here,
     /// unlike Tor's `OnionConfig`), no `on_ready` hook, destination keys stored under
-    /// `./.tachyon-i2p/<nickname>.keys` relative to the current working directory, and
-    /// [`SigType::default`]/[`CryptoType::default`] for the identity algorithms (only used the
-    /// first time this destination's keys are generated — see
-    /// [`signature_type`](Self::signature_type)/[`crypto_type`](Self::crypto_type)).
+    /// `./.tachyon-i2p/<nickname>.keys` relative to the current working directory,
+    /// [`SigType::default`] for the identity's signature algorithm (only used the first time
+    /// this destination's keys are generated — see
+    /// [`signature_type`](Self::signature_type)), and no explicit
+    /// [`crypto_type`](Self::crypto_type) override — which means the destination publishes
+    /// libi2pd's own automatic hybrid encryption set rather than a single fixed algorithm; see
+    /// [`crypto_type`](Self::crypto_type)'s docs before assuming a specific one is always used.
     #[must_use]
     pub fn new(nickname: impl Into<String>) -> Self {
         Self {
             nickname: nickname.into(),
             data_dir: None,
             sig_type: SigType::default(),
-            crypto_type: CryptoType::default(),
+            encryption_types: Vec::new(),
             tls: I2pTls::None,
             on_ready: None,
         }
@@ -240,15 +250,51 @@ impl I2pConfig {
         self
     }
 
-    /// Overrides the encryption algorithm used **the first time** this destination's keys are
-    /// generated — irrelevant if a keys file already exists at the resolved path. See
-    /// [`tachyon_i2p::CryptoType`]'s own docs for the available options, including the
-    /// post-quantum `ML-KEM` hybrid variants for a security level above the network default;
-    /// defaults to [`CryptoType::default`] (`EciesX25519`, the I2P network's own default, and
-    /// the safest choice for reachability against older peers).
+    /// Overrides which encryption algorithm this destination's LeaseSet2 advertises as usable —
+    /// convenience for the common single-algorithm case; see
+    /// [`encryption_types`](Self::encryption_types) (which this is built on) for the general
+    /// case, including "prefer post-quantum but still accept classical" multi-algorithm setups.
+    /// See [`tachyon_i2p::CryptoType`]'s own docs for the available options.
+    ///
+    /// Not calling this at all (the default) publishes libi2pd's own automatic hybrid set —
+    /// ElGamal + ECIES-X25519, plus ML-KEM-768+X25519 if this was built against a
+    /// post-quantum-capable crypto backend — which is what most callers want. Call this to
+    /// *narrow* that down to exactly one algorithm instead, e.g. for a smaller LeaseSet2 or to
+    /// deliberately exclude the post-quantum component.
     #[must_use]
-    pub const fn crypto_type(mut self, crypto: CryptoType) -> Self {
-        self.crypto_type = crypto;
+    pub fn crypto_type(mut self, crypto: CryptoType) -> Self {
+        self.encryption_types = vec![crypto];
+        self
+    }
+
+    /// Overrides which encryption algorithm(s) this destination's LeaseSet2 advertises as usable
+    /// — unlike [`signature_type`](Self::signature_type), this applies on *every* run, not just
+    /// first-time key generation (the identity's own certificate is always plain ElGamal
+    /// regardless of this setting, per real I2P clients' requirements — this only controls the
+    /// destination's advertised encryption capability).
+    ///
+    /// Order matters: the **first** entry becomes the preferred type (published first in the
+    /// actual LeaseSet2, and what a peer that understands multiple of the listed types will
+    /// choose), with every later entry a fallback for peers that don't recognize it — publishing
+    /// something a given peer doesn't understand at all is harmless, not an error, since it
+    /// simply skips entries it can't use and tries the next one. This is how to express "prefer
+    /// post-quantum, but still reachable by peers that don't support it yet":
+    ///
+    /// ```rust,no_run
+    /// use tachyon_web::server::i2p::I2pConfig;
+    /// use tachyon_i2p::CryptoType;
+    ///
+    /// let config = I2pConfig::new("my-eepsite").encryption_types(&[
+    ///     CryptoType::EciesMlkem1024X25519, // preferred: strongest post-quantum option
+    ///     CryptoType::EciesX25519,          // fallback: peers that don't understand ML-KEM yet
+    /// ]);
+    /// ```
+    ///
+    /// An empty slice restores the default automatic hybrid set described on
+    /// [`crypto_type`](Self::crypto_type)'s docs.
+    #[must_use]
+    pub fn encryption_types(mut self, types: &[CryptoType]) -> Self {
+        self.encryption_types = types.to_vec();
         self
     }
 
@@ -395,7 +441,12 @@ where
         let keys_path = config.keys_path();
         let is_public = true;
         let mut destination = router
-            .destination_from_keys_file(keys_path, is_public, config.sig_type, config.crypto_type)
+            .destination_from_keys_file(
+                keys_path,
+                is_public,
+                config.sig_type,
+                &config.encryption_types,
+            )
             .await?;
 
         let address = destination.b32_address().to_string();
@@ -593,15 +644,42 @@ mod tests {
     fn i2p_config_signature_and_crypto_type_defaults_and_overrides() {
         let config = I2pConfig::new("nick");
         assert_eq!(config.sig_type, tachyon_i2p::SigType::default());
-        assert_eq!(config.crypto_type, tachyon_i2p::CryptoType::default());
+        assert!(
+            config.encryption_types.is_empty(),
+            "no explicit crypto_type() call should mean \"use libi2pd's automatic hybrid set\""
+        );
 
         let config = config
             .signature_type(tachyon_i2p::SigType::EcdsaP521)
             .crypto_type(tachyon_i2p::CryptoType::EciesMlkem768X25519);
         assert_eq!(config.sig_type, tachyon_i2p::SigType::EcdsaP521);
         assert_eq!(
-            config.crypto_type,
-            tachyon_i2p::CryptoType::EciesMlkem768X25519
+            config.encryption_types,
+            vec![tachyon_i2p::CryptoType::EciesMlkem768X25519]
+        );
+    }
+
+    #[test]
+    fn i2p_config_encryption_types_preserves_preference_order() {
+        let config = I2pConfig::new("nick").encryption_types(&[
+            tachyon_i2p::CryptoType::EciesMlkem1024X25519,
+            tachyon_i2p::CryptoType::EciesX25519,
+        ]);
+        assert_eq!(
+            config.encryption_types,
+            vec![
+                tachyon_i2p::CryptoType::EciesMlkem1024X25519,
+                tachyon_i2p::CryptoType::EciesX25519,
+            ],
+            "the preferred type must stay first -- it's what libi2pd publishes as preferred"
+        );
+
+        // A later crypto_type()/encryption_types() call replaces, rather than appends to, the
+        // previous one -- confirms these two builder methods share one underlying field.
+        let config = config.crypto_type(tachyon_i2p::CryptoType::EciesX25519);
+        assert_eq!(
+            config.encryption_types,
+            vec![tachyon_i2p::CryptoType::EciesX25519]
         );
     }
 

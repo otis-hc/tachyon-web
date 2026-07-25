@@ -32,11 +32,14 @@
 //!
 //! ```rust,no_run
 //! # async fn example() -> Result<(), tachyon_i2p::I2pError> {
-//! use tachyon_i2p::{CryptoType, I2pRouter, SigType};
+//! use tachyon_i2p::{I2pRouter, SigType};
 //!
 //! let router = I2pRouter::start("my-eepsite").await?;
 //! let mut dest = router
-//!     .destination_from_keys_file("my-eepsite.keys", true, SigType::default(), CryptoType::default())
+//!     // Empty slice: publish libi2pd's own automatic hybrid encryption set (ElGamal +
+//!     // ECIES-X25519, plus ML-KEM-768 if built against a post-quantum-capable backend) rather
+//!     // than a single fixed algorithm -- see `CryptoType`'s docs to narrow that down instead.
+//!     .destination_from_keys_file("my-eepsite.keys", true, SigType::default(), &[])
 //!     .await?;
 //! println!("reachable at http://{}", dest.b32_address());
 //!

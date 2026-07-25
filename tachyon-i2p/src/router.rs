@@ -65,16 +65,28 @@ impl SigType {
     }
 }
 
-/// The encryption algorithm for a destination's identity -- see [`I2pRouter::generate_keys`].
+/// An encryption algorithm a destination's LeaseSet2 can advertise as usable -- see
+/// [`I2pRouter::create_persistent_destination`]'s `encryption_types` parameter.
 ///
 /// Corresponds to libi2pd's stable, protocol-level `CryptoKeyType` enum (`libi2pd/Identity.h`).
+/// This is *only* about the destination's advertised encryption capability -- not its identity
+/// certificate, which is always ElGamal regardless (see
+/// [`I2pRouter::generate_keys`]) -- so passing e.g. [`ElGamal`](Self::ElGamal) here doesn't mean
+/// "an old-style ElGamal-only destination"; it's simply one entry alongside whatever else you
+/// list.
+///
 /// [`EciesX25519`](Self::EciesX25519) (the default) is the I2P network's own current default and
 /// the safest choice for reachability: every current router/client on the network understands
 /// it. The `EciesMlkem*` variants add a post-quantum `ML-KEM` component alongside the same
 /// X25519 exchange (hybrid, not a replacement) for long-term confidentiality against a
 /// future quantum adversary -- genuinely the most secure options here, but new enough that a
 /// peer running an older I2P implementation may not understand a destination using one; treat
-/// them as an explicit opt-in, not a default, until PQ support is universal on the network.
+/// them as an explicit opt-in, not a default, until PQ support is universal on the network. Note
+/// that passing an empty `encryption_types` slice (the common case) already gets you a hybrid
+/// ElGamal+ECIES-X25519(+ML-KEM-768, if this crate was built against a post-quantum-capable
+/// crypto backend) set automatically -- you only need to reach for explicit values here to
+/// *narrow* that down (e.g. classical-only for a smaller LeaseSet2/older-client compatibility),
+/// not to opt into the default hybrid behavior.
 /// [`ElGamal`](Self::ElGamal) is the original I2P encryption scheme, kept only for compatibility
 /// with old persisted keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -236,21 +248,19 @@ impl I2pRouter {
     ///
     /// # Errors
     /// Returns [`I2pError::KeyGenerationFailed`] if libi2pd fails to generate the keypair.
-    pub async fn generate_keys(
-        &self,
-        sig: SigType,
-        crypto: CryptoType,
-    ) -> Result<Vec<u8>, I2pError> {
+    pub async fn generate_keys(&self, sig: SigType) -> Result<Vec<u8>, I2pError> {
         tokio::task::spawn_blocking(move || {
             let mut buf: *mut u8 = std::ptr::null_mut();
             let mut len: usize = 0;
             // SAFETY: `out_buf`/`out_len` are valid, distinct, writable local variables; on
             // success the returned buffer is immediately copied out and freed via
-            // `i2pd_free_buffer`, matching the shim's ownership contract.
+            // `i2pd_free_buffer`, matching the shim's ownership contract. The crypto-type arg is
+            // ignored by the shim (see its doc comment) -- ElGamal is passed only as a clear,
+            // self-documenting placeholder.
             let ok = unsafe {
                 i2pd_sys::i2pd_generate_keys(
                     sig.as_raw(),
-                    crypto.as_raw(),
+                    CryptoType::ElGamal.as_raw(),
                     &raw mut buf,
                     &raw mut len,
                 )
@@ -279,6 +289,18 @@ impl I2pRouter {
     /// never receive inbound streams -- only useful for a destination that will exclusively make
     /// outbound [`connect`](Destination::connect) calls.
     ///
+    /// `encryption_types` controls which encryption algorithm(s) this destination's LeaseSet2
+    /// advertises as usable (this is the parameter that actually matters for the trade-offs
+    /// described on [`CryptoType`]'s docs -- unlike the identity certificate, which is always
+    /// ElGamal regardless, see [`generate_keys`](Self::generate_keys)). An empty slice (the
+    /// common case) requests libi2pd's own automatic default: the full hybrid set it derives
+    /// from context -- ElGamal + ECIES-X25519-AEAD, plus ML-KEM-768+X25519 when this crate was
+    /// built against a post-quantum-capable crypto backend. Passing one or more types instead
+    /// (e.g. `&[CryptoType::EciesX25519]` for a classical-only destination with a smaller
+    /// LeaseSet2 and maximum compatibility with older clients) publishes *exactly* that set, with
+    /// no automatic extras -- the first entry is the preferred type, tried first by clients that
+    /// support it.
+    ///
     /// # Errors
     /// Returns [`I2pError::DestinationCreationFailed`] if `keys` is malformed or libi2pd
     /// otherwise fails to create the destination.
@@ -286,16 +308,33 @@ impl I2pRouter {
         &self,
         keys: Vec<u8>,
         is_public: bool,
+        encryption_types: &[CryptoType],
     ) -> Result<Destination, I2pError> {
         let router = self.clone();
+        let csv = if encryption_types.is_empty() {
+            None
+        } else {
+            Some(
+                encryption_types
+                    .iter()
+                    .map(|c| c.as_raw().to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+        };
+        let csv = csv.map(|s| std::ffi::CString::new(s).unwrap_or_default());
         tokio::task::spawn_blocking(move || {
+            let csv_ptr = csv.as_deref().map_or(std::ptr::null(), |c| c.as_ptr());
             // SAFETY: `keys` is a valid, non-empty (checked by the shim) byte buffer alive for
-            // the duration of this call; the returned pointer is handed to `Destination::from_raw`.
+            // the duration of this call; `csv` (if present) is a valid NUL-terminated C string
+            // alive for the duration of this call too; the returned pointer is handed to
+            // `Destination::from_raw`.
             let ptr = unsafe {
                 i2pd_sys::i2pd_create_persistent_destination(
                     keys.as_ptr(),
                     keys.len(),
                     std::os::raw::c_int::from(is_public),
+                    csv_ptr,
                 )
             };
             Destination::from_raw(router, ptr)
@@ -305,10 +344,10 @@ impl I2pRouter {
     }
 
     /// Loads a persistent destination's keys from `path`, generating and saving a fresh keypair
-    /// there first if the file doesn't exist yet -- using `sig`/`crypto` for that first-time
-    /// generation only (an existing file's keys keep whatever algorithms they were originally
-    /// generated with; `sig`/`crypto` are simply ignored once a file already exists). Reusing the
-    /// same path across restarts keeps the same `.b32.i2p` address -- the I2P equivalent of
+    /// there first if the file doesn't exist yet -- using `sig` for that first-time generation
+    /// only (an existing file's keys keep whatever signature algorithm they were originally
+    /// generated with; `sig` is simply ignored once a file already exists). Reusing the same path
+    /// across restarts keeps the same `.b32.i2p` address -- the I2P equivalent of
     /// [`OnionConfig::state_dir`](https://docs.rs/tachyon-web/latest/tachyon_web/server/tor/struct.OnionConfig.html#method.state_dir)
     /// keeping the same `.onion` address.
     ///
@@ -316,11 +355,12 @@ impl I2pRouter {
     /// version wrote" -- treat it as an opaque blob, back it up like any other private key
     /// material (anyone who obtains it can impersonate this destination), and don't hand-edit it.
     ///
-    /// `is_public` is passed straight through to
+    /// `is_public`/`encryption_types` are passed straight through to
     /// [`create_persistent_destination`](Self::create_persistent_destination) -- see its docs for
-    /// what it controls. Note this applies on every load, not just first-time generation: loading
-    /// an existing keys file with `is_public: false` still creates a private, unreachable
-    /// destination even though the keys themselves are unchanged.
+    /// what they control. Note both apply on *every* load, not just first-time generation:
+    /// loading an existing keys file with a different `encryption_types` re-publishes that
+    /// destination's LeaseSet2 with the newly requested set (the keys themselves, and therefore
+    /// the `.b32.i2p` address, are unaffected either way).
     ///
     /// Concurrent calls (on this `I2pRouter` or any of its clones) for the *same* `path` are
     /// serialized, so two tasks racing to create the same first-time destination can't each
@@ -339,7 +379,7 @@ impl I2pRouter {
         path: impl Into<PathBuf>,
         is_public: bool,
         sig: SigType,
-        crypto: CryptoType,
+        encryption_types: &[CryptoType],
     ) -> Result<Destination, I2pError> {
         let path = path.into();
         let keys = {
@@ -347,7 +387,7 @@ impl I2pRouter {
             match tokio::fs::read(&path).await {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let generated = self.generate_keys(sig, crypto).await?;
+                    let generated = self.generate_keys(sig).await?;
                     if let Some(parent) = path.parent() {
                         tokio::fs::create_dir_all(parent)
                             .await
@@ -361,6 +401,7 @@ impl I2pRouter {
                 Err(e) => return Err(I2pError::Io(e)),
             }
         };
-        self.create_persistent_destination(keys, is_public).await
+        self.create_persistent_destination(keys, is_public, encryption_types)
+            .await
     }
 }

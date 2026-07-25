@@ -1,6 +1,6 @@
 [package]
 name = "tachyon-i2p"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 rust-version = "1.92"
 authors = ["Hacer"]
@@ -14,7 +14,7 @@ keywords = ["i2p", "async", "tokio", "anonymity", "p2p"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
-i2pd-sys = { version = "0.0.2", default-features = false }
+i2pd-sys = { version = "0.0.4", default-features = false }
 tokio = { version = "1", features = ["rt", "sync", "fs", "io-util", "time"] }
 
 [dev-dependencies]

@@ -14,7 +14,7 @@
 #![allow(missing_docs, clippy::expect_used, clippy::unwrap_used)]
 
 use std::time::Duration;
-use tachyon_i2p::{CryptoType, I2pRouter, SigType};
+use tachyon_i2p::{I2pRouter, SigType};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 #[tokio::test]
@@ -29,7 +29,7 @@ async fn persistent_keys_survive_reload_and_streams_round_trip() {
 
     // First load: file doesn't exist yet, so a fresh keypair is generated and persisted.
     let mut server_dest = router
-        .destination_from_keys_file(&keys_path, true, SigType::default(), CryptoType::default())
+        .destination_from_keys_file(&keys_path, true, SigType::default(), &[])
         .await
         .expect("failed to create persistent destination");
     let first_address = server_dest.b32_address().to_string();
@@ -38,7 +38,7 @@ async fn persistent_keys_survive_reload_and_streams_round_trip() {
 
     // Second load, same path: must recover the identical address, proving persistence works.
     let reloaded_dest = router
-        .destination_from_keys_file(&keys_path, true, SigType::default(), CryptoType::default())
+        .destination_from_keys_file(&keys_path, true, SigType::default(), &[])
         .await
         .expect("failed to reload persistent destination");
     assert_eq!(

@@ -591,9 +591,13 @@ fn parse_nickname(nickname: &str) -> Result<HsNickname, Box<dyn std::error::Erro
         .map_err(|e| format!("invalid onion service nickname {nickname:?}: {e}").into())
 }
 
-/// Awaits `service`'s status stream until it reports full reachability.
+/// Awaits `service`'s status stream until it reports full reachability. This tracks real Tor
+/// network activity (introduction points built, descriptor accepted by HsDirs) with no built-in
+/// timeout, so it can legitimately take minutes on a slow or first-run bootstrap — every state
+/// transition is logged so that wait doesn't look hung.
 async fn wait_until_reachable(service: &tor_hsservice::RunningOnionService) {
     let mut status_events = service.status_events();
+    let mut last_state = None;
     loop {
         let Some(status) = status_events.next().await else {
             tracing::warn!(
@@ -601,7 +605,12 @@ async fn wait_until_reachable(service: &tor_hsservice::RunningOnionService) {
             );
             return;
         };
-        if status.state().is_fully_reachable() {
+        let state = status.state();
+        if last_state != Some(state) {
+            tracing::info!("[tor] onion service status: {state:?}");
+            last_state = Some(state);
+        }
+        if state.is_fully_reachable() {
             break;
         }
     }
