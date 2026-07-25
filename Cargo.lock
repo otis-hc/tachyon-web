@@ -6084,10 +6084,20 @@ dependencies = [
 
 [[package]]
 name = "tachyon-i2p"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "i2pd-sys",
  "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "tachyon-i2p"
+version = "0.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27cfc0b8592cf123689b9da458a6dffe0a6a7cc19ff0df568eaac547c32f92b0"
+dependencies = [
+ "i2pd-sys",
  "tokio",
 ]
 
@@ -6122,7 +6132,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2 0.6.5",
- "tachyon-i2p",
+ "tachyon-i2p 0.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "tempfile",
  "tokio",
  "tokio-rustls",
