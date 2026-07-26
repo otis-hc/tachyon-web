@@ -134,6 +134,10 @@ struct StaticAsset {
     /// cryptographic or full-content hash, so it's sized for change-detection, not
     /// collision resistance.
     etag: String,
+    /// Pre-validated `HeaderValue` form of `etag`, computed once at crawl time so the
+    /// request path only ever needs a cheap `Bytes`-backed clone instead of re-parsing
+    /// (and re-validating) `etag` on every cache hit via `HeaderValue::from_str`.
+    etag_header: hyper::header::HeaderValue,
     headers: hyper::HeaderMap,
 }
 
@@ -374,6 +378,8 @@ impl ServeDir {
 
             // Compute a fast ETag from content length + first 8 bytes.
             let etag = make_etag(&content);
+            let etag_header = hyper::header::HeaderValue::from_str(&etag)
+                .unwrap_or_else(|_| hyper::header::HeaderValue::from_static("\"0\""));
 
             let mime_type = guess_mime_type(&path);
             let mut headers = hyper::HeaderMap::new();
@@ -415,6 +421,7 @@ impl ServeDir {
                     content_gz,
                     content_br,
                     etag,
+                    etag_header,
                     headers,
                 },
             );
@@ -516,10 +523,9 @@ impl ServeDir {
 
             let mut resp = Response::new(Body::full(body_bytes));
             *resp.headers_mut() = asset.headers.clone();
-            // Inject ETag and optional Content-Encoding.
-            if let Ok(etag_val) = hyper::header::HeaderValue::from_str(&asset.etag) {
-                let _ = resp.headers_mut().insert(ETAG, etag_val);
-            }
+            let _ = resp
+                .headers_mut()
+                .insert(ETAG, asset.etag_header.clone());
             if let Some(enc) = encoding {
                 let enc_val = hyper::header::HeaderValue::from_static(enc);
                 let _ = resp.headers_mut().insert(CONTENT_ENCODING, enc_val);
@@ -584,8 +590,9 @@ impl ServeDir {
     where
         S: Clone + Send + Sync + 'static,
     {
+        let self_arc = std::sync::Arc::new(self);
         crate::routing::get(move |req: hyper::Request<Bytes>| {
-            let this = self.clone();
+            let this = self_arc.clone();
 
             async move {
                 // By moving `req` into the async block FIRST, we can borrow `&str`

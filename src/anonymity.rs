@@ -42,18 +42,22 @@ pub async fn anonymity_guard<S>(req: Request<Body>, next: Next<S>) -> Response<B
 where
     S: Send + Sync + 'static,
 {
-    let request_host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .map(|h| host_without_port(h).to_ascii_lowercase());
+    // A `HeaderValue` clone is a cheap `Bytes` refcount bump (not a heap copy), unlike
+    // `to_ascii_lowercase()` — kept only to survive past `req` being moved into `next.run`
+    // below; the actual case-insensitive comparisons happen after, with no allocation.
+    let host_header = req.headers().get(header::HOST).cloned();
 
     let mut resp = next.run(req).await;
 
     strip_fingerprinting_headers(resp.headers_mut());
     harden_set_cookie_headers(resp.headers_mut());
 
-    if let Some(host) = request_host.as_deref()
+    let request_host = host_header
+        .as_ref()
+        .and_then(|h| h.to_str().ok())
+        .map(host_without_port);
+
+    if let Some(host) = request_host
         && looks_like_anonymity_host(host)
         && let Err((leaked_header, leaked_value)) = check_no_clearnet_leak(resp.headers(), host)
     {
@@ -82,12 +86,14 @@ fn host_without_port(host: &str) -> &str {
     host.split(':').next().unwrap_or(host)
 }
 
-// Not a file-extension check (clippy's `case_sensitive_file_extension_comparisons` doesn't
-// apply) — `host` is a hostname suffix, and every caller already normalizes it with
-// `to_ascii_lowercase` before calling this.
-#[allow(clippy::case_sensitive_file_extension_comparisons)]
+/// Case-insensitive suffix check, since `host` isn't necessarily lowercased by every caller
+/// (the request `Host` header is checked as-is, without an allocating `to_ascii_lowercase`).
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
 fn looks_like_anonymity_host(host: &str) -> bool {
-    host.ends_with(".onion") || host.ends_with(".i2p")
+    ends_with_ignore_ascii_case(host, ".onion") || ends_with_ignore_ascii_case(host, ".i2p")
 }
 
 fn strip_fingerprinting_headers(headers: &mut HeaderMap) {
@@ -149,8 +155,7 @@ fn check_no_clearnet_leak(
             let Some(host) = absolute_url_host(s) else {
                 continue;
             };
-            let host = host.to_ascii_lowercase();
-            if host != request_host && !looks_like_anonymity_host(&host) {
+            if !host.eq_ignore_ascii_case(request_host) && !looks_like_anonymity_host(host) {
                 return Err((name, s.to_string()));
             }
         }

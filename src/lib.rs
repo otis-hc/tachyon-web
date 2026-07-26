@@ -69,12 +69,12 @@
 //!
 //!         Server::new(app)
 //!             .serve_all_acme(
-//!                 "0.0.0.0:443",                          // HTTPS / HTTP/2 / HTTP/3
-//!                 "0.0.0.0:80",                           // HTTP redirect + ACME challenges
-//!                 vec!["example.com".to_string()],        // domains (must resolve to this server)
-//!                 "admin@example.com".to_string(),        // Let's Encrypt contact email
-//!                 "/var/cache/tachyon/certs",             // persistent cert cache (survives restarts)
-//!                 false,                                  // false = production LE, true = staging
+//!                 "0.0.0.0:443",                   // HTTPS / HTTP/2 / HTTP/3
+//!                 "0.0.0.0:80",                    // HTTP redirect + ACME challenges
+//!                 vec!["example.com".to_string()], // domains (must resolve to this server)
+//!                 "admin@example.com".to_string(), // Let's Encrypt contact email
+//!                 "/var/cache/tachyon/certs",      // persistent cert cache (survives restarts)
+//!                 false,                           // false = production LE, true = staging
 //!             )
 //!             .await?;
 //!     }
@@ -178,16 +178,13 @@ compile_error!(
     "tachyon-web requires at least one of the \"http1\" or \"http2\" features to serve anything"
 );
 
-/// Opt-in response hardening for `.onion`/`.i2p` routes — see [`anonymity_guard`](anonymity::anonymity_guard).
 #[cfg(any(feature = "tor", feature = "i2p"))]
 pub mod anonymity;
 pub mod http;
 pub mod routing;
 pub mod server;
-/// TLS utilities: self-signed certificate generation and Let's Encrypt automation.
 #[cfg(feature = "tls")]
 pub mod tls;
-/// WebSocket support (RFC 6455) — see the module docs for usage.
 #[cfg(feature = "ws")]
 pub mod ws;
 

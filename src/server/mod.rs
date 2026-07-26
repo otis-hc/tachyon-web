@@ -1067,12 +1067,13 @@ pub async fn serve_http_redirect_and_challenges(listener: TcpListener, https_por
                 .serve_connection(
                     io,
                     service_fn(move |req: Request<hyper::body::Incoming>| {
-                        #[allow(unused_variables)]
-                        let path = req.uri().path().to_owned();
                         async move {
                             // Serve ACME HTTP-01 challenge response.
                             #[cfg(feature = "lets-encrypt")]
-                            if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/")
+                            if let Some(token) = req
+                                .uri()
+                                .path()
+                                .strip_prefix("/.well-known/acme-challenge/")
                                 && let Some(key_auth) = crate::tls::acme::get_challenge(token)
                             {
                                 let resp = Response::builder()

@@ -255,11 +255,19 @@ fn header_eq(headers: &HeaderMap, key: &HeaderName, value: &'static str) -> bool
         .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(value.as_bytes()))
 }
 
+/// Case-insensitive, allocation-free substring search — `value` is always a lowercase ASCII
+/// literal at every call site, so a byte-window scan avoids `to_ascii_lowercase()`'s per-call
+/// heap allocation on the WebSocket upgrade path.
 fn header_contains(headers: &HeaderMap, key: &HeaderName, value: &'static str) -> bool {
     let Some(header) = headers.get(key) else {
         return false;
     };
-    std::str::from_utf8(header.as_bytes()).is_ok_and(|h| h.to_ascii_lowercase().contains(value))
+    let haystack = header.as_bytes();
+    let needle = value.as_bytes();
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 impl<S> crate::routing::extract::FromRequest<S> for WebSocketUpgrade<DefaultOnFailedUpgrade>

@@ -381,10 +381,14 @@ where
 {
     let (parts, incoming_body) = req.into_parts();
 
-    let body = Body::stream(DeadlineBody {
-        inner: incoming_body,
-        deadline: None,
-    });
+    let body = if HyperBody::is_end_stream(&incoming_body) {
+        Body::empty()
+    } else {
+        Body::stream(DeadlineBody {
+            inner: incoming_body,
+            deadline: None,
+        })
+    };
 
     let mut rebuild_req = Request::from_parts(parts, body);
     #[cfg(feature = "original-uri")]
