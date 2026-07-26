@@ -23,11 +23,19 @@ pin_project_lite::pin_project! {
     /// never send the body, holding the connection open indefinitely. This restores the
     /// same bound `REQUEST_TIMEOUT` previously enforced by eager buffering, without
     /// requiring anything to actually poll the body for it to apply.
+    ///
+    /// The `Sleep` itself is only allocated the first time `poll_frame` is actually
+    /// called, not eagerly per request: hyper's connection driver checks
+    /// `is_end_stream()` (forwarded straight to `inner`, below) before ever polling a
+    /// body it already knows is empty (e.g. any GET with no `Content-Length`), so an
+    /// eagerly-constructed timer would be registered and dropped unpolled on every
+    /// such request — a real timer-wheel allocation wasted on the single most common
+    /// request shape. Deferring construction to first poll costs nothing: a body that's
+    /// never polled was never at risk of stalling in the first place.
     struct DeadlineBody {
         #[pin]
         inner: hyper::body::Incoming,
-        #[pin]
-        deadline: tokio::time::Sleep,
+        deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     }
 }
 
@@ -40,7 +48,10 @@ impl HyperBody for DeadlineBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.project();
-        if this.deadline.poll(cx).is_ready() {
+        let deadline = this
+            .deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(REQUEST_TIMEOUT)));
+        if deadline.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Some(Err(crate::http::error::Error::Rejection {
                 status: hyper::StatusCode::REQUEST_TIMEOUT,
                 message: "Timed out reading request body".to_string(),
@@ -372,7 +383,7 @@ where
 
     let body = Body::stream(DeadlineBody {
         inner: incoming_body,
-        deadline: tokio::time::sleep(REQUEST_TIMEOUT),
+        deadline: None,
     });
 
     let mut rebuild_req = Request::from_parts(parts, body);

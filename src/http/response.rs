@@ -223,7 +223,25 @@ where
 
 #[cfg(feature = "json")]
 thread_local! {
-    static JSON_WRITE_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(1024));
+    static JSON_WRITE_BUF: std::cell::RefCell<bytes::BytesMut> =
+        std::cell::RefCell::new(bytes::BytesMut::with_capacity(1024));
+}
+
+/// Adapts a `&mut BytesMut` to `std::io::Write` for `serde_json::to_writer` —
+/// `bytes` only implements `fmt::Write` for `BytesMut`, not `io::Write`.
+#[cfg(feature = "json")]
+struct BytesMutWriter<'a>(&'a mut bytes::BytesMut);
+
+#[cfg(feature = "json")]
+impl std::io::Write for BytesMutWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A JSON response. Requires the `json` feature.
@@ -245,13 +263,28 @@ where
         #[allow(clippy::single_match_else)]
         let result = JSON_WRITE_BUF.with(|buf| match buf.try_borrow_mut() {
             Ok(mut b) => {
-                b.clear();
-                let res = match serde_json::to_writer(&mut *b, &self.0) {
-                    Ok(()) => Ok(Bytes::copy_from_slice(&b)),
-                    Err(err) => Err(err),
+                // `b` is always empty on entry (every exit path below leaves it that
+                // way), so the written frame is exactly `[0, b.len())`.
+                let res = match serde_json::to_writer(BytesMutWriter(&mut b), &self.0) {
+                    // `split_to` hands the written bytes to the caller as a `Bytes`
+                    // that shares the same underlying allocation — no memcpy — while
+                    // `b` keeps the (empty) view over its remaining spare tail
+                    // capacity, ready to be written into again next call with no
+                    // fresh allocation in the common case.
+                    Ok(()) => {
+                        let len = b.len();
+                        Ok(b.split_to(len).freeze())
+                    }
+                    Err(err) => {
+                        // Discard whatever partial bytes a failed serialize left behind.
+                        b.clear();
+                        Err(err)
+                    }
                 };
+                // A single oversized payload shouldn't permanently inflate this
+                // thread's buffer — same cap the old `Vec`-based version enforced.
                 if b.capacity() > 65536 {
-                    b.shrink_to(1024);
+                    *b = bytes::BytesMut::with_capacity(1024);
                 }
                 res
             }
