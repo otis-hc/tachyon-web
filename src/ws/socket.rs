@@ -141,14 +141,30 @@ fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame>, Error> {
 /// Rejects frames RFC 6455 says must never reach the application: an unnegotiated reserved bit
 /// (§5.2), or a control frame that's fragmented or exceeds the 125-byte control-frame cap
 /// (§5.4/§5.5).
+///
+/// `deflate_negotiated` gates RSV1, which is only meaningful as `permessage-deflate`'s
+/// "this message is compressed" marker (RFC 7692 §6): without the extension it's an
+/// unnegotiated reserved bit like RSV2/RSV3, and even with it, it may only appear on the
+/// *first* frame of a data message — never on a continuation frame, and never on a control
+/// frame, both of which are always uncompressed.
 fn validate_frame_header(
     header: &FrameHeader,
     payload_len: usize,
+    deflate_negotiated: bool,
 ) -> Result<(), Error> {
     if header.rsv2 || header.rsv3 {
         return Err(Error::Internal(
             "received a WebSocket frame with an unsupported reserved bit set".to_string(),
         ));
+    }
+    if header.rsv1 {
+        let rsv1_allowed = deflate_negotiated
+            && matches!(header.opcode, OpCode::Data(OpData::Text | OpData::Binary));
+        if !rsv1_allowed {
+            return Err(Error::Internal(
+                "received a WebSocket frame with RSV1 set where it is not permitted".to_string(),
+            ));
+        }
     }
     if matches!(header.opcode, OpCode::Control(_)) {
         if !header.is_final {
@@ -255,7 +271,7 @@ impl WebSocket {
     fn handle_frame(&mut self, frame: Frame) -> Result<Option<Message>, Error> {
         let header = frame.header().clone();
         let raw = frame.into_payload();
-        validate_frame_header(&header, raw.len())?;
+        validate_frame_header(&header, raw.len(), self.deflate.is_some())?;
         let payload = self.unmask_payload(&header, raw)?;
 
         match header.opcode {
@@ -590,8 +606,8 @@ mod tests {
         let mask = [0x12, 0x34, 0x56, 0x78];
         // 0..=20 sweeps every combination of (whole 8-byte chunks, whole 4-byte chunks, 0..4
         // trailing bytes) that `unmask`'s three-stage chunking can produce.
-        for len in 0..=20 {
-            let original: Vec<u8> = (0..len).map(|i| i as u8).collect();
+        for len in 0u8..=20 {
+            let original: Vec<u8> = (0..len).collect();
 
             let mut fast = original.clone();
             unmask(&mut fast, mask);

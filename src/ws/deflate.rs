@@ -8,7 +8,7 @@
 //! message is produced with `Z_SYNC_FLUSH` and then has its trailing 4-byte empty-block marker
 //! (`00 00 ff ff`) stripped per §7.2.1; the decompressor puts that marker back before inflating.
 
-use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress};
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use hyper::header::{HeaderMap, HeaderValue, SEC_WEBSOCKET_EXTENSIONS};
 
 /// The 4 bytes a `Z_SYNC_FLUSH` block ends with, which RFC 7692 requires senders to strip and
@@ -48,12 +48,17 @@ impl Default for DeflateConfig {
 pub(super) struct Offer {
     server_no_context_takeover: bool,
     client_no_context_takeover: bool,
-    /// Whether the client's offer named `server_max_window_bits` at all (with or without a
-    /// value) — distinguishes "absent" from "present with the default window size". We don't
-    /// honor `client_max_window_bits` (our decompressor always uses the maximum window, which
-    /// is always compatible with whatever smaller window the client's compressor might use), so
-    /// there's nothing to record for it beyond validating it during parsing.
-    server_max_window_bits_offered: bool,
+    /// The `server_max_window_bits` cap the client's offer named, if it named the parameter at
+    /// all — `None` distinguishes "absent" (we may use any window) from "present", in which case
+    /// RFC 7692 §7.1.2.1 makes the value a hard upper bound on the window our *compressor* may
+    /// use: the client sizes its decompressor to exactly what it asked for, so exceeding it
+    /// produces output the client cannot inflate. A bare `server_max_window_bits` with no value
+    /// isn't legal in a client offer, so it's treated leniently as the no-op cap of 15.
+    ///
+    /// We don't honor `client_max_window_bits` (our decompressor always uses the maximum window,
+    /// which is always compatible with whatever smaller window the client's compressor might
+    /// use), so there's nothing to record for it beyond validating it during parsing.
+    server_max_window_bits: Option<u8>,
 }
 
 /// The agreed-upon parameters after negotiating an [`Offer`] against a [`DeflateConfig`].
@@ -90,10 +95,12 @@ pub(super) fn parse_offers(headers: &HeaderMap) -> Vec<Offer> {
 }
 
 /// Parses one `window_bits` parameter's optional value, validating it against RFC 7692's
-/// `9..=15` range when present. Returns `Err` if the offer should be declined outright.
-fn parse_window_bits(value: Option<&str>) -> Result<(), ()> {
+/// `9..=15` range when present. Returns the requested cap (or `15`, the no-op cap, when the
+/// parameter carried no value), or `Err` if the offer should be declined outright.
+fn parse_window_bits(value: Option<&str>) -> Result<u8, ()> {
     match value.map(str::parse::<u8>) {
-        None | Some(Ok(9..=15)) => Ok(()),
+        None => Ok(15),
+        Some(Ok(bits @ 9..=15)) => Ok(bits),
         Some(_) => Err(()),
     }
 }
@@ -116,8 +123,7 @@ fn parse_params<'a>(params: impl Iterator<Item = &'a str>) -> Option<Offer> {
                 offer.client_no_context_takeover = true;
             }
             "server_max_window_bits" => {
-                parse_window_bits(value).ok()?;
-                offer.server_max_window_bits_offered = true;
+                offer.server_max_window_bits = Some(parse_window_bits(value).ok()?);
             }
             "client_max_window_bits" => {
                 parse_window_bits(value).ok()?;
@@ -133,14 +139,22 @@ fn parse_params<'a>(params: impl Iterator<Item = &'a str>) -> Option<Offer> {
 /// Returns `None` if there is nothing to negotiate (no offers at all).
 pub(super) fn negotiate(offers: &[Offer], config: DeflateConfig) -> Option<Agreement> {
     let offer = offers.first()?;
-    let server_max_window_bits = config.server_max_window_bits.clamp(9, 15);
+    // A `server_max_window_bits` the client named is a hard cap, not a hint (RFC 7692 §7.1.2.1):
+    // the client sizes its decompressor to exactly the value it offered, so using a *larger*
+    // window than it asked for yields output it can't inflate. Take the smaller of the two.
+    let server_max_window_bits = config
+        .server_max_window_bits
+        .clamp(9, 15)
+        .min(offer.server_max_window_bits.unwrap_or(15));
     Some(Agreement {
         server_no_context_takeover: config.server_no_context_takeover
             || offer.server_no_context_takeover,
         client_no_context_takeover: config.client_no_context_takeover
             || offer.client_no_context_takeover,
         server_max_window_bits,
-        echo_server_max_window_bits: offer.server_max_window_bits_offered
+        // Echoed whenever the client asked about the parameter, so it learns the window we
+        // actually settled on rather than assuming its own offered value was taken verbatim.
+        echo_server_max_window_bits: offer.server_max_window_bits.is_some()
             && server_max_window_bits < 15,
     })
 }
@@ -217,13 +231,23 @@ impl PerMessageDeflate {
         let mut out = Vec::with_capacity(data.len() + 32);
         loop {
             grow(&mut out, 1024.max(data.len()));
-            self.compress
+            let status = self
+                .compress
                 .compress_vec(data, &mut out, FlushCompress::Sync)
                 .map_err(|e| crate::http::error::Error::Internal(e.to_string()))?;
             let consumed =
                 usize::try_from(self.compress.total_in() - total_in_before).unwrap_or(usize::MAX);
             if consumed >= data.len() {
                 break;
+            }
+            // `BufError`/`StreamEnd` here mean the compressor made no progress and never will —
+            // looping on it would grow `out`'s capacity geometrically without ever consuming
+            // more input, so bail rather than spin.
+            if status != Status::Ok {
+                return Err(crate::http::error::Error::Internal(
+                    "permessage-deflate compressor stalled before consuming the message"
+                        .to_string(),
+                ));
             }
         }
         out.truncate(out.len().saturating_sub(DEFLATE_TAIL.len()));
@@ -247,7 +271,8 @@ impl PerMessageDeflate {
             grow(&mut out, 1024);
             let consumed_before =
                 usize::try_from(self.decompress.total_in() - total_in_before).unwrap_or(usize::MAX);
-            self.decompress
+            let status = self
+                .decompress
                 .decompress_vec(&input[consumed_before..], &mut out, FlushDecompress::Sync)
                 .map_err(|e| crate::http::error::Error::Internal(e.to_string()))?;
             if out.len() > max_size {
@@ -259,6 +284,18 @@ impl PerMessageDeflate {
                 usize::try_from(self.decompress.total_in() - total_in_before).unwrap_or(usize::MAX);
             if consumed >= input.len() {
                 break;
+            }
+            // A peer can end its deflate stream (`BFINAL`) mid-payload, or send a block the
+            // inflater can make no further progress on. Either way `decompress_vec` stops
+            // consuming input while reporting success, and the old unconditional `continue`
+            // spun forever — doubling `out`'s capacity on every pass (`out.len()`, which the
+            // `max_size` check guards, stays put) until the process ran out of memory. Any
+            // non-`Ok` status means no more progress is coming, so stop.
+            if status != Status::Ok {
+                return Err(crate::http::error::Error::Internal(
+                    "permessage-deflate stream ended before the full message was decompressed"
+                        .to_string(),
+                ));
             }
         }
         if self.client_no_context_takeover {
@@ -274,4 +311,93 @@ impl PerMessageDeflate {
 fn grow(out: &mut Vec<u8>, min_initial: usize) {
     let additional = out.capacity().max(min_initial);
     out.reserve(additional);
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{
+        Agreement, DeflateConfig, PerMessageDeflate, negotiate, parse_offers,
+    };
+    use hyper::header::{HeaderMap, HeaderValue, SEC_WEBSOCKET_EXTENSIONS};
+
+    fn offers_from(value: &'static str) -> Vec<super::Offer> {
+        let mut headers = HeaderMap::new();
+        let _ = headers.insert(SEC_WEBSOCKET_EXTENSIONS, HeaderValue::from_static(value));
+        parse_offers(&headers)
+    }
+
+    /// A `server_max_window_bits` the client names is a cap on *our* compressor's window, not a
+    /// hint: the client sizes its inflater to exactly that, so exceeding it produces output it
+    /// cannot read. It must also be echoed so the client isn't left guessing.
+    #[test]
+    fn client_offered_server_max_window_bits_caps_our_window() {
+        let offers = offers_from("permessage-deflate; server_max_window_bits=10");
+        let agreement = negotiate(&offers, DeflateConfig::default()).unwrap();
+        assert_eq!(agreement.server_max_window_bits, 10);
+        let header = super::agreement_header_value(agreement);
+        assert!(
+            header.to_str().unwrap().contains("server_max_window_bits=10"),
+            "header: {header:?}"
+        );
+    }
+
+    /// The server's own configured window still applies when it's the smaller of the two.
+    #[test]
+    fn server_config_wins_when_it_is_more_restrictive() {
+        let offers = offers_from("permessage-deflate; server_max_window_bits=15");
+        let config = DeflateConfig {
+            server_max_window_bits: 9,
+            ..DeflateConfig::default()
+        };
+        assert_eq!(negotiate(&offers, config).unwrap().server_max_window_bits, 9);
+    }
+
+    #[test]
+    fn absent_server_max_window_bits_leaves_the_window_unconstrained() {
+        let offers = offers_from("permessage-deflate");
+        let agreement = negotiate(&offers, DeflateConfig::default()).unwrap();
+        assert_eq!(agreement.server_max_window_bits, 15);
+        assert!(!agreement.echo_server_max_window_bits);
+    }
+
+    fn deflate() -> PerMessageDeflate {
+        PerMessageDeflate::new(Agreement {
+            server_no_context_takeover: false,
+            client_no_context_takeover: false,
+            server_max_window_bits: 15,
+            echo_server_max_window_bits: false,
+        })
+    }
+
+    #[test]
+    fn round_trips_a_compressible_message() {
+        let payload = b"the quick brown fox ".repeat(64);
+        let mut d = deflate();
+        let compressed = d.compress_if_smaller(&payload).unwrap().unwrap();
+        assert!(compressed.len() < payload.len());
+        assert_eq!(d.decompress(&compressed, None).unwrap(), payload);
+    }
+
+    /// Garbage that inflates to nothing (and so never consumes its input) used to spin
+    /// `decompress` forever, doubling the output buffer's *capacity* on every pass — `out.len()`
+    /// stays at 0, so the `max_size` check never fired. It must terminate with an error.
+    #[test]
+    fn decompress_terminates_on_input_it_cannot_consume() {
+        let mut d = deflate();
+        // A final (`BFINAL`) empty stored block: valid deflate that ends the stream immediately,
+        // leaving the rest of the payload unconsumable.
+        let mut data = vec![0x01, 0x00, 0x00, 0xff, 0xff];
+        data.extend_from_slice(&[0xaa; 64]);
+        assert!(d.decompress(&data, Some(1024)).is_err());
+    }
+
+    #[test]
+    fn decompress_rejects_a_message_over_the_size_limit() {
+        let payload = vec![b'x'; 128 * 1024];
+        let mut d = deflate();
+        let compressed = d.compress_if_smaller(&payload).unwrap().unwrap();
+        let mut d = deflate();
+        assert!(d.decompress(&compressed, Some(1024)).is_err());
+    }
 }

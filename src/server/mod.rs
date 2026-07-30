@@ -88,7 +88,7 @@ pub(crate) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long [`Server::serve_all_acme`] waits for the first certificate to be
 /// cached or provisioned before starting the TLS listener regardless.
 #[cfg(feature = "lets-encrypt")]
-const FIRST_CERT_TIMEOUT: Duration = Duration::from_secs(60);
+const FIRST_CERT_TIMEOUT: Duration = Duration::from_mins(1);
 
 thread_local! {
     pub(crate) static IS_LOCAL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

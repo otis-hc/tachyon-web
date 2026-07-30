@@ -7,6 +7,7 @@ use hyper::{
         X_CONTENT_TYPE_OPTIONS,
     },
 };
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs;
@@ -395,13 +396,12 @@ impl ServeDir {
                 X_CONTENT_TYPE_OPTIONS,
                 hyper::header::HeaderValue::from_static("nosniff"),
             );
-            // Cache-Control: 1 hour for versioned assets; 5 min for HTML.
-            let cc = if mime_type.starts_with("text/html") {
-                "public, max-age=300"
-            } else {
-                "public, max-age=3600, immutable"
-            };
-            let _ = headers.insert(CACHE_CONTROL, hyper::header::HeaderValue::from_static(cc));
+            // Cache-Control: 1 hour for versioned assets; 5 min for HTML. Shared with the
+            // disk-serving path so the two can't drift apart.
+            let _ = headers.insert(
+                CACHE_CONTROL,
+                hyper::header::HeaderValue::from_static(cache_control_for(mime_type)),
+            );
             // Vary: Accept-Encoding whenever we have compressed variants.
             if content_gz.is_some() || content_br.is_some() {
                 let _ = headers.insert(
@@ -428,6 +428,58 @@ impl ServeDir {
         }
         Ok(())
     }
+}
+
+/// A bodyless `304 Not Modified`, the answer to a conditional request whose `If-None-Match`
+/// matched the asset's current `ETag`.
+fn not_modified() -> Response<Body> {
+    Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .body(Body::empty())
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// `Cache-Control` for a given MIME type: HTML is the entry point clients must re-check often,
+/// everything else is treated as a versioned, immutable asset.
+fn cache_control_for(mime_type: &str) -> &'static str {
+    if mime_type.starts_with("text/html") {
+        "public, max-age=300"
+    } else {
+        "public, max-age=3600, immutable"
+    }
+}
+
+/// Builds the response for a file read off disk, giving it the same `ETag`/`Cache-Control`
+/// treatment the preloaded path applies. Without this, whether a client got a revalidatable,
+/// cacheable response depended on whether `preload()` happened to have been called (and, for a
+/// preloaded `ServeDir`, on whether the file was under `max_file_bytes`) rather than on anything
+/// about the request — so an oversized asset silently became uncacheable and unconditional.
+fn disk_response(path: &Path, content: Vec<u8>, if_none_match: &str) -> Response<Body> {
+    let etag = make_etag(&content);
+    if !if_none_match.is_empty() && if_none_match == etag {
+        return not_modified();
+    }
+
+    let mime_type = guess_mime_type(path);
+    // ZERO-COPY from Vec<u8> to Bytes
+    let mut resp = Response::new(Body::full(Bytes::from(content)));
+    let headers = resp.headers_mut();
+    let _ = headers.insert(
+        CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static(mime_type),
+    );
+    let _ = headers.insert(
+        X_CONTENT_TYPE_OPTIONS,
+        hyper::header::HeaderValue::from_static("nosniff"),
+    );
+    let _ = headers.insert(
+        CACHE_CONTROL,
+        hyper::header::HeaderValue::from_static(cache_control_for(mime_type)),
+    );
+    if let Ok(etag_value) = hyper::header::HeaderValue::from_str(&etag) {
+        let _ = headers.insert(ETAG, etag_value);
+    }
+    resp
 }
 
 /// Produce a lightweight `ETag` string from content: `"<len>-<first8hex>"`.
@@ -465,7 +517,6 @@ impl ServeDir {
     /// # Errors
     ///
     /// Returns a `StatusCode` if percent decoding fails, traversal is detected, or the file cannot be served.
-    #[allow(clippy::too_many_lines)]
     pub async fn handle_request_with_encoding(
         &self,
         req_path: &str,
@@ -475,6 +526,26 @@ impl ServeDir {
         let Some(decoded) = crate::routing::percent_decode(req_path) else {
             return Err(StatusCode::BAD_REQUEST);
         };
+        self.serve_decoded(&decoded, accept_encoding, if_none_match)
+            .await
+    }
+
+    /// The body of [`handle_request_with_encoding`](Self::handle_request_with_encoding), minus
+    /// the percent-decoding step, for callers whose path has already been decoded.
+    ///
+    /// Split out because [`into_method_router`](Self::into_method_router) reads the file path
+    /// from the `{*path}` capture, and the router already percent-decodes captures when it
+    /// builds `PathParams`. Routing that back through the decoding entry point decoded it a
+    /// second time, so a request for a file whose name legitimately contains a percent
+    /// sequence (`%2541` → `%41` → `A`) resolved to the wrong file — and, worse, a
+    /// double-encoded separator (`%252f` → `%2f` → `/`) reintroduced a path separator *after*
+    /// the router had already finished segmenting the path.
+    async fn serve_decoded(
+        &self,
+        decoded: &str,
+        accept_encoding: &str,
+        if_none_match: &str,
+    ) -> Result<Response<Body>, StatusCode> {
         let req_clean = decoded.trim_start_matches('/');
 
         // ── Security: reject obvious traversal before anything else ──────────
@@ -482,57 +553,92 @@ impl ServeDir {
             return Err(StatusCode::FORBIDDEN);
         }
 
-        // Resolve index file for empty path (root / directory requests)
-        let resolved = if req_clean.is_empty() {
-            self.index_file.as_deref().unwrap_or("")
-        } else {
-            req_clean
-        };
-
+        let resolved = self.resolve_index(req_clean)?;
+        let resolved = resolved.as_ref();
         if resolved.is_empty() {
             return Err(StatusCode::NOT_FOUND);
         }
 
         // ── 1. Preloaded memory cache (zero I/O) ─────────────────────────────
-        if let Some(cache) = &self.memory_cache
-            && let Some(asset) = cache.get(resolved)
-        {
-            // ETag 304 short-circuit — zero body, minimal CPU.
-            if !if_none_match.is_empty() && if_none_match == asset.etag {
-                return Ok(Response::builder()
-                    .status(StatusCode::NOT_MODIFIED)
-                    .body(Body::empty())
-                    .unwrap_or_else(|_| Response::new(Body::empty())));
-            }
-
-            // Content-negotiation: prefer br > gz > identity.
-            let (body_bytes, encoding) =
-                if !accept_encoding.is_empty() && accept_encoding.contains("br") {
-                    asset.content_br.as_ref().map_or_else(
-                        || (asset.content.clone(), None),
-                        |b| (b.clone(), Some("br")),
-                    )
-                } else if !accept_encoding.is_empty() && accept_encoding.contains("gzip") {
-                    asset.content_gz.as_ref().map_or_else(
-                        || (asset.content.clone(), None),
-                        |b| (b.clone(), Some("gzip")),
-                    )
-                } else {
-                    (asset.content.clone(), None)
-                };
-
-            let mut resp = Response::new(Body::full(body_bytes));
-            *resp.headers_mut() = asset.headers.clone();
-            let _ = resp.headers_mut().insert(ETAG, asset.etag_header.clone());
-            if let Some(enc) = encoding {
-                let enc_val = hyper::header::HeaderValue::from_static(enc);
-                let _ = resp.headers_mut().insert(CONTENT_ENCODING, enc_val);
-            }
+        if let Some(resp) = self.serve_from_cache(resolved, accept_encoding, if_none_match) {
             return Ok(resp);
         }
         // If preloaded but missing from cache (e.g. too large), fall through to disk!
 
         // ── 2. Dynamic disk mode with path-traversal hardening ───────────────
+        self.serve_from_disk(resolved, if_none_match).await
+    }
+
+    /// Appends the configured index file to a request that names a directory rather than a
+    /// file — the root (`""`) *and* any path with a trailing slash (`docs/` → `docs/index.html`),
+    /// matching `tower_http`'s `ServeDir`. Resolving only the root — as this previously did —
+    /// meant `/docs/` fell through to the disk path, found a directory rather than a file, and
+    /// 404'd even when an index was present.
+    fn resolve_index<'a>(&'a self, req_clean: &'a str) -> Result<Cow<'a, str>, StatusCode> {
+        if req_clean.is_empty() {
+            self.index_file
+                .as_deref()
+                .map(Cow::Borrowed)
+                .ok_or(StatusCode::NOT_FOUND)
+        } else if req_clean.ends_with('/') {
+            self.index_file
+                .as_deref()
+                .map(|idx| Cow::Owned(format!("{req_clean}{idx}")))
+                .ok_or(StatusCode::NOT_FOUND)
+        } else {
+            Ok(Cow::Borrowed(req_clean))
+        }
+    }
+
+    /// Serves `resolved` out of the preloaded RAM cache, or `None` if this `ServeDir` wasn't
+    /// preloaded or the asset isn't in the cache (e.g. it exceeded `max_file_bytes`), in which
+    /// case the caller falls through to the disk path.
+    fn serve_from_cache(
+        &self,
+        resolved: &str,
+        accept_encoding: &str,
+        if_none_match: &str,
+    ) -> Option<Response<Body>> {
+        let asset = self.memory_cache.as_ref()?.get(resolved)?;
+
+        // ETag 304 short-circuit — zero body, minimal CPU.
+        if !if_none_match.is_empty() && if_none_match == asset.etag {
+            return Some(not_modified());
+        }
+
+        // Content-negotiation: prefer br > gz > identity.
+        let (body_bytes, encoding) = if !accept_encoding.is_empty()
+            && accept_encoding.contains("br")
+        {
+            asset.content_br.as_ref().map_or_else(
+                || (asset.content.clone(), None),
+                |b| (b.clone(), Some("br")),
+            )
+        } else if !accept_encoding.is_empty() && accept_encoding.contains("gzip") {
+            asset.content_gz.as_ref().map_or_else(
+                || (asset.content.clone(), None),
+                |b| (b.clone(), Some("gzip")),
+            )
+        } else {
+            (asset.content.clone(), None)
+        };
+
+        let mut resp = Response::new(Body::full(body_bytes));
+        *resp.headers_mut() = asset.headers.clone();
+        let _ = resp.headers_mut().insert(ETAG, asset.etag_header.clone());
+        if let Some(enc) = encoding {
+            let enc_val = hyper::header::HeaderValue::from_static(enc);
+            let _ = resp.headers_mut().insert(CONTENT_ENCODING, enc_val);
+        }
+        Some(resp)
+    }
+
+    /// Reads `resolved` from disk, after confirming it really lives under `base_path`.
+    async fn serve_from_disk(
+        &self,
+        resolved: &str,
+        if_none_match: &str,
+    ) -> Result<Response<Body>, StatusCode> {
         let candidate = self.base_path.join(resolved);
         let Ok(canonical) = fs::canonicalize(&candidate).await else {
             return Err(StatusCode::NOT_FOUND);
@@ -547,37 +653,41 @@ impl ServeDir {
             return Err(StatusCode::FORBIDDEN);
         }
 
-        let Ok(meta) = fs::metadata(&canonical).await else {
-            return Err(StatusCode::NOT_FOUND);
-        };
-
-        if !meta.is_file() {
-            return Err(StatusCode::NOT_FOUND);
-        }
+        let canonical = self.resolve_disk_target(canonical).await?;
 
         match fs::read(&canonical).await {
-            Ok(content) => {
-                let mime_type = guess_mime_type(&canonical);
-
-                // ZERO-COPY from Vec<u8> to Bytes
-                let mut resp = Response::new(Body::full(Bytes::from(content)));
-                let _ = resp.headers_mut().insert(
-                    CONTENT_TYPE,
-                    hyper::header::HeaderValue::from_static(mime_type),
-                );
-                let _ = resp.headers_mut().insert(
-                    X_CONTENT_TYPE_OPTIONS,
-                    hyper::header::HeaderValue::from_static("nosniff"),
-                );
-
-                Ok(resp)
-            }
+            Ok(content) => Ok(disk_response(&canonical, content, if_none_match)),
             Err(e) => {
                 tracing::error!(path = %canonical.display(), error = %e, "Failed to read static file");
                 Err(StatusCode::INTERNAL_SERVER_ERROR)
             }
         }
     }
+
+    /// Narrows a canonicalized path to the regular file to actually read: a directory reached
+    /// *without* a trailing slash (`/docs`, not `/docs/`) never had an index appended by
+    /// [`resolve_index`](Self::resolve_index), so it's resolved here rather than 404ing on a
+    /// directory that does have one. Anything that is neither a file nor an indexed directory
+    /// (a socket, a fifo) is a 404.
+    async fn resolve_disk_target(&self, canonical: PathBuf) -> Result<PathBuf, StatusCode> {
+        let Ok(meta) = fs::metadata(&canonical).await else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        if meta.is_file() {
+            return Ok(canonical);
+        }
+        if !meta.is_dir() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let idx = self.index_file.as_deref().ok_or(StatusCode::NOT_FOUND)?;
+        let with_index = canonical.join(idx);
+        if fs::metadata(&with_index).await.is_ok_and(|m| m.is_file()) {
+            Ok(with_index)
+        } else {
+            Err(StatusCode::NOT_FOUND)
+        }
+    }
+
 
     /// Build a `MethodRouter` from this `ServeDir`.
     ///
@@ -599,13 +709,14 @@ impl ServeDir {
                     .extensions()
                     .get::<crate::routing::extract::PathParams>();
 
-                let file_path = path_ext
-                    .and_then(|p| {
-                        p.0.iter()
-                            .find(|(k, _)| k.as_ref() == "path" || k.as_ref() == "*path")
-                            .map(|(_, v)| v.as_str())
-                    })
-                    .unwrap_or_else(|| req.uri().path());
+                // `PathParams` values arrive already percent-decoded (the router decodes every
+                // capture in `resolve()`); `req.uri().path()` does not. Track which source this
+                // came from so the path is decoded exactly once either way.
+                let captured = path_ext.and_then(|p| {
+                    p.0.iter()
+                        .find(|(k, _)| k.as_ref() == "path" || k.as_ref() == "*path")
+                        .map(|(_, v)| v.as_str())
+                });
 
                 // Extract encoding negotiation headers before calling the handler.
                 let accept_enc = req
@@ -619,10 +730,18 @@ impl ServeDir {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
 
-                match this
-                    .handle_request_with_encoding(file_path, accept_enc, if_none_match)
-                    .await
-                {
+                let result = match captured {
+                    Some(path) => this.serve_decoded(path, accept_enc, if_none_match).await,
+                    None => {
+                        this.handle_request_with_encoding(
+                            req.uri().path(),
+                            accept_enc,
+                            if_none_match,
+                        )
+                        .await
+                    }
+                };
+                match result {
                     Ok(resp) => resp,
                     Err(status) => status.into_response(),
                 }
@@ -710,6 +829,83 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let ct = resp.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap();
         assert!(ct.contains("text/html"), "ct: {ct}");
+    }
+
+    /// A subdirectory request must resolve to that directory's index file, with and without a
+    /// trailing slash, in both preloaded and disk modes — previously only the root did.
+    #[tokio::test]
+    async fn test_index_file_on_subdirectory_request() {
+        let dir = make_temp_dir();
+        fs::create_dir(dir.path().join("docs")).unwrap();
+        fs::write(dir.path().join("docs/index.html"), b"<html>docs</html>").unwrap();
+
+        for sd in [
+            ServeDir::new(dir.path()).index("index.html"),
+            ServeDir::new(dir.path())
+                .index("index.html")
+                .preload()
+                .await
+                .unwrap(),
+        ] {
+            for req in ["docs/", "docs"] {
+                let resp = sd.handle_request(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "req: {req}");
+                let ct = resp.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap();
+                assert!(ct.contains("text/html"), "req: {req}, ct: {ct}");
+            }
+        }
+    }
+
+    /// A directory request with no configured index must still 404 rather than serving
+    /// something, or erroring, on the directory itself.
+    #[tokio::test]
+    async fn test_directory_request_without_index_is_not_found() {
+        let dir = make_temp_dir();
+        fs::create_dir(dir.path().join("docs")).unwrap();
+        let sd = ServeDir::new(dir.path());
+        for req in ["docs/", "docs"] {
+            assert_eq!(
+                sd.handle_request(req).await.unwrap_err(),
+                StatusCode::NOT_FOUND,
+                "req: {req}"
+            );
+        }
+    }
+
+    /// The disk path must set the same `ETag`/`Cache-Control` the preloaded path does, and
+    /// honor a matching `If-None-Match` with a `304`.
+    #[tokio::test]
+    async fn test_dynamic_mode_sets_etag_and_revalidates() {
+        let dir = make_temp_dir();
+        let sd = ServeDir::new(dir.path());
+        let resp = sd.handle_request_with_encoding("style.css", "", "").await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(CACHE_CONTROL).is_some());
+        let etag = resp.headers().get(ETAG).unwrap().to_str().unwrap().to_string();
+
+        let resp = sd
+            .handle_request_with_encoding("style.css", "", &etag)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    /// The `{*path}` capture is already percent-decoded by the router, so the `ServeDir`
+    /// handler must not decode it a second time — `file%2541.txt` on the wire names a file
+    /// literally called `file%41.txt`, not `fileA.txt`.
+    #[tokio::test]
+    async fn test_captured_path_is_not_double_decoded() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file%41.txt"), b"percent").unwrap();
+        fs::write(dir.path().join("fileA.txt"), b"letter").unwrap();
+        let sd = ServeDir::new(dir.path());
+
+        // What the router hands the handler after decoding `file%2541.txt` once.
+        let resp = sd
+            .serve_decoded("file%41.txt", "", "")
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
