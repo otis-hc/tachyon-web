@@ -148,6 +148,9 @@ where
                 .max_frame_size(16384)
                 .max_concurrent_streams(200)
                 .keep_alive_timeout(REQUEST_TIMEOUT);
+            // RFC 8441: let `ws::WebSocketUpgrade` accept WebSocket-over-HTTP/2 requests.
+            #[cfg(feature = "ws")]
+            let _ = b.http2().enable_connect_protocol();
             b
         };
         #[cfg(all(feature = "http1", not(feature = "http2")))]
@@ -174,6 +177,8 @@ where
                 .max_frame_size(16384)
                 .max_concurrent_streams(200)
                 .keep_alive_timeout(REQUEST_TIMEOUT);
+            #[cfg(feature = "ws")]
+            let _ = b.enable_connect_protocol();
             b
         };
 
@@ -310,6 +315,8 @@ where
                         .max_frame_size(16384)
                         .max_concurrent_streams(200)
                         .keep_alive_timeout(REQUEST_TIMEOUT);
+                    #[cfg(feature = "ws")]
+                    let _ = builder.enable_connect_protocol();
 
                     if let Err(e) = builder.serve_connection(io, svc).await {
                         tracing::debug!("[https] HTTP/2 Connection error: {}", e);

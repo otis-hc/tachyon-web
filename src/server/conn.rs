@@ -31,9 +31,13 @@ where
 
     #[cfg(all(feature = "http1", feature = "http2"))]
     {
-        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-            .serve_connection_with_upgrades(io, svc)
-            .await?;
+        let mut builder =
+            hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+        // RFC 8441: advertise support for the extended CONNECT bootstrap so `ws::WebSocketUpgrade`
+        // can accept WebSocket-over-HTTP/2 requests.
+        #[cfg(feature = "ws")]
+        let _ = builder.http2().enable_connect_protocol();
+        builder.serve_connection_with_upgrades(io, svc).await?;
     }
     #[cfg(all(feature = "http1", not(feature = "http2")))]
     {
@@ -44,9 +48,11 @@ where
     }
     #[cfg(all(feature = "http2", not(feature = "http1")))]
     {
-        hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-            .serve_connection(io, svc)
-            .await?;
+        let mut builder =
+            hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
+        #[cfg(feature = "ws")]
+        let _ = builder.enable_connect_protocol();
+        builder.serve_connection(io, svc).await?;
     }
 
     Ok(())

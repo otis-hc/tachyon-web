@@ -6,8 +6,15 @@
 //! (or any of the other TLS entry points) exactly as you would for plain `ws://` with
 //! [`crate::Server::serve_http`]. There is nothing protocol-specific to configure.
 //!
-//! HTTP/2 and HTTP/3 do not support the RFC 6455 `Upgrade` mechanism used here, so
-//! [`WebSocketUpgrade`] only succeeds for HTTP/1.1 requests.
+//! With the `http2` feature enabled, [`WebSocketUpgrade`] also accepts the RFC 8441 bootstrap:
+//! an HTTP/2 extended `CONNECT` request with a `:protocol` pseudo-header of `websocket`. Once
+//! the tunnel is established the wire format is identical RFC 6455 framing either way, so
+//! handlers don't need to care which transport a given [`WebSocket`] came from. HTTP/3 does not
+//! define a WebSocket bootstrap and is not supported.
+//!
+//! The `permessage-deflate` extension (RFC 7692) is negotiated automatically whenever the client
+//! offers it — disable it with [`WebSocketUpgrade::deflate`] or tune it with
+//! [`WebSocketUpgrade::deflate_config`].
 //!
 //! # Example
 //!
@@ -32,6 +39,10 @@
 //! let _app: Router<()> = Router::new().route("/ws", get(handler));
 //! ```
 
+mod compat;
+mod deflate;
+mod socket;
+
 use crate::http::error::Error;
 use crate::http::response::Body;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -39,27 +50,37 @@ use hyper::http::request::Parts;
 use hyper::{Method, Response, StatusCode};
 use std::borrow::Cow;
 use std::future::Future;
-use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-use tokio_tungstenite::tungstenite::protocol;
+use tungstenite::handshake::derive_accept_key;
 
-pub use tokio_tungstenite::tungstenite::Message;
-pub use tokio_tungstenite::tungstenite::protocol::{
-    CloseFrame, WebSocketConfig, frame::coding::CloseCode,
-};
+pub use deflate::DeflateConfig;
+pub use socket::{Message, WebSocket};
+pub use tungstenite::protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode};
 
-/// Extractor for establishing a WebSocket connection out of an HTTP/1.1 request.
+/// Extractor for establishing a WebSocket connection out of an HTTP/1.1 (or, with the `http2`
+/// feature, HTTP/2 extended-`CONNECT`) request.
 ///
 /// See the [module docs](self) for an example.
 #[must_use]
 pub struct WebSocketUpgrade<F = DefaultOnFailedUpgrade> {
     config: WebSocketConfig,
     protocol: Option<HeaderValue>,
-    sec_websocket_key: HeaderValue,
+    kind: UpgradeKind,
     on_upgrade: hyper::upgrade::OnUpgrade,
     on_failed_upgrade: F,
     sec_websocket_protocol: Vec<HeaderValue>,
     origin: Option<HeaderValue>,
+    deflate_offers: Vec<deflate::Offer>,
+    deflate_enabled: bool,
+    deflate_config: DeflateConfig,
+}
+
+/// Which bootstrap produced this upgrade, and the bits of state each one needs to finish the
+/// handshake: HTTP/1.1 needs the client's key to derive `Sec-WebSocket-Accept`; the RFC 8441
+/// HTTP/2 path needs nothing extra (there is no accept-key concept — see RFC 8441 §5).
+enum UpgradeKind {
+    Http1 { sec_websocket_key: HeaderValue },
+    #[cfg(feature = "http2")]
+    Http2,
 }
 
 impl<F> std::fmt::Debug for WebSocketUpgrade<F> {
@@ -108,6 +129,21 @@ impl<F> WebSocketUpgrade<F> {
     /// Allow the server to accept unmasked frames (defaults to `false`).
     pub const fn accept_unmasked_frames(mut self, accept: bool) -> Self {
         self.config.accept_unmasked_frames = accept;
+        self
+    }
+
+    /// Enable or disable offering the `permessage-deflate` extension (RFC 7692) to the client.
+    /// Enabled by default; when the client doesn't offer it, this has no effect either way.
+    pub const fn deflate(mut self, enabled: bool) -> Self {
+        self.deflate_enabled = enabled;
+        self
+    }
+
+    /// Tune `permessage-deflate` parameters — context takeover and window size. See
+    /// [`DeflateConfig`]. No effect if [`deflate`](Self::deflate) is disabled or the client
+    /// didn't offer the extension.
+    pub const fn deflate_config(mut self, config: DeflateConfig) -> Self {
+        self.deflate_config = config;
         self
     }
 
@@ -162,11 +198,14 @@ impl<F> WebSocketUpgrade<F> {
         WebSocketUpgrade {
             config: self.config,
             protocol: self.protocol,
-            sec_websocket_key: self.sec_websocket_key,
+            kind: self.kind,
             on_upgrade: self.on_upgrade,
             on_failed_upgrade: callback,
             sec_websocket_protocol: self.sec_websocket_protocol,
             origin: self.origin,
+            deflate_offers: self.deflate_offers,
+            deflate_enabled: self.deflate_enabled,
+            deflate_config: self.deflate_config,
         }
     }
 
@@ -186,6 +225,10 @@ impl<F> WebSocketUpgrade<F> {
         let config = self.config;
         let on_failed_upgrade = self.on_failed_upgrade;
         let protocol = self.protocol.clone();
+        let agreement = self
+            .deflate_enabled
+            .then(|| deflate::negotiate(&self.deflate_offers, self.deflate_config))
+            .flatten();
 
         tokio::spawn(async move {
             let upgraded = match on_upgrade.await {
@@ -195,29 +238,39 @@ impl<F> WebSocketUpgrade<F> {
                     return;
                 }
             };
-            let upgraded = hyper_util::rt::TokioIo::new(upgraded);
-            let inner =
-                WebSocketStream::from_raw_socket(upgraded, protocol::Role::Server, Some(config))
-                    .await;
-            callback(WebSocket { inner, protocol }).await;
+            let io = hyper_util::rt::TokioIo::new(upgraded);
+            let deflate = agreement.map(deflate::PerMessageDeflate::new);
+            callback(WebSocket::new(io, protocol, config, deflate)).await;
         });
 
-        let response = Response::builder()
-            .status(StatusCode::SWITCHING_PROTOCOLS)
-            .header(header::CONNECTION, HeaderValue::from_static("upgrade"))
-            .header(header::UPGRADE, HeaderValue::from_static("websocket"))
-            .header(
-                header::SEC_WEBSOCKET_ACCEPT,
-                derive_accept_key(self.sec_websocket_key.as_bytes()),
-            )
-            .body(Body::empty())
-            .unwrap_or_else(|_| Response::new(Body::empty()));
+        let mut response = match self.kind {
+            UpgradeKind::Http1 { sec_websocket_key } => Response::builder()
+                .status(StatusCode::SWITCHING_PROTOCOLS)
+                .header(header::CONNECTION, HeaderValue::from_static("upgrade"))
+                .header(header::UPGRADE, HeaderValue::from_static("websocket"))
+                .header(
+                    header::SEC_WEBSOCKET_ACCEPT,
+                    derive_accept_key(sec_websocket_key.as_bytes()),
+                )
+                .body(Body::empty())
+                .unwrap_or_else(|_| Response::new(Body::empty())),
+            #[cfg(feature = "http2")]
+            UpgradeKind::Http2 => Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::empty())
+                .unwrap_or_else(|_| Response::new(Body::empty())),
+        };
 
-        let mut response = response;
         if let Some(protocol) = self.protocol {
             response
                 .headers_mut()
                 .insert(header::SEC_WEBSOCKET_PROTOCOL, protocol);
+        }
+        if let Some(agreement) = agreement {
+            response.headers_mut().insert(
+                header::SEC_WEBSOCKET_EXTENSIONS,
+                deflate::agreement_header_value(agreement),
+            );
         }
         response
     }
@@ -284,16 +337,22 @@ where
 
 impl WebSocketUpgrade<DefaultOnFailedUpgrade> {
     /// Build a [`WebSocketUpgrade`] from request parts, validating the RFC 6455 handshake
-    /// headers and pulling the pending [`hyper::upgrade::OnUpgrade`] out of the extensions.
+    /// headers (or, for HTTP/2 with the `http2` feature enabled, the RFC 8441 extended-`CONNECT`
+    /// bootstrap) and pulling the pending [`hyper::upgrade::OnUpgrade`] out of the extensions.
     ///
     /// # Errors
     ///
-    /// Returns a rejection if this isn't a well-formed HTTP/1.1 WebSocket upgrade request.
+    /// Returns a rejection if this isn't a well-formed WebSocket upgrade request.
     pub fn from_request_parts<S>(parts: &mut Parts, _state: &S) -> Result<Self, Error> {
+        #[cfg(feature = "http2")]
+        if parts.version == hyper::Version::HTTP_2 {
+            return Self::from_h2_request_parts(parts);
+        }
+
         if parts.version > hyper::Version::HTTP_11 {
             return Err(Error::Rejection {
                 status: StatusCode::UPGRADE_REQUIRED,
-                message: "WebSocket upgrades require HTTP/1.1".to_string(),
+                message: "WebSocket upgrades require HTTP/1.1 (or HTTP/2 extended CONNECT, with the `http2` feature enabled)".to_string(),
             });
         }
         if parts.method != Method::GET {
@@ -336,112 +395,85 @@ impl WebSocketUpgrade<DefaultOnFailedUpgrade> {
                 message: "Request couldn't be upgraded: no upgrade state was present".to_string(),
             })?;
 
-        let sec_websocket_protocol = parts
-            .headers
-            .get_all(header::SEC_WEBSOCKET_PROTOCOL)
-            .iter()
-            .flat_map(|val| val.as_bytes().split(|&b| b == b','))
-            .filter_map(|proto| HeaderValue::from_bytes(proto.trim_ascii()).ok())
-            .collect();
-
+        let sec_websocket_protocol = parse_sec_websocket_protocol(&parts.headers);
         let origin = parts.headers.get(header::ORIGIN).cloned();
+        let deflate_offers = deflate::parse_offers(&parts.headers);
 
         Ok(Self {
             config: WebSocketConfig::default(),
             protocol: None,
-            sec_websocket_key,
+            kind: UpgradeKind::Http1 { sec_websocket_key },
             on_upgrade,
             on_failed_upgrade: DefaultOnFailedUpgrade,
             sec_websocket_protocol,
             origin,
+            deflate_offers,
+            deflate_enabled: true,
+            deflate_config: DeflateConfig::default(),
+        })
+    }
+
+    /// The RFC 8441 bootstrap: an HTTP/2 extended `CONNECT` request (`:method: CONNECT`,
+    /// `:protocol: websocket`). Unlike HTTP/1.1, there is no `Sec-WebSocket-Key`/`-Accept`
+    /// handshake — HTTP/2 already requires a validated transport, so RFC 8441 §5 drops it.
+    #[cfg(feature = "http2")]
+    fn from_h2_request_parts(parts: &mut Parts) -> Result<Self, Error> {
+        if parts.method != Method::CONNECT {
+            return Err(Error::Rejection {
+                status: StatusCode::UPGRADE_REQUIRED,
+                message: "WebSocket upgrades over HTTP/2 require the extended CONNECT method (RFC 8441)".to_string(),
+            });
+        }
+        let is_websocket_protocol = parts
+            .extensions
+            .get::<hyper::ext::Protocol>()
+            .is_some_and(|p| p.as_str().eq_ignore_ascii_case("websocket"));
+        if !is_websocket_protocol {
+            return Err(Error::Rejection {
+                status: StatusCode::BAD_REQUEST,
+                message: "`:protocol` pseudo-header must be `websocket`".to_string(),
+            });
+        }
+        if !header_eq(&parts.headers, &header::SEC_WEBSOCKET_VERSION, "13") {
+            return Err(Error::Rejection {
+                status: StatusCode::BAD_REQUEST,
+                message: "`Sec-WebSocket-Version` header did not include '13'".to_string(),
+            });
+        }
+        let on_upgrade = parts
+            .extensions
+            .remove::<hyper::upgrade::OnUpgrade>()
+            .ok_or_else(|| Error::Rejection {
+                status: StatusCode::UPGRADE_REQUIRED,
+                message: "Request couldn't be upgraded: no upgrade state was present".to_string(),
+            })?;
+
+        let sec_websocket_protocol = parse_sec_websocket_protocol(&parts.headers);
+        let origin = parts.headers.get(header::ORIGIN).cloned();
+        let deflate_offers = deflate::parse_offers(&parts.headers);
+
+        Ok(Self {
+            config: WebSocketConfig::default(),
+            protocol: None,
+            kind: UpgradeKind::Http2,
+            on_upgrade,
+            on_failed_upgrade: DefaultOnFailedUpgrade,
+            sec_websocket_protocol,
+            origin,
+            deflate_offers,
+            deflate_enabled: true,
+            deflate_config: DeflateConfig::default(),
         })
     }
 }
 
-/// An established WebSocket connection.
-///
-/// See the [module docs](self) for an example.
-pub struct WebSocket {
-    inner: WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>,
-    protocol: Option<HeaderValue>,
-}
-
-impl std::fmt::Debug for WebSocket {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WebSocket").finish_non_exhaustive()
-    }
-}
-
-impl WebSocket {
-    /// Receive the next message. Returns `None` once the stream has closed.
-    pub async fn recv(&mut self) -> Option<Result<Message, Error>> {
-        use futures_util::StreamExt;
-        self.inner
-            .next()
-            .await
-            .map(|r| r.map_err(|e| Error::Internal(e.to_string())))
-    }
-
-    /// Send a message.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the underlying connection has been closed or a protocol
-    /// error occurs while writing.
-    pub async fn send(&mut self, msg: Message) -> Result<(), Error> {
-        use futures_util::SinkExt;
-        self.inner
-            .send(msg)
-            .await
-            .map_err(|e| Error::Internal(e.to_string()))
-    }
-
-    /// Flush any buffered outgoing messages.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the underlying connection has been closed or a protocol
-    /// error occurs while flushing.
-    pub async fn flush(&mut self) -> Result<(), Error> {
-        use futures_util::SinkExt;
-        self.inner
-            .flush()
-            .await
-            .map_err(|e| Error::Internal(e.to_string()))
-    }
-
-    /// Gracefully close the connection, consuming it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a protocol error occurs while closing.
-    pub async fn close(mut self) -> Result<(), Error> {
-        self.inner
-            .close(None)
-            .await
-            .map_err(|e| Error::Internal(e.to_string()))
-    }
-
-    /// The selected WebSocket subprotocol, if one was negotiated.
-    #[must_use]
-    pub const fn protocol(&self) -> Option<&HeaderValue> {
-        self.protocol.as_ref()
-    }
-
-    /// Split into independent sink and stream halves, for concurrent read/write tasks.
-    pub fn split(
-        self,
-    ) -> (
-        impl futures_util::Sink<Message, Error = Error> + Send,
-        impl futures_util::Stream<Item = Result<Message, Error>> + Send,
-    ) {
-        use futures_util::{SinkExt, StreamExt};
-        let (sink, stream) = self.inner.split();
-        (
-            sink.sink_map_err(|e| Error::Internal(e.to_string())),
-            stream.map(|r| r.map_err(|e| Error::Internal(e.to_string()))),
-        )
-    }
+fn parse_sec_websocket_protocol(headers: &HeaderMap) -> Vec<HeaderValue> {
+    headers
+        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .flat_map(|val| val.as_bytes().split(|&b| b == b','))
+        .filter_map(|proto| HeaderValue::from_bytes(proto.trim_ascii()).ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -684,5 +716,39 @@ mod tests {
     fn default_on_failed_upgrade_silently_ignores_the_error() {
         // Just proves `call` doesn't panic — this is the "silently ignore" default.
         DefaultOnFailedUpgrade.call(Error::Internal("boom".to_string()));
+    }
+
+    #[test]
+    fn deflate_is_offered_by_default_and_can_be_disabled() {
+        let mut parts = make_ws_parts();
+        let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap();
+        assert!(upgrade.deflate_enabled);
+        let upgrade = upgrade.deflate(false);
+        assert!(!upgrade.deflate_enabled);
+    }
+
+    #[test]
+    fn parses_permessage_deflate_offer_from_request() {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/ws")
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+            .header(
+                header::SEC_WEBSOCKET_EXTENSIONS,
+                "permessage-deflate; client_max_window_bits",
+            )
+            .body(())
+            .unwrap();
+        let on_upgrade = hyper::upgrade::on(&mut req);
+        let (mut parts, ()) = req.into_parts();
+        let _ = parts.extensions.insert(on_upgrade);
+
+        let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &()).unwrap();
+        assert_eq!(upgrade.deflate_offers.len(), 1);
+        let agreement = deflate::negotiate(&upgrade.deflate_offers, upgrade.deflate_config);
+        assert!(agreement.is_some());
     }
 }

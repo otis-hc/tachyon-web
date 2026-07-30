@@ -1,6 +1,6 @@
 [package]
 name = "tachyon-web"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 rust-version = "1.92"
 authors = ["Hacer"]
@@ -55,8 +55,9 @@ rustc-hash = "2"
 tower = { version = "0.5", default-features = false, features = ["util"], optional = true }
 
 # Optional WebSocket support (see the `ws` feature).
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 
 # Optional Server-Sent Events support (see the `sse` feature).
 futures-core = { version = "0.3", default-features = false, optional = true }
@@ -82,6 +83,7 @@ tokio = { version = "1", features = ["test-util"] }
 futures = "0.3"
 hyper = { version = "1", features = ["client", "http2"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [features]
 default = [
@@ -97,7 +99,7 @@ cookies = ["dep:cookie"]
 matched-path = []
 original-uri = []
 tower-log = ["tower?/log"]
-ws = ["dep:tokio-tungstenite", "dep:futures-util"]
+ws = ["dep:tungstenite", "dep:futures-util", "dep:flate2"]
 form = []
 query = []
 
@@ -165,9 +167,6 @@ unimplemented = "deny"
 [[example]]
 name = "onion_i2p_server"
 required-features = ["tor", "i2p"]
-
-[profile.test]
-debug = "line-tables-only"
 
 [package.metadata.docs.rs]
 all-features = true
