@@ -523,9 +523,7 @@ impl ServeDir {
 
             let mut resp = Response::new(Body::full(body_bytes));
             *resp.headers_mut() = asset.headers.clone();
-            let _ = resp
-                .headers_mut()
-                .insert(ETAG, asset.etag_header.clone());
+            let _ = resp.headers_mut().insert(ETAG, asset.etag_header.clone());
             if let Some(enc) = encoding {
                 let enc_val = hyper::header::HeaderValue::from_static(enc);
                 let _ = resp.headers_mut().insert(CONTENT_ENCODING, enc_val);

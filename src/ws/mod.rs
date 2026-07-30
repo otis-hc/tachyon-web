@@ -78,7 +78,9 @@ pub struct WebSocketUpgrade<F = DefaultOnFailedUpgrade> {
 /// handshake: HTTP/1.1 needs the client's key to derive `Sec-WebSocket-Accept`; the RFC 8441
 /// HTTP/2 path needs nothing extra (there is no accept-key concept — see RFC 8441 §5).
 enum UpgradeKind {
-    Http1 { sec_websocket_key: HeaderValue },
+    Http1 {
+        sec_websocket_key: HeaderValue,
+    },
     #[cfg(feature = "http2")]
     Http2,
 }
@@ -421,7 +423,9 @@ impl WebSocketUpgrade<DefaultOnFailedUpgrade> {
         if parts.method != Method::CONNECT {
             return Err(Error::Rejection {
                 status: StatusCode::UPGRADE_REQUIRED,
-                message: "WebSocket upgrades over HTTP/2 require the extended CONNECT method (RFC 8441)".to_string(),
+                message:
+                    "WebSocket upgrades over HTTP/2 require the extended CONNECT method (RFC 8441)"
+                        .to_string(),
             });
         }
         let is_websocket_protocol = parts

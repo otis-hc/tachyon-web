@@ -96,8 +96,9 @@ where
 {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut read_buf = ReadBuf::new(buf);
-        match self.with_context(&Direction::Read, |cx, stream| stream.poll_read(cx, &mut read_buf))
-        {
+        match self.with_context(&Direction::Read, |cx, stream| {
+            stream.poll_read(cx, &mut read_buf)
+        }) {
             Poll::Ready(Ok(())) => Ok(read_buf.filled().len()),
             Poll::Ready(Err(err)) => Err(err),
             Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),

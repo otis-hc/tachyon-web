@@ -65,6 +65,57 @@ async fn test_ws_echo_over_plain_http() {
     ws_stream.close(None).await.unwrap();
 }
 
+/// Sends a message as many small fragments (well past the server's internal per-`poll_recv`
+/// cooperative-yield budget) to prove the fragment reassembly loop survives being forced to
+/// yield to the executor mid-message and pick back up correctly, rather than losing or
+/// duplicating fragments across the yield boundary.
+#[tokio::test]
+async fn test_ws_reassembles_many_small_fragments_across_yield_boundary() {
+    use tokio_tungstenite::tungstenite::Message as RawMessage;
+    use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data as OpData, OpCode};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::new(echo_app());
+    tokio::spawn(async move {
+        let _ = server.serve_http(listener).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let url = format!("ws://{addr}/ws");
+    let (mut ws_stream, _response) = tokio_tungstenite::client_async(url, tcp).await.unwrap();
+
+    // Comfortably more fragments than `socket::RECV_YIELD_BUDGET` (128), so the server's
+    // `poll_recv` is guaranteed to hit its budget and yield at least once mid-message.
+    const FRAGMENTS: usize = 300;
+
+    ws_stream
+        .send(RawMessage::Frame(Frame::message(
+            b"start-".to_vec(),
+            OpCode::Data(OpData::Text),
+            false,
+        )))
+        .await
+        .unwrap();
+    for i in 0..FRAGMENTS {
+        let is_last = i == FRAGMENTS - 1;
+        ws_stream
+            .send(RawMessage::Frame(Frame::message(
+                b"x".to_vec(),
+                OpCode::Data(OpData::Continue),
+                is_last,
+            )))
+            .await
+            .unwrap();
+    }
+
+    let msg = ws_stream.next().await.unwrap().unwrap();
+    let expected = format!("start-{}", "x".repeat(FRAGMENTS));
+    assert_eq!(msg, tungstenite::Message::text(expected));
+}
+
 #[tokio::test]
 async fn test_ws_protocol_negotiation() {
     let app = Router::new().route(
