@@ -81,9 +81,14 @@ where
     resp
 }
 
-/// Strips the `:port` suffix from a `Host` header value, if present.
+/// Strips the `:port` suffix from a `Host` header value, if present. An IPv6 literal is
+/// bracketed (`[::1]:8080`), so it's the brackets — not the first colon, of which the address
+/// itself has several — that delimit the host there.
 fn host_without_port(host: &str) -> &str {
-    host.split(':').next().unwrap_or(host)
+    host.strip_prefix('[').map_or_else(
+        || host.split(':').next().unwrap_or(host),
+        |v6| v6.split_once(']').map_or(v6, |(h, _)| h),
+    )
 }
 
 /// Case-insensitive suffix check, since `host` isn't necessarily lowercased by every caller
@@ -163,18 +168,46 @@ fn check_no_clearnet_leak(
     Ok(())
 }
 
-/// Extracts the host from an absolute `scheme://host[:port][/...]` URL. Returns `None` for
-/// anything that isn't an absolute URL (a relative path like `/foo`, or `*`/`null` as seen in
-/// `Access-Control-Allow-Origin`) — those can't point at a different origin, so there's nothing
-/// to check.
+/// Whether `s` is syntactically a URL scheme (RFC 3986 §3.1) — used to tell `https://host` apart
+/// from a path that merely happens to contain a colon.
+fn is_url_scheme(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(char::is_alphabetic)
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Extracts the host from a URL carrying an authority component — `scheme://host[:port][/...]`
+/// **and** the scheme-relative `//host[:port][/...]`. Returns `None` for anything that can't
+/// name a different origin (a relative path like `/foo`, or `*`/`null` as seen in
+/// `Access-Control-Allow-Origin`), so there's nothing to check.
+///
+/// Scheme-relative URLs matter as much as fully absolute ones here and were previously missed
+/// entirely: `Location: //example.com/` is resolved by every browser against the *current*
+/// scheme, so it navigates off the `.onion`/`.i2p` origin to a clearnet host exactly like
+/// `https://example.com/` would — it just doesn't contain `://` for the old check to find.
+/// Backslashes are accepted wherever a browser accepts them in place of `/` (WHATWG URL treats
+/// `https:\\host` and `https:/\host` as authority-introducing), so a leak can't hide behind one.
 fn absolute_url_host(value: &str) -> Option<&str> {
-    let after_scheme = value.split_once("://")?.1;
-    let host_and_rest = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or(after_scheme);
+    let value = value.trim();
+    let after_scheme = match value.split_once(':') {
+        Some((scheme, rest)) if is_url_scheme(scheme) => rest,
+        _ => value,
+    };
+    // Two of any mix of `/` and `\` introduce the authority.
+    let mut authority_chars = after_scheme.chars();
+    let is_sep = |c: Option<char>| matches!(c, Some('/' | '\\'));
+    if !is_sep(authority_chars.next()) || !is_sep(authority_chars.next()) {
+        return None;
+    }
+    let rest = authority_chars.as_str();
+
+    let host_and_rest = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
     let host_and_port = host_and_rest.rsplit('@').next().unwrap_or(host_and_rest);
-    let host = host_and_port.split(':').next().unwrap_or(host_and_port);
+    // IPv6 literals are bracketed (`[::1]:8080`); elsewhere the first colon starts the port.
+    let host = host_and_port.strip_prefix('[').map_or_else(
+        || host_and_port.split(':').next().unwrap_or(host_and_port),
+        |v6| v6.split_once(']').map_or(v6, |(h, _)| h),
+    );
     (!host.is_empty()).then_some(host)
 }
 
@@ -198,6 +231,78 @@ mod tests {
             .header(header::HOST, host)
             .body(Body::empty())
             .unwrap()
+    }
+
+    /// A scheme-relative `Location` leaks the operator's clearnet host exactly like a fully
+    /// absolute one — every browser resolves `//example.com/` against the current scheme and
+    /// navigates straight off the onion origin. It contains no `://`, so the old check never
+    /// looked at it at all.
+    #[tokio::test]
+    async fn scheme_relative_location_is_caught_as_a_leak() {
+        for leak in [
+            "//example.com/admin",
+            r"\\example.com/admin",
+            r"/\example.com/admin",
+            "HTTPS://example.com/admin",
+        ] {
+            let app = build_app(move || async move {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(LOCATION, leak)
+                    .body(Body::empty())
+                    .unwrap()
+            });
+            let resp = app.handle_request(req_with_host("abc.onion")).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "leak not caught: {leak}"
+            );
+        }
+    }
+
+    /// The flip side: a same-origin or genuinely relative redirect must pass through untouched,
+    /// or the guard would break every ordinary redirect on the site.
+    #[tokio::test]
+    async fn same_origin_and_relative_locations_pass_through() {
+        for ok in [
+            "/dashboard",
+            "http://abc.onion/dashboard",
+            "//abc.onion/dashboard",
+            "http://other.i2p/",
+        ] {
+            let app = build_app(move || async move {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(LOCATION, ok)
+                    .body(Body::empty())
+                    .unwrap()
+            });
+            let resp = app.handle_request(req_with_host("abc.onion")).await;
+            assert_eq!(resp.status(), StatusCode::FOUND, "wrongly rejected: {ok}");
+        }
+    }
+
+    #[test]
+    fn absolute_url_host_parses_ipv6_and_userinfo() {
+        assert_eq!(
+            absolute_url_host("https://[2001:db8::1]:8443/x"),
+            Some("2001:db8::1")
+        );
+        assert_eq!(
+            absolute_url_host("https://user:pw@example.com/x"),
+            Some("example.com")
+        );
+        // Not authority-bearing: nothing that can name another origin.
+        assert_eq!(absolute_url_host("/relative/path"), None);
+        assert_eq!(absolute_url_host("*"), None);
+        assert_eq!(absolute_url_host("null"), None);
+    }
+
+    #[test]
+    fn host_without_port_handles_ipv6_literals() {
+        assert_eq!(host_without_port("abc.onion:8080"), "abc.onion");
+        assert_eq!(host_without_port("[2001:db8::1]:8080"), "2001:db8::1");
     }
 
     #[tokio::test]

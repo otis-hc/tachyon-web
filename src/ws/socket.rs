@@ -344,7 +344,11 @@ impl WebSocket {
         // non-final frame could sit in memory unbounded whenever `max_frame_size` is configured
         // larger than `max_message_size`.
         self.check_message_size(buffer.len())?;
-        self.fragment = Some(Fragment { opcode: data, compressed: header.rsv1, buffer });
+        self.fragment = Some(Fragment {
+            opcode: data,
+            compressed: header.rsv1,
+            buffer,
+        });
         Ok(None)
     }
 
@@ -366,8 +370,11 @@ impl WebSocket {
         if !header.is_final {
             return Ok(None);
         }
-        let Fragment { opcode, compressed, buffer } =
-            self.fragment.take().unwrap_or_else(|| unreachable!());
+        let Fragment {
+            opcode,
+            compressed,
+            buffer,
+        } = self.fragment.take().unwrap_or_else(|| unreachable!());
         self.finish_message(opcode, compressed, buffer.freeze())
     }
 

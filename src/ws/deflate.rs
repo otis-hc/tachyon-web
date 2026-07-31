@@ -230,7 +230,7 @@ impl PerMessageDeflate {
         let total_in_before = self.compress.total_in();
         let mut out = Vec::with_capacity(data.len() + 32);
         loop {
-            grow(&mut out, 1024.max(data.len()));
+            grow(&mut out, 1024.max(data.len()), usize::MAX);
             let status = self
                 .compress
                 .compress_vec(data, &mut out, FlushCompress::Sync)
@@ -265,10 +265,19 @@ impl PerMessageDeflate {
         input.extend_from_slice(data);
         input.extend_from_slice(&DEFLATE_TAIL);
 
+        // One byte past `max_size`, so a message that overruns the limit still has somewhere to
+        // land and be *detected* by the `out.len() > max_size` check below, rather than the
+        // buffer wedging exactly at the limit with no room left to make progress.
+        let capacity_limit = max_size.saturating_add(1);
         let total_in_before = self.decompress.total_in();
-        let mut out = Vec::with_capacity((data.len() * 3 + 32).min(max_size));
+        let mut out = Vec::with_capacity(
+            data.len()
+                .saturating_mul(3)
+                .saturating_add(32)
+                .min(capacity_limit),
+        );
         loop {
-            grow(&mut out, 1024);
+            grow(&mut out, 1024, capacity_limit);
             let consumed_before =
                 usize::try_from(self.decompress.total_in() - total_in_before).unwrap_or(usize::MAX);
             let status = self
@@ -306,19 +315,25 @@ impl PerMessageDeflate {
 }
 
 /// Reserves more spare capacity in `out`, doubling what's already there (or `min_initial` on the
-/// first call) — geometric growth means a large payload needing several `compress_vec`/
-/// `decompress_vec` rounds costs O(log n) reallocations instead of O(n).
-fn grow(out: &mut Vec<u8>, min_initial: usize) {
-    let additional = out.capacity().max(min_initial);
-    out.reserve(additional);
+/// first call) but never past `max_capacity` — geometric growth means a large payload needing
+/// several `compress_vec`/`decompress_vec` rounds costs O(log n) reallocations instead of O(n),
+/// while the ceiling keeps decompression from allocating ~2× the configured message limit in
+/// slack capacity (the doubling overshoots, and the limit is only checked against `out.len()`
+/// *after* a round) before that limit is enforced.
+fn grow(out: &mut Vec<u8>, min_initial: usize, max_capacity: usize) {
+    let current = out.capacity();
+    let target = current
+        .saturating_add(current.max(min_initial))
+        .min(max_capacity);
+    if target > current {
+        out.reserve(target - current);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::{
-        Agreement, DeflateConfig, PerMessageDeflate, negotiate, parse_offers,
-    };
+    use super::{Agreement, DeflateConfig, PerMessageDeflate, negotiate, parse_offers};
     use hyper::header::{HeaderMap, HeaderValue, SEC_WEBSOCKET_EXTENSIONS};
 
     fn offers_from(value: &'static str) -> Vec<super::Offer> {
@@ -337,7 +352,10 @@ mod tests {
         assert_eq!(agreement.server_max_window_bits, 10);
         let header = super::agreement_header_value(agreement);
         assert!(
-            header.to_str().unwrap().contains("server_max_window_bits=10"),
+            header
+                .to_str()
+                .unwrap()
+                .contains("server_max_window_bits=10"),
             "header: {header:?}"
         );
     }
@@ -350,7 +368,10 @@ mod tests {
             server_max_window_bits: 9,
             ..DeflateConfig::default()
         };
-        assert_eq!(negotiate(&offers, config).unwrap().server_max_window_bits, 9);
+        assert_eq!(
+            negotiate(&offers, config).unwrap().server_max_window_bits,
+            9
+        );
     }
 
     #[test]

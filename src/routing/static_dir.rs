@@ -120,6 +120,70 @@ fn is_safe_path(base: &Path, candidate: &Path) -> bool {
     candidate.starts_with(base)
 }
 
+/// Files at or below this size are read into one buffer and served from memory; anything larger
+/// is streamed off disk in [`STREAM_CHUNK`]-sized frames.
+///
+/// Without a cutoff, the disk path called `fs::read`, buffering the *whole* file per in-flight
+/// request — so N concurrent requests for one large asset cost N × its size in resident memory,
+/// and a directory containing a multi-GiB file was an unauthenticated way to push the process
+/// into the OOM killer with a handful of parallel `GET`s. Streaming makes the per-request cost
+/// constant regardless of file size.
+const STREAM_THRESHOLD: u64 = 1024 * 1024;
+
+/// Chunk size used when streaming a file off disk.
+const STREAM_CHUNK: usize = 64 * 1024;
+
+/// Whether `accept_encoding` positively accepts `token`.
+///
+/// This is a real token match against each comma-separated coding, honoring `q=0`. The previous
+/// `accept_encoding.contains("br")` substring test was wrong in both directions: it matched a
+/// coding that merely *contained* the token, and it ignored `q=0` — which is precisely how a
+/// client says it cannot decode a coding, so answering `Accept-Encoding: br;q=0` with a brotli
+/// body handed the client bytes it had explicitly said it would not be able to read.
+fn accepts_encoding(accept_encoding: &str, token: &str) -> bool {
+    accept_encoding.split(',').any(|part| {
+        let mut params = part.split(';').map(str::trim);
+        params
+            .next()
+            .is_some_and(|coding| coding.eq_ignore_ascii_case(token))
+            && !params.any(is_q_zero)
+    })
+}
+
+/// A `q=0` parameter in any of its equivalent spellings (`q=0`, `q=0.0`, `q=0.000`) — an
+/// explicit refusal of the coding it qualifies.
+fn is_q_zero(param: &str) -> bool {
+    param.split_once('=').is_some_and(|(key, value)| {
+        key.trim().eq_ignore_ascii_case("q") && value.trim().parse::<f32>().is_ok_and(|q| q <= 0.0)
+    })
+}
+
+/// Whether `if_none_match` should suppress the body, per RFC 9110 §13.1.2.
+///
+/// The header is a comma-separated *list* of entity tags, or the wildcard `*`, and tags are
+/// compared with the weak comparison function (so a `W/`-prefixed tag matches the same entity).
+/// Comparing the raw header against a single tag for string equality — as this did — silently
+/// failed to revalidate for any client that sent more than one tag, sent `*`, or weakened its
+/// tag, re-sending the full body every time instead of a `304`.
+fn if_none_match_matches(if_none_match: &str, etag: &str) -> bool {
+    let header = if_none_match.trim();
+    if header.is_empty() {
+        return false;
+    }
+    if header == "*" {
+        return true;
+    }
+    let etag = strip_weak(etag);
+    header
+        .split(',')
+        .any(|candidate| strip_weak(candidate.trim()) == etag)
+}
+
+/// Drops the `W/` weakness indicator from an entity tag, leaving the quoted opaque value.
+fn strip_weak(tag: &str) -> &str {
+    tag.strip_prefix("W/").unwrap_or(tag)
+}
+
 // ─── StaticAsset ──────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug)]
@@ -456,13 +520,18 @@ fn cache_control_for(mime_type: &str) -> &'static str {
 /// about the request — so an oversized asset silently became uncacheable and unconditional.
 fn disk_response(path: &Path, content: Vec<u8>, if_none_match: &str) -> Response<Body> {
     let etag = make_etag(&content);
-    if !if_none_match.is_empty() && if_none_match == etag {
+    if if_none_match_matches(if_none_match, &etag) {
         return not_modified();
     }
-
-    let mime_type = guess_mime_type(path);
     // ZERO-COPY from Vec<u8> to Bytes
-    let mut resp = Response::new(Body::full(Bytes::from(content)));
+    finish_disk_response(path, Body::full(Bytes::from(content)), &etag)
+}
+
+/// Applies the shared `Content-Type`/`nosniff`/`Cache-Control`/`ETag` headers to a disk-served
+/// body, whether that body was buffered whole or is being streamed.
+fn finish_disk_response(path: &Path, body: Body, etag: &str) -> Response<Body> {
+    let mime_type = guess_mime_type(path);
+    let mut resp = Response::new(body);
     let headers = resp.headers_mut();
     let _ = headers.insert(
         CONTENT_TYPE,
@@ -476,10 +545,83 @@ fn disk_response(path: &Path, content: Vec<u8>, if_none_match: &str) -> Response
         CACHE_CONTROL,
         hyper::header::HeaderValue::from_static(cache_control_for(mime_type)),
     );
-    if let Ok(etag_value) = hyper::header::HeaderValue::from_str(&etag) {
+    if let Ok(etag_value) = hyper::header::HeaderValue::from_str(etag) {
         let _ = headers.insert(ETAG, etag_value);
     }
     resp
+}
+
+/// A response body that reads a file off disk incrementally instead of buffering it whole.
+///
+/// `size_hint` stays exact (counting down `remaining`), so hyper still emits a real
+/// `Content-Length` rather than falling back to chunked transfer encoding.
+struct FileBody {
+    file: tokio::fs::File,
+    /// Reused read buffer — one allocation for the whole response, not one per frame.
+    buf: Box<[u8]>,
+    remaining: u64,
+}
+
+impl hyper::body::Body for FileBody {
+    type Data = Bytes;
+    type Error = crate::http::error::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        use std::task::Poll;
+        use tokio::io::AsyncRead;
+
+        let this = self.get_mut();
+        if this.remaining == 0 {
+            return Poll::Ready(None);
+        }
+        let mut read_buf = tokio::io::ReadBuf::new(&mut this.buf);
+        match std::pin::Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(crate::http::error::Error::Internal(
+                e.to_string(),
+            )))),
+            Poll::Ready(Ok(())) => {
+                let filled = read_buf.filled();
+                if filled.is_empty() {
+                    // Truncated relative to the length we advertised: the file shrank mid-read.
+                    // Ending the body here is the only honest option — hyper will treat the
+                    // short body as a connection error rather than framing a lie as success.
+                    this.remaining = 0;
+                    return Poll::Ready(None);
+                }
+                this.remaining = this
+                    .remaining
+                    .saturating_sub(u64::try_from(filled.len()).unwrap_or(u64::MAX));
+                Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::copy_from_slice(
+                    filled,
+                )))))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining == 0
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact(self.remaining)
+    }
+}
+
+/// An `ETag` for a file served without reading its contents, derived from the length and
+/// modification time its metadata reports — the same change-detection strength as
+/// [`make_etag`], which the streaming path can't use because it never holds the full body.
+fn metadata_etag(meta: &std::fs::Metadata) -> String {
+    let len = meta.len();
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    format!("\"{len:x}-{modified:x}\"")
 }
 
 /// Produce a lightweight `ETag` string from content: `"<len>-<first8hex>"`.
@@ -602,19 +744,17 @@ impl ServeDir {
         let asset = self.memory_cache.as_ref()?.get(resolved)?;
 
         // ETag 304 short-circuit — zero body, minimal CPU.
-        if !if_none_match.is_empty() && if_none_match == asset.etag {
+        if if_none_match_matches(if_none_match, &asset.etag) {
             return Some(not_modified());
         }
 
         // Content-negotiation: prefer br > gz > identity.
-        let (body_bytes, encoding) = if !accept_encoding.is_empty()
-            && accept_encoding.contains("br")
-        {
+        let (body_bytes, encoding) = if accepts_encoding(accept_encoding, "br") {
             asset.content_br.as_ref().map_or_else(
                 || (asset.content.clone(), None),
                 |b| (b.clone(), Some("br")),
             )
-        } else if !accept_encoding.is_empty() && accept_encoding.contains("gzip") {
+        } else if accepts_encoding(accept_encoding, "gzip") {
             asset.content_gz.as_ref().map_or_else(
                 || (asset.content.clone(), None),
                 |b| (b.clone(), Some("gzip")),
@@ -653,7 +793,13 @@ impl ServeDir {
             return Err(StatusCode::FORBIDDEN);
         }
 
-        let canonical = self.resolve_disk_target(canonical).await?;
+        let (canonical, meta) = self.resolve_disk_target(canonical).await?;
+
+        // Large files are streamed rather than buffered, so one request's memory cost is a
+        // fixed `STREAM_CHUNK` no matter how big the file is. See `STREAM_THRESHOLD`.
+        if meta.len() > STREAM_THRESHOLD {
+            return Self::stream_from_disk(&canonical, &meta, if_none_match).await;
+        }
 
         match fs::read(&canonical).await {
             Ok(content) => Ok(disk_response(&canonical, content, if_none_match)),
@@ -664,30 +810,54 @@ impl ServeDir {
         }
     }
 
+    /// Serves a file as a [`FileBody`] stream, using a metadata-derived `ETag` since the content
+    /// is never held in full.
+    async fn stream_from_disk(
+        canonical: &Path,
+        meta: &std::fs::Metadata,
+        if_none_match: &str,
+    ) -> Result<Response<Body>, StatusCode> {
+        let etag = metadata_etag(meta);
+        if if_none_match_matches(if_none_match, &etag) {
+            return Ok(not_modified());
+        }
+        let file = fs::File::open(canonical).await.map_err(|e| {
+            tracing::error!(path = %canonical.display(), error = %e, "Failed to open static file");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        let body = Body::stream(FileBody {
+            file,
+            buf: vec![0u8; STREAM_CHUNK].into_boxed_slice(),
+            remaining: meta.len(),
+        });
+        Ok(finish_disk_response(canonical, body, &etag))
+    }
+
     /// Narrows a canonicalized path to the regular file to actually read: a directory reached
     /// *without* a trailing slash (`/docs`, not `/docs/`) never had an index appended by
     /// [`resolve_index`](Self::resolve_index), so it's resolved here rather than 404ing on a
     /// directory that does have one. Anything that is neither a file nor an indexed directory
     /// (a socket, a fifo) is a 404.
-    async fn resolve_disk_target(&self, canonical: PathBuf) -> Result<PathBuf, StatusCode> {
+    async fn resolve_disk_target(
+        &self,
+        canonical: PathBuf,
+    ) -> Result<(PathBuf, std::fs::Metadata), StatusCode> {
         let Ok(meta) = fs::metadata(&canonical).await else {
             return Err(StatusCode::NOT_FOUND);
         };
         if meta.is_file() {
-            return Ok(canonical);
+            return Ok((canonical, meta));
         }
         if !meta.is_dir() {
             return Err(StatusCode::NOT_FOUND);
         }
         let idx = self.index_file.as_deref().ok_or(StatusCode::NOT_FOUND)?;
         let with_index = canonical.join(idx);
-        if fs::metadata(&with_index).await.is_ok_and(|m| m.is_file()) {
-            Ok(with_index)
-        } else {
-            Err(StatusCode::NOT_FOUND)
+        match fs::metadata(&with_index).await {
+            Ok(idx_meta) if idx_meta.is_file() => Ok((with_index, idx_meta)),
+            _ => Err(StatusCode::NOT_FOUND),
         }
     }
-
 
     /// Build a `MethodRouter` from this `ServeDir`.
     ///
@@ -878,10 +1048,19 @@ mod tests {
     async fn test_dynamic_mode_sets_etag_and_revalidates() {
         let dir = make_temp_dir();
         let sd = ServeDir::new(dir.path());
-        let resp = sd.handle_request_with_encoding("style.css", "", "").await.unwrap();
+        let resp = sd
+            .handle_request_with_encoding("style.css", "", "")
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers().get(CACHE_CONTROL).is_some());
-        let etag = resp.headers().get(ETAG).unwrap().to_str().unwrap().to_string();
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
 
         let resp = sd
             .handle_request_with_encoding("style.css", "", &etag)
@@ -901,10 +1080,7 @@ mod tests {
         let sd = ServeDir::new(dir.path());
 
         // What the router hands the handler after decoding `file%2541.txt` once.
-        let resp = sd
-            .serve_decoded("file%41.txt", "", "")
-            .await
-            .unwrap();
+        let resp = sd.serve_decoded("file%41.txt", "", "").await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
@@ -971,6 +1147,126 @@ mod tests {
         for (filename, expected) in cases {
             let path = Path::new(filename);
             assert_eq!(guess_mime_type(path), expected, "failed on {filename}");
+        }
+    }
+
+    /// `Accept-Encoding` must be matched as a list of tokens with `q` values, not as a
+    /// substring. `q=0` is an explicit refusal — answering it with that coding hands the
+    /// client a body it just said it cannot decode.
+    #[test]
+    fn test_accepts_encoding_honors_tokens_and_q_values() {
+        assert!(accepts_encoding("gzip, br", "br"));
+        assert!(accepts_encoding("br;q=1.0, gzip;q=0.5", "gzip"));
+        assert!(accepts_encoding("BR", "br"), "codings are case-insensitive");
+        // Explicit refusals.
+        assert!(!accepts_encoding("br;q=0", "br"));
+        assert!(!accepts_encoding("gzip, br;q=0.000", "br"));
+        // Not a token match, only a substring one.
+        assert!(!accepts_encoding("brotli", "br"));
+        assert!(!accepts_encoding("x-gzip", "gzip"));
+        assert!(!accepts_encoding("", "br"));
+    }
+
+    /// A large file must be served without ever holding its full contents in memory, and must
+    /// still carry an exact `Content-Length` (from the streaming body's `size_hint`) rather
+    /// than silently degrading to chunked encoding.
+    #[tokio::test]
+    async fn test_large_file_is_streamed_with_exact_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = usize::try_from(STREAM_THRESHOLD).unwrap() + 4096;
+        fs::write(dir.path().join("big.bin"), vec![7u8; size]).unwrap();
+        let sd = ServeDir::new(dir.path());
+
+        let resp = sd.handle_request("big.bin").await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(matches!(resp.body(), Body::Stream(_)), "should stream");
+        assert_eq!(
+            hyper::body::Body::size_hint(resp.body()).exact(),
+            Some(u64::try_from(size).unwrap())
+        );
+
+        // The streamed bytes must still be the whole, correct file.
+        let collected = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(collected.len(), size);
+        assert!(collected.iter().all(|&b| b == 7));
+    }
+
+    /// The streaming path derives its `ETag` from metadata rather than content, but must still
+    /// revalidate — a `304` on a matching `If-None-Match` is the entire point of sending one.
+    #[tokio::test]
+    async fn test_large_file_revalidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = usize::try_from(STREAM_THRESHOLD).unwrap() + 1;
+        fs::write(dir.path().join("big.bin"), vec![0u8; size]).unwrap();
+        let sd = ServeDir::new(dir.path());
+
+        let resp = sd
+            .handle_request_with_encoding("big.bin", "", "")
+            .await
+            .unwrap();
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let resp = sd
+            .handle_request_with_encoding("big.bin", "", &etag)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    /// `If-None-Match` is a *list*, may be `*`, and compares weakly (RFC 9110 §13.1.2).
+    /// Treating it as one opaque string re-sent the whole body to any client doing any of
+    /// those three perfectly legal things.
+    #[tokio::test]
+    async fn test_if_none_match_list_wildcard_and_weak_tags() {
+        let dir = make_temp_dir();
+        for sd in [
+            ServeDir::new(dir.path()),
+            ServeDir::new(dir.path()).preload().await.unwrap(),
+        ] {
+            let resp = sd
+                .handle_request_with_encoding("style.css", "", "")
+                .await
+                .unwrap();
+            let etag = resp
+                .headers()
+                .get(ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+
+            for header in [
+                etag.clone(),
+                format!("\"other\", {etag}"),
+                format!("W/{etag}"),
+                "*".to_string(),
+            ] {
+                let resp = sd
+                    .handle_request_with_encoding("style.css", "", &header)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::NOT_MODIFIED,
+                    "If-None-Match: {header}"
+                );
+            }
+
+            // A non-matching tag must still get the full body.
+            let resp = sd
+                .handle_request_with_encoding("style.css", "", "\"nope\"")
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
         }
     }
 

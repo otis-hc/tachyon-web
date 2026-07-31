@@ -31,6 +31,10 @@ where
 
     #[cfg(all(feature = "http1", feature = "http2"))]
     {
+        // Only the `ws` branch below needs `&mut`, so without that feature the binding is
+        // immutable — and `unused_mut` is denied crate-wide, which broke every `tor`/`i2p`
+        // build that didn't also enable `ws`.
+        #[cfg_attr(not(feature = "ws"), allow(unused_mut))]
         let mut builder =
             hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
         // RFC 8441: advertise support for the extended CONNECT bootstrap so `ws::WebSocketUpgrade`
@@ -48,6 +52,8 @@ where
     }
     #[cfg(all(feature = "http2", not(feature = "http1")))]
     {
+        // As above: `mut` is only load-bearing under `ws`.
+        #[cfg_attr(not(feature = "ws"), allow(unused_mut))]
         let mut builder =
             hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
         #[cfg(feature = "ws")]
