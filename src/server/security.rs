@@ -34,10 +34,10 @@ const FORWARDED_HEADERS: [&str; 26] = [
     "x-original-url",
     "x-rewrite-url",
 ];
-const STRIP_UNTRUSTED_FORWARDING: u8 = 2;
-const REJECT_CONNECT: u8 = 4;
-const ALLOW_H2C: u8 = 8;
-const HARDEN_RESPONSES: u8 = 16;
+const STRIP_UNTRUSTED_FORWARDING: u8 = 1;
+const REJECT_CONNECT: u8 = 2;
+const ALLOW_H2C: u8 = 4;
+const HARDEN_RESPONSES: u8 = 8;
 
 /// An IP network used to identify a trusted reverse proxy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -413,7 +413,7 @@ impl Default for SecurityPolicy {
 
 /// Splits the host out of an authority — a `Host` header value or a URI authority — dropping
 /// any trailing `:port` and **preserving** an IPv6 literal's brackets, so the result is still
-/// valid spliced into a URL. [`crate::server::redirect`] builds `Location` values from this.
+/// valid spliced into a URL.
 ///
 /// Returns `None` for any malformed authority, including an invalid port or bracket suffix.
 pub(crate) fn authority_host(authority: &str) -> Option<&str> {

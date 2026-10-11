@@ -219,7 +219,7 @@ impl Tls {
 
     /// Persists generated keys, issued certificates and ACME account credentials in `dir`.
     ///
-    /// Required for [`acme`](Self::acme). Without it self-signed certificates are regenerated on
+    /// Required for `acme`. Without it self-signed certificates are regenerated on
     /// every start, so nothing can pin them. The directory is created `0700` if missing and
     /// refused if it is a symlink, grants group or other access, or (on Linux and Android)
     /// belongs to another user.

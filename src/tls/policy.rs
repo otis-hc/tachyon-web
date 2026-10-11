@@ -7,14 +7,14 @@ use std::sync::Arc;
 /// A TLS key-exchange group.
 ///
 /// The variants a build has *are* its compliance profile: under `fips` only the groups FIPS
-/// 140-3 approves exist (NIST P-curves and the `SECP256R1MLKEM768` hybrid; no X25519, and no
-/// standalone ML-KEM, which SP 800-56C rev2 only sanctions as part of a hybrid), and under
-/// `cnsa` only ML-KEM-1024 (CNSSP-15). Naming anything else there is a compile error.
+/// 140-3 approves exist (NIST P-curves and the ML-KEM-768 hybrids, whose ML-KEM secret comes
+/// first and so carries approval under SP 800-56C rev2; no standalone X25519 or ML-KEM), and
+/// under `cnsa` only ML-KEM-1024 (CNSSP-15). Naming anything else there is a compile error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum KeyExchange {
     /// X25519 + ML-KEM-768 hybrid: what browsers offer for post-quantum key exchange.
-    #[cfg(not(feature = "fips"))]
+    #[cfg(not(feature = "cnsa"))]
     X25519MlKem768,
     /// NIST P-256 + ML-KEM-768 hybrid.
     #[cfg(not(feature = "cnsa"))]
@@ -40,7 +40,7 @@ impl KeyExchange {
     /// Every group this build permits.
     #[cfg(test)]
     pub(crate) const ALL: &[Self] = &[
-        #[cfg(not(feature = "fips"))]
+        #[cfg(not(feature = "cnsa"))]
         Self::X25519MlKem768,
         #[cfg(not(feature = "cnsa"))]
         Self::Secp256r1MlKem768,
@@ -58,7 +58,7 @@ impl KeyExchange {
 
     /// This build's default, most preferred first.
     const DEFAULT: &[Self] = &[
-        #[cfg(not(feature = "fips"))]
+        #[cfg(not(feature = "cnsa"))]
         Self::X25519MlKem768,
         #[cfg(not(feature = "cnsa"))]
         Self::Secp256r1MlKem768,
@@ -76,7 +76,7 @@ impl KeyExchange {
 
     fn group(self) -> &'static dyn SupportedKxGroup {
         match self {
-            #[cfg(not(feature = "fips"))]
+            #[cfg(not(feature = "cnsa"))]
             Self::X25519MlKem768 => aws_lc_rs::kx_group::X25519MLKEM768,
             #[cfg(not(feature = "cnsa"))]
             Self::Secp256r1MlKem768 => aws_lc_rs::kx_group::SECP256R1MLKEM768,
@@ -208,8 +208,8 @@ impl TlsPolicy {
     ///
     /// Without `fips`: hybrid post-quantum groups first (`X25519MLKEM768`, `SECP256R1MLKEM768`),
     /// then ML-KEM alone and the classical ECDHE groups for interoperability; AES-256-GCM, then
-    /// ChaCha20-Poly1305, then AES-128-GCM. With `fips`: `SECP256R1MLKEM768`, P-384, P-256 and
-    /// AES-256-GCM. With `cnsa`: the fixed CNSA 2.0 profile.
+    /// ChaCha20-Poly1305, then AES-128-GCM. With `fips`: `X25519MLKEM768`, `SECP256R1MLKEM768`,
+    /// P-384, P-256 and AES-256-GCM. With `cnsa`: the fixed CNSA 2.0 profile.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -269,8 +269,8 @@ impl TlsPolicy {
     /// [`CryptoProvider::install_default`].
     ///
     /// Only the first call in a process installs anything. Call it before bootstrapping your
-    /// own arti `TorClient` for [`OnionConfig::client`](crate::tor::OnionConfig), so
-    /// its relay TLS uses the build's validated module too. Keep that policy broad: many
+    /// own arti `TorClient` for `tor::OnionConfig::client`, so its relay TLS uses the build's
+    /// validated module too. Keep that policy broad: many
     /// relays don't support post-quantum groups yet.
     pub fn install_as_process_default(&self) {
         let _ = self.build_provider().install_default();

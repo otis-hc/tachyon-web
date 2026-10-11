@@ -84,8 +84,7 @@ impl I2pConfig {
     /// entries are fallbacks:
     ///
     /// ```rust,no_run
-    /// use tachyon_web::i2p::I2pConfig;
-    /// use tachyon_i2p::CryptoType;
+    /// use tachyon_web::i2p::{CryptoType, I2pConfig};
     ///
     /// let config = I2pConfig::new("my-eepsite").encryption_types([
     ///     CryptoType::EciesMlkem1024X25519, // preferred: strongest post-quantum option

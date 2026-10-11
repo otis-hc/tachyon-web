@@ -17,10 +17,9 @@ mod run;
 pub(crate) mod security;
 mod shared;
 mod stall;
-#[macro_use]
-mod tuning;
 #[cfg(feature = "tor")]
 pub mod tor;
+mod tuning;
 
 pub use bind::Bind;
 pub use limits::Limits;

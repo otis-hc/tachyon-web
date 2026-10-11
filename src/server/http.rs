@@ -1,3 +1,6 @@
+//! The clearnet HTTP and HTTPS accept loops, and the per-request body deadline every stream
+//! transport shares.
+
 use crate::server::REQUEST_TIMEOUT;
 #[cfg(feature = "tls")]
 use crate::server::TLS_HANDSHAKE_TIMEOUT;
@@ -165,8 +168,8 @@ pub(crate) async fn accept_next(
 
 /// Accepts one connection, applying the socket tuning shared by every transport.
 ///
-/// Returns `None` after logging (and, on resource exhaustion, briefly backing off) when the
-/// accept failed.
+/// Returns `None` when the accept failed, after logging it and, unless the peer merely
+/// vanished, backing off.
 async fn accept_tuned(
     listener: &TcpListener,
     log_tag: &str,

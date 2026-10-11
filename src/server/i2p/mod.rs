@@ -28,8 +28,8 @@
 //!
 //! Under `fips`, `i2pd-sys` links the FIPS-validated AWS-LC module too. That covers TLS
 //! termination on the eepsite, **not** the I2P
-//! transport: every [`tachyon_i2p::CryptoType`] uses X25519, and every signature type but
-//! [`tachyon_i2p::SigType::EcdsaP521`] uses a non-approved curve. See
+//! transport: every [`CryptoType`] uses X25519, and every signature type but
+//! [`SigType::EcdsaP521`] uses a non-approved curve. See
 //! [`i2pd-sys`'s README](https://docs.rs/i2pd-sys) before relying on it for compliance.
 //!
 //! # Example
@@ -62,14 +62,13 @@
 //! # Choosing the identity's signature algorithm, and the destination's encryption capability
 //!
 //! [`I2pConfig::signature_type`] picks the identity's signature algorithm, used only when the
-//! keys are first generated (default [`tachyon_i2p::SigType::Eddsa25519`]).
+//! keys are first generated (default [`SigType::Eddsa25519`]).
 //! [`I2pConfig::encryption_types`] narrows the encryption types the `LeaseSet2` advertises, on every
 //! run. By default that is `ElGamal` + ECIES-X25519, plus ML-KEM-768 hybrid on a PQ-capable
 //! backend:
 //!
 //! ```rust,no_run
-//! use tachyon_web::i2p::I2pConfig;
-//! use tachyon_i2p::{CryptoType, SigType};
+//! use tachyon_web::i2p::{CryptoType, I2pConfig, SigType};
 //!
 //! let config = I2pConfig::new("my-eepsite")
 //!     .signature_type(SigType::Eddsa25519)
@@ -80,3 +79,4 @@ mod config;
 pub(crate) mod serve;
 
 pub use config::I2pConfig;
+pub use tachyon_i2p::{CryptoType, I2pRouter, RouterConfig, SigType};

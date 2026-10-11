@@ -70,7 +70,7 @@ where
 {
     let io = TokioIo::new(io);
 
-    // Exactly one of these three is compiled — see the crate-level `compile_error!` in `lib.rs`.
+    // Exactly one of these three runs; `lib.rs` refuses a build with neither feature.
     // `auto`'s own `http1_only` is ignored by `serve_connection_with_upgrades`, so HTTP/1.1
     // alone goes through hyper's plain builder instead.
     #[cfg(all(feature = "http1", feature = "http2"))]

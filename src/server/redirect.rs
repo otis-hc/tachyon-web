@@ -73,6 +73,7 @@ impl std::fmt::Display for UrlHost<'_> {
         }
     }
 }
+
 /// Resolves the host to put in the `Location` header of a plaintext→HTTPS redirect.
 ///
 /// An inbound `Host` that matches no allow-list entry is replaced with the first non-wildcard
@@ -103,6 +104,7 @@ pub(crate) fn resolve_redirect_host<'a>(
         .find(|entry| !entry.starts_with("*."))
         .map(String::as_str)
 }
+
 /// The ACME HTTP-01 answer for a pending challenge token, or a `308` to the HTTPS URL.
 pub(crate) fn redirect_or_challenge<B>(
     req: &Request<B>,

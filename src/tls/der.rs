@@ -16,10 +16,8 @@ fn read_tlv(buf: &[u8], pos: usize) -> Result<(u8, &[u8], usize), &'static str> 
     let (len, header_len) = if len_byte & 0x80 == 0 {
         (usize::from(len_byte), 2usize)
     } else {
-        // Long form: low 7 bits count the number of following length bytes.
-        // Real certificates never need more than a couple of these (a cert
-        // would have to be >16 MiB to need a 3rd byte); cap at 4 bytes (up
-        // to a 4 GiB length) purely as a sanity bound against malformed input.
+        // Long form: the low 7 bits count the length bytes that follow. Capped at 4 as a
+        // sanity bound; real certificates need at most 2.
         let n = usize::from(len_byte & 0x7f);
         if n == 0 || n > 4 {
             return Err("unsupported DER length encoding");
@@ -154,18 +152,14 @@ fn two_digits(b: &[u8]) -> Result<u32, &'static str> {
     if !hi.is_ascii_digit() || !lo.is_ascii_digit() {
         return Err("expected two ASCII digits");
     }
-    // `Wrapping`, not raw `-`/`*`/`+`: the digits are already range-checked above so this
-    // never actually wraps, but `clippy::arithmetic_side_effects` doesn't know that and
-    // `Wrapping` is its documented way to say "this is deliberate, bounded arithmetic".
+    // Range-checked above, so this never wraps; `Wrapping` tells
+    // `clippy::arithmetic_side_effects` the arithmetic is deliberate.
     let hi = Wrapping(u32::from(hi)) - Wrapping(u32::from(b'0'));
     let lo = Wrapping(u32::from(lo)) - Wrapping(u32::from(b'0'));
     Ok((hi * Wrapping(10) + lo).0)
 }
 
-/// Converts a UTC calendar date/time (as decoded from DER) into a `SystemTime`,
-/// using the standard proleptic-Gregorian civil-calendar-to-days-since-epoch
-/// formula (Howard Hinnant's `days_from_civil`, a widely published public-domain
-/// algorithm — not copied from any particular implementation).
+/// Converts a validated UTC calendar date/time into a `SystemTime`.
 fn ymdhms_to_system_time(
     year: i64,
     month: u32,
@@ -208,12 +202,10 @@ fn ymdhms_to_system_time(
         .ok_or("date arithmetic overflow")
 }
 
-/// Days since 1970-01-01 for a given proleptic-Gregorian civil date.
+/// Days since 1970-01-01 for a proleptic-Gregorian date (Howard Hinnant's `days_from_civil`).
 ///
-/// Uses `Wrapping` throughout — see `two_digits` for why — rather than raw arithmetic: the
-/// month/day range is validated by `ymdhms_to_system_time` before this is ever called, and
-/// the year range certificates can express (four-digit `GeneralizedTime`/two-digit
-/// `UTCTime` years) is nowhere near enough to overflow `i64`, so this never actually wraps.
+/// `Wrapping` for the reason given on `two_digits`: inputs are range-checked by the caller and
+/// four-digit years cannot overflow `i64`.
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let (y, m, d) = (Wrapping(y), Wrapping(m), Wrapping(d));
     let y = if m.0 <= 2 { y - Wrapping(1) } else { y };

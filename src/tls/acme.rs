@@ -114,7 +114,7 @@ fn challenges() -> &'static RwLock<HashMap<String, String>> {
     ACTIVE_CHALLENGES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-// Crate-private: anything that can write here publishes arbitrary bytes on every port-80
+// Module-private: anything that can write here publishes arbitrary bytes on every port-80
 // listener in the process, so only the ACME flow itself may.
 fn register_challenge(token: String, key_authorization: String) {
     if let Ok(mut map) = challenges().write() {

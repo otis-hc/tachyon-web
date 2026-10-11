@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible. While the crate is `0.0.x`, every release may break.
 
+## Unreleased
+
+### Added
+
+- Re-export `CryptoType`, `SigType`, `I2pRouter` and `RouterConfig` from `tachyon_web::i2p`, so
+  configuring an eepsite needs no direct `tachyon-i2p` dependency.
+
+### Changed
+
+- `fips` builds can negotiate `X25519MLKEM768`, and now prefer it: the hybrid browsers offer
+  for post-quantum key exchange. Its ML-KEM-768 secret comes first, so under SP 800-56C rev2
+  it is FIPS-approved, as rustls counts it. Before, a `fips` server fell back to classical P-384
+  with every browser.
+
 ## [0.0.3] - 2026-09-28
 
 A rewrite around real Axum: Tachyon is now the transport layer only, and the app is written

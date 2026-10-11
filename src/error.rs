@@ -17,8 +17,8 @@ pub enum Error {
         /// The underlying OS error.
         source: std::io::Error,
     },
-    /// Any other I/O failure: reading certificate files, the certificate store, the FIPS
-    /// self-check.
+    /// Any other I/O failure: reading certificate files or the certificate store, starting
+    /// the HTTP/3 endpoint, or a transport stopping unexpectedly.
     Io(std::io::Error),
     /// A certificate or key could not be generated, parsed, or matched to each other.
     Certificate(Cow<'static, str>),

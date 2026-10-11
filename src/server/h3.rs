@@ -1,3 +1,5 @@
+//! HTTP/3 over QUIC beside every HTTPS endpoint.
+
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt as _;
 use hyper::{Request, Response, StatusCode};

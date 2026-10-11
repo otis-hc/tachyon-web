@@ -30,8 +30,8 @@ pub(crate) fn is_connection_error(e: &std::io::Error) -> bool {
 /// A limiter may carry a *share*: a sub-budget one transport alone draws from, on top of the
 /// pool every transport uses. The port-80 redirect listener runs on one (see
 /// [`Limits::redirect_share`](crate::Limits::redirect_share)), so cheap plaintext connections
-/// can't hold permits the TLS listener needs. A shared connection
-/// holds *both* permits, so the share never raises the process-wide ceiling.
+/// can't hold permits the TLS listener needs. A shared connection holds *both* permits, so the
+/// share never raises the process-wide ceiling.
 #[derive(Debug, Clone)]
 pub(crate) struct ConnectionLimit {
     pool: Arc<Semaphore>,

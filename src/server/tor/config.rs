@@ -92,8 +92,8 @@ impl OnionConfig {
     /// with `state_dir`, `cache_dir` or `vanguards(false)` is a configuration error.
     ///
     /// Arti's relay TLS uses the process-wide rustls provider installed when it bootstrapped;
-    /// call [`TlsPolicy::install_as_process_default`](crate::tls::TlsPolicy::install_as_process_default)
-    /// first if it should match the server's policy.
+    /// call `tls::TlsPolicy::install_as_process_default` first if it should match the server's
+    /// policy.
     #[must_use]
     pub fn client(mut self, client: Arc<TorClient<PreferredRuntime>>) -> Self {
         self.client = Some(client);
