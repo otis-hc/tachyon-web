@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 /// Reads one DER TLV starting at `pos`, returning `(tag, content, end)` where
 /// `end` is the offset in `buf` just past the whole TLV (header + content).
-fn read_tlv(buf: &[u8], pos: usize) -> Result<(u8, &[u8], usize), &'static str> {
+pub(super) fn read_tlv(buf: &[u8], pos: usize) -> Result<(u8, &[u8], usize), &'static str> {
     let tag = *buf.get(pos).ok_or("truncated DER: missing tag")?;
     let pos_plus_1 = pos.checked_add(1).ok_or("DER offset overflow")?;
     let len_byte = *buf.get(pos_plus_1).ok_or("truncated DER: missing length")?;
@@ -52,56 +52,194 @@ fn read_tlv(buf: &[u8], pos: usize) -> Result<(u8, &[u8], usize), &'static str> 
 const TAG_SEQUENCE: u8 = 0x30;
 const TAG_INTEGER: u8 = 0x02;
 const TAG_CONTEXT_0: u8 = 0xA0;
+#[cfg(feature = "acme")]
+const TAG_CONTEXT_3: u8 = 0xA3;
 const TAG_UTC_TIME: u8 = 0x17;
 const TAG_GENERALIZED_TIME: u8 = 0x18;
 
-/// Extracts `TBSCertificate.validity.notAfter` from a DER-encoded X.509 certificate.
-pub(crate) fn parse_not_after(cert_der: &[u8]) -> Result<SystemTime, &'static str> {
-    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
-    let (tag, cert_content, _) = read_tlv(cert_der, 0)?;
-    if tag != TAG_SEQUENCE {
-        return Err("not a DER SEQUENCE (Certificate)");
-    }
-    // TBSCertificate ::= SEQUENCE { version?, serialNumber, signature, issuer, validity, ... }
-    let (tag, tbs, _) = read_tlv(cert_content, 0)?;
-    if tag != TAG_SEQUENCE {
-        return Err("not a DER SEQUENCE (TBSCertificate)");
-    }
+/// The `TBSCertificate` fields this crate reads.
+struct Tbs<'a> {
+    #[cfg(feature = "acme")]
+    serial: &'a [u8],
+    validity: &'a [u8],
+    #[cfg(feature = "acme")]
+    extensions: Option<&'a [u8]>,
+}
 
-    // Optional `[0] EXPLICIT Version` — present on v3 certs, absent on v1.
+/// The content of the TLV at `pos`, which must be tagged `tag`, and the offset past it.
+fn expect<'a>(
+    buf: &'a [u8],
+    pos: usize,
+    tag: u8,
+    what: &'static str,
+) -> Result<(&'a [u8], usize), &'static str> {
+    let (found, content, end) = read_tlv(buf, pos)?;
+    if found == tag {
+        Ok((content, end))
+    } else {
+        Err(what)
+    }
+}
+
+/// Walks `Certificate.tbsCertificate` (RFC 5280 §4.1) of a DER certificate.
+fn tbs(cert_der: &[u8]) -> Result<Tbs<'_>, &'static str> {
+    let (cert, _) = expect(cert_der, 0, TAG_SEQUENCE, "not a DER Certificate")?;
+    let (tbs, _) = expect(cert, 0, TAG_SEQUENCE, "not a DER TBSCertificate")?;
+    // `[0] EXPLICIT Version`: present on v3 certificates, absent on v1.
     let (tag, _, next) = read_tlv(tbs, 0)?;
     let pos = if tag == TAG_CONTEXT_0 { next } else { 0 };
+    let (serial, pos) = expect(tbs, pos, TAG_INTEGER, "expected serialNumber")?;
+    let (_, pos) = expect(tbs, pos, TAG_SEQUENCE, "expected signature algorithm")?;
+    let (_, pos) = expect(tbs, pos, TAG_SEQUENCE, "expected issuer")?;
+    let (validity, after_validity) = expect(tbs, pos, TAG_SEQUENCE, "expected validity")?;
+    #[cfg(not(feature = "acme"))]
+    let _ = (serial, after_validity);
+    #[cfg(feature = "acme")]
+    let extensions = {
+        let (_, pos) = expect(tbs, after_validity, TAG_SEQUENCE, "expected subject")?;
+        let (_, mut pos) = expect(tbs, pos, TAG_SEQUENCE, "expected subjectPublicKeyInfo")?;
+        // Then the optional `[1]`/`[2]` unique IDs and `[3] EXPLICIT Extensions`.
+        let mut extensions = None;
+        while pos < tbs.len() {
+            let (tag, content, end) = read_tlv(tbs, pos)?;
+            if tag == TAG_CONTEXT_3 {
+                extensions = Some(expect(content, 0, TAG_SEQUENCE, "expected extensions")?.0);
+            }
+            pos = end;
+        }
+        extensions
+    };
+    Ok(Tbs {
+        #[cfg(feature = "acme")]
+        serial,
+        validity,
+        #[cfg(feature = "acme")]
+        extensions,
+    })
+}
 
-    // serialNumber INTEGER
-    let (tag, _, pos) = read_tlv(tbs, pos)?;
-    if tag != TAG_INTEGER {
-        return Err("expected serialNumber INTEGER");
-    }
-    // signature AlgorithmIdentifier ::= SEQUENCE
-    let (tag, _, pos) = read_tlv(tbs, pos)?;
-    if tag != TAG_SEQUENCE {
-        return Err("expected signature AlgorithmIdentifier SEQUENCE");
-    }
-    // issuer Name ::= SEQUENCE
-    let (tag, _, pos) = read_tlv(tbs, pos)?;
-    if tag != TAG_SEQUENCE {
-        return Err("expected issuer Name SEQUENCE");
-    }
-    // validity Validity ::= SEQUENCE { notBefore, notAfter }
-    let (tag, validity, _) = read_tlv(tbs, pos)?;
-    if tag != TAG_SEQUENCE {
-        return Err("expected validity SEQUENCE");
-    }
+/// `TBSCertificate.validity` of a DER certificate: `(notBefore, notAfter)`.
+pub(crate) fn parse_validity(cert_der: &[u8]) -> Result<(SystemTime, SystemTime), &'static str> {
+    let validity = tbs(cert_der)?.validity;
+    let time = |pos| {
+        let (tag, time, end) = read_tlv(validity, pos)?;
+        let parsed = match tag {
+            TAG_UTC_TIME => parse_utc_time(time),
+            TAG_GENERALIZED_TIME => parse_generalized_time(time),
+            _ => Err("validity time is neither UTCTime nor GeneralizedTime"),
+        };
+        Ok::<_, &'static str>((parsed?, end))
+    };
+    let (not_before, pos) = time(0)?;
+    let (not_after, _) = time(pos)?;
+    Ok((not_before, not_after))
+}
 
-    // notBefore Time — skip.
-    let (_, _, pos) = read_tlv(validity, 0)?;
-    // notAfter Time — decode.
-    let (tag, time, _) = read_tlv(validity, pos)?;
-    match tag {
-        TAG_UTC_TIME => parse_utc_time(time),
-        TAG_GENERALIZED_TIME => parse_generalized_time(time),
-        _ => Err("notAfter is neither UTCTime nor GeneralizedTime"),
+/// RFC 9773 §4.1: the ARI identifier of a DER certificate,
+/// `base64url(AKI keyIdentifier) "." base64url(serialNumber content octets)`.
+#[cfg(feature = "acme")]
+pub(crate) fn ari_cert_id(cert_der: &[u8]) -> Result<String, &'static str> {
+    /// 2.5.29.35
+    const OID_AUTHORITY_KEY_ID: &[u8] = &[0x55, 0x1d, 0x23];
+    const TAG_OID: u8 = 0x06;
+    const TAG_OCTET_STRING: u8 = 0x04;
+    const TAG_KEY_IDENTIFIER: u8 = 0x80;
+
+    let tbs = tbs(cert_der)?;
+    let extensions = tbs.extensions.ok_or("certificate has no extensions")?;
+    let mut pos = 0;
+    while pos < extensions.len() {
+        let (extension, end) = expect(extensions, pos, TAG_SEQUENCE, "malformed extension")?;
+        pos = end;
+        let (oid, next) = expect(extension, 0, TAG_OID, "malformed extension")?;
+        if oid != OID_AUTHORITY_KEY_ID {
+            continue;
+        }
+        // Skip the optional `critical BOOLEAN`.
+        let (tag, _, after) = read_tlv(extension, next)?;
+        let next = if tag == 0x01 { after } else { next };
+        let (value, _) = expect(extension, next, TAG_OCTET_STRING, "malformed extension")?;
+        let (aki, _) = expect(value, 0, TAG_SEQUENCE, "malformed authorityKeyIdentifier")?;
+        let (key_id, _) = expect(aki, 0, TAG_KEY_IDENTIFIER, "AKI has no keyIdentifier")?;
+        return Ok(format!("{}.{}", base64url(key_id), base64url(tbs.serial)));
     }
+    Err("certificate has no authorityKeyIdentifier")
+}
+
+/// An RFC 3339 UTC timestamp, `YYYY-MM-DDTHH:MM:SS[.fraction]Z`, truncated to the second:
+/// how ACME CAs write them. Numeric offsets are refused rather than misread.
+#[cfg(feature = "acme")]
+pub(crate) fn parse_rfc3339(text: &str) -> Result<SystemTime, &'static str> {
+    const MALFORMED: &str = "malformed RFC 3339 UTC timestamp";
+    let b = text.as_bytes();
+    let (fixed, rest) = (b.get(..19).ok_or(MALFORMED)?, b.get(19..).ok_or(MALFORMED)?);
+    let separators = [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')];
+    let utc = match rest {
+        [b'Z' | b'z'] => true,
+        [b'.', fraction @ .., b'Z' | b'z'] => {
+            !fraction.is_empty() && fraction.iter().all(u8::is_ascii_digit)
+        }
+        _ => false,
+    };
+    if !utc
+        || separators
+            .iter()
+            .any(|&(i, c)| !fixed.get(i).is_some_and(|f| f.eq_ignore_ascii_case(&c)))
+    {
+        return Err(MALFORMED);
+    }
+    let digits = |range: std::ops::Range<usize>| two_digits(fixed.get(range).ok_or(MALFORMED)?);
+    let year = (Wrapping(digits(0..2)?) * Wrapping(100) + Wrapping(digits(2..4)?)).0;
+    ymdhms_to_system_time(
+        i64::from(year),
+        digits(5..7)?,
+        digits(8..10)?,
+        digits(11..13)?,
+        digits(14..16)?,
+        digits(17..19)?,
+    )
+}
+
+/// An HTTP-date in its IMF-fixdate form (RFC 9110 §5.6.7), `Sun, 06 Nov 1994 08:49:37 GMT`:
+/// the one form senders must generate.
+#[cfg(feature = "acme")]
+pub(crate) fn parse_http_date(text: &str) -> Result<SystemTime, &'static str> {
+    const MALFORMED: &str = "malformed IMF-fixdate";
+    const MONTHS: [&[u8]; 12] = [
+        b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov",
+        b"Dec",
+    ];
+    let b = text.as_bytes();
+    let separators = [
+        (3, b','),
+        (4, b' '),
+        (7, b' '),
+        (11, b' '),
+        (16, b' '),
+        (19, b':'),
+        (22, b':'),
+    ];
+    if b.len() != 29
+        || b.get(25..) != Some(b" GMT")
+        || separators.iter().any(|&(i, c)| b.get(i) != Some(&c))
+    {
+        return Err(MALFORMED);
+    }
+    let digits = |range: std::ops::Range<usize>| two_digits(b.get(range).ok_or(MALFORMED)?);
+    let month = MONTHS
+        .iter()
+        .position(|&name| b.get(8..11) == Some(name))
+        .and_then(|index| u32::try_from(index).ok())
+        .ok_or(MALFORMED)?;
+    let year = (Wrapping(digits(12..14)?) * Wrapping(100) + Wrapping(digits(14..16)?)).0;
+    ymdhms_to_system_time(
+        i64::from(year),
+        (Wrapping(month) + Wrapping(1)).0,
+        digits(5..7)?,
+        digits(17..19)?,
+        digits(20..22)?,
+        digits(23..25)?,
+    )
 }
 
 fn parse_utc_time(b: &[u8]) -> Result<SystemTime, &'static str> {
@@ -217,22 +355,54 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     (era * Wrapping(146_097) + doe - Wrapping(719_468)).0
 }
 
-/// Encodes DER as one PEM block (RFC 7468 §2: 64-column base64 lines).
-pub(crate) fn pem_encode(label: &str, der: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut base64 = Vec::with_capacity(der.len().div_ceil(3).saturating_mul(4));
-    for chunk in der.chunks(3) {
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+#[cfg(feature = "acme")]
+const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// RFC 4648 base64 over `alphabet`, padded with `=` when `pad`.
+fn base64(data: &[u8], alphabet: &[u8; 64], pad: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len().div_ceil(3).saturating_mul(4));
+    for chunk in data.chunks(3) {
         let byte = |i| chunk.get(i).copied().unwrap_or(0);
         let group = u32::from_be_bytes([0, byte(0), byte(1), byte(2)]);
         for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
             let sextet = usize::try_from((group >> shift) & 0x3f).unwrap_or(0);
-            base64.push(if i > chunk.len() {
-                b'='
-            } else {
-                ALPHABET.get(sextet).copied().unwrap_or(b'=')
-            });
+            if i <= chunk.len() {
+                out.push(alphabet.get(sextet).copied().unwrap_or(b'='));
+            } else if pad {
+                out.push(b'=');
+            }
         }
     }
+    out
+}
+
+/// Unpadded base64url (RFC 4648 §5), as JOSE (RFC 7515 §2) writes it.
+#[cfg(feature = "acme")]
+pub(crate) fn base64url(data: &[u8]) -> String {
+    String::from_utf8_lossy(&base64(data, BASE64URL, false)).into_owned()
+}
+
+/// Decodes unpadded base64url, rejecting padding, foreign characters and non-zero trailing bits.
+#[cfg(feature = "acme")]
+pub(crate) fn base64url_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len().saturating_mul(3) / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let sextet = BASE64URL.iter().position(|&a| a == c)?;
+        acc = ((acc << 6) | u32::try_from(sextet).ok()?) & 0xfff;
+        bits = bits.checked_add(6)?;
+        if bits >= 8 {
+            bits = bits.checked_sub(8)?;
+            out.push(u8::try_from((acc >> bits) & 0xff).ok()?);
+        }
+    }
+    (bits < 6 && acc.trailing_zeros() >= bits).then_some(out)
+}
+
+/// Encodes DER as one PEM block (RFC 7468 §2: 64-column base64 lines).
+pub(crate) fn pem_encode(label: &str, der: &[u8]) -> String {
+    let base64 = base64(der, BASE64, true);
     let mut pem = format!("-----BEGIN {label}-----\n");
     for line in base64.chunks(64) {
         pem.push_str(&String::from_utf8_lossy(line));
@@ -291,12 +461,12 @@ mod tests {
         assert!(parse_utc_time(b"240230000000Z").is_err());
         assert!(parse_generalized_time(b"short").is_err());
         assert!(parse_generalized_time(b"21000229000000Z").is_err());
-        assert!(parse_not_after(b"").is_err());
-        assert!(parse_not_after(&[0x30, 0x00]).is_err());
+        assert!(parse_validity(b"").is_err());
+        assert!(parse_validity(&[0x30, 0x00]).is_err());
     }
 
-    /// End-to-end: the full DER walk (`SEQUENCE` -> `TBSCertificate` -> ... -> `Validity` ->
-    /// `notAfter`) over a real `rcgen` certificate lands on a sane result.
+    /// End-to-end: the full DER walk (`SEQUENCE` -> `TBSCertificate` -> ... -> `Validity`)
+    /// over a real `rcgen` certificate lands on a sane result.
     #[test]
     fn parses_notafter_from_a_real_certificate() {
         use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
@@ -308,7 +478,8 @@ mod tests {
         // rcgen's default `not_after` is far in the future (year 4096) — check
         // we land somewhere plausible rather than pinning the exact instant, so
         // this test isn't fragile to rcgen ever changing its default.
-        let parsed = parse_not_after(cert.der().as_ref()).unwrap();
+        let (not_before, parsed) = parse_validity(cert.der().as_ref()).unwrap();
+        assert!(not_before < SystemTime::now());
         let year_2170 = SystemTime::UNIX_EPOCH + Duration::from_hours(24 * 365 * 200);
         assert!(
             parsed > year_2170,
@@ -339,5 +510,98 @@ mod tests {
             pem_encode("X", b"a"),
             "-----BEGIN X-----\nYQ==\n-----END X-----\n"
         );
+    }
+
+    /// RFC 9773 §4.1's own example, in a certificate built by an independent implementation:
+    /// the serial keeps the leading zero byte that makes it positive.
+    #[cfg(feature = "acme")]
+    #[test]
+    fn ari_cert_id_matches_rfc_9773() {
+        use rcgen::{CertificateParams, IsCa, KeyIdMethod, KeyPair, PKCS_ECDSA_P256_SHA256};
+
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca.key_identifier_method = KeyIdMethod::PreSpecified(vec![
+            0x69, 0x88, 0x5b, 0x6b, 0x87, 0x46, 0x40, 0x41, 0xe1, 0xb3, 0x7b, 0x84, 0x7b, 0xa0,
+            0xae, 0x2c, 0xde, 0x01, 0xc8, 0xd4,
+        ]);
+        let issuer = rcgen::Issuer::new(ca, ca_key);
+
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut leaf =
+            CertificateParams::new(vec![format!("{}.example", rand::random::<u32>())]).unwrap();
+        leaf.serial_number = Some(vec![0x00, 0x87, 0x65, 0x43, 0x21].into());
+        leaf.use_authority_key_identifier_extension = true;
+        let cert = leaf.signed_by(&key, &issuer).unwrap();
+
+        assert_eq!(
+            ari_cert_id(cert.der()).unwrap(),
+            "aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE"
+        );
+        let self_signed = CertificateParams::new(vec!["x.example".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        assert!(ari_cert_id(self_signed.der()).is_err());
+    }
+
+    #[cfg(feature = "acme")]
+    #[test]
+    fn rfc3339_utc_timestamps_parse_to_the_second() {
+        let secs = |text| {
+            parse_rfc3339(text)
+                .unwrap()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        assert_eq!(secs("2099-12-31T23:59:59Z"), 4_102_444_799);
+        assert_eq!(secs("2099-12-31t23:59:59.987654321z"), 4_102_444_799);
+        for bad in [
+            "2099-12-31T23:59:59",
+            "2099-12-31T23:59:59+01:00",
+            "2099-12-31 23:59:59Z",
+            "2099-12-31T23:59:59.Z",
+            "2099-02-30T00:00:00Z",
+            "",
+        ] {
+            assert!(parse_rfc3339(bad).is_err(), "{bad}");
+        }
+
+        // RFC 9110 §5.6.7's example; the obsolete forms are refused.
+        let http = parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+        assert_eq!(
+            http.duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            784_111_777
+        );
+        for bad in [
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+        ] {
+            assert!(parse_http_date(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// RFC 4648 §10's vectors, unpadded, plus random round trips and the inputs a decoder must
+    /// refuse.
+    #[cfg(feature = "acme")]
+    #[test]
+    fn base64url_round_trips_and_is_strict() {
+        for (plain, encoded) in [("", ""), ("f", "Zg"), ("fo", "Zm8"), ("foo", "Zm9v")] {
+            assert_eq!(base64url(plain.as_bytes()), encoded);
+            assert_eq!(base64url_decode(encoded).unwrap(), plain.as_bytes());
+        }
+        assert_eq!(base64url(&[0xfb, 0xff]), "-_8");
+        for len in 0..40 {
+            let data: Vec<u8> = (0..len).map(|_| rand::random()).collect();
+            assert_eq!(base64url_decode(&base64url(&data)).unwrap(), data);
+        }
+        for bad in ["Zg==", "Z", "Zh", "Zm9v+", "Zm 9v"] {
+            assert!(base64url_decode(bad).is_none(), "{bad}");
+        }
     }
 }

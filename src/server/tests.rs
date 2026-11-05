@@ -77,7 +77,7 @@ async fn contradictory_configurations_fail_before_binding() {
         ));
         let tls = Tls::new()
             .domains(["localhost"])
-            .self_signed(KeyAlgorithm::MlDsa87);
+            .self_signed(KeyAlgorithm::EcdsaP384);
         assert!(config_error(
             Server::new(Router::new())
                 .https("127.0.0.1:0", tls)
@@ -88,7 +88,10 @@ async fn contradictory_configurations_fail_before_binding() {
         ));
         assert!(config_error(
             Server::new(Router::new())
-                .https("127.0.0.1:0", Tls::new().self_signed(KeyAlgorithm::MlDsa87))
+                .https(
+                    "127.0.0.1:0",
+                    Tls::new().self_signed(KeyAlgorithm::EcdsaP384)
+                )
                 .serve()
                 .await
         ));

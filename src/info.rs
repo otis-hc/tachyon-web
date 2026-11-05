@@ -78,7 +78,8 @@ impl Endpoint {
 /// Every request carries it, so a handler or middleware takes it like any extractor. It is a
 /// cheap handle onto shared state: endpoints appear as each transport comes up — a `.onion` or
 /// `.b32.i2p` address as soon as it is known, with its [`Reachability`] updated as the network
-/// publishes it — and certificates are replaced in place when ACME renews them.
+/// publishes it — and certificates are replaced in place when ACME renews them, with each
+/// renewal's state in [`renewals`](Self::renewals).
 /// [`Server::info`](crate::Server::info) returns the same handle, for code outside a handler.
 ///
 /// ```rust,no_run
@@ -100,6 +101,8 @@ struct Inner {
     endpoints: RwLock<Vec<Endpoint>>,
     #[cfg(feature = "tls")]
     certificates: RwLock<Vec<Arc<crate::tls::certs::CertStore>>>,
+    #[cfg(feature = "acme")]
+    renewals: RwLock<Vec<Arc<RwLock<crate::tls::RenewalStatus>>>>,
 }
 
 impl std::fmt::Debug for ServerInfo {
@@ -116,6 +119,8 @@ impl ServerInfo {
             endpoints: RwLock::new(Vec::new()),
             #[cfg(feature = "tls")]
             certificates: RwLock::new(Vec::new()),
+            #[cfg(feature = "acme")]
+            renewals: RwLock::new(Vec::new()),
         }))
     }
 
@@ -141,6 +146,23 @@ impl ServerInfo {
             .unwrap_or_default()
     }
 
+    /// The renewal state of every ACME certificate, across all TLS endpoints: its account,
+    /// when it is next ordered, and why the last order failed, if it did.
+    #[cfg(feature = "acme")]
+    #[must_use]
+    pub fn renewals(&self) -> Vec<crate::tls::RenewalStatus> {
+        self.0
+            .renewals
+            .read()
+            .map(|renewals| {
+                renewals
+                    .iter()
+                    .filter_map(|status| status.read().ok().map(|status| status.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub(crate) fn publish(&self, endpoint: Endpoint) {
         crate::telemetry_info!(
             "[server] serving {} ({:?})",
@@ -159,6 +181,13 @@ impl ServerInfo {
             for endpoint in endpoints.iter_mut().filter(|e| e.host == host) {
                 endpoint.reachability = reachability;
             }
+        }
+    }
+
+    #[cfg(feature = "acme")]
+    pub(crate) fn add_renewal(&self, status: Arc<RwLock<crate::tls::RenewalStatus>>) {
+        if let Ok(mut renewals) = self.0.renewals.write() {
+            renewals.push(status);
         }
     }
 

@@ -2,9 +2,12 @@
 //!
 //! The server owns the whole certificate lifecycle: it loads a cached certificate if one is
 //! still valid, otherwise places an ACME order, answers the HTTP-01 challenge on the redirect
-//! listener itself, caches the result, renews 30 days before expiry, and hot-swaps the new
-//! certificate into the running TLS stack without dropping connections. There is no certbot,
-//! no cron job, and no reload signal.
+//! listener itself, caches the result, renews when Let's Encrypt's renewal information says
+//! to, and hot-swaps the new certificate into the running TLS stack without dropping
+//! connections. There is no certbot, no cron job, and no reload signal.
+//!
+//! Certificates last 45 days (`AcmeProfile::TlsServer`). For 6-day certificates, or to put a
+//! bare IP address in `DOMAINS`, add `.profile(AcmeProfile::ShortLived)`.
 //!
 //! # What this needs before it will work
 //!
@@ -12,6 +15,8 @@
 //!   fetching a URL from the public internet; nothing else substitutes for working DNS.
 //! - **Port 80 must be reachable from the internet**, not just open locally. That is where the
 //!   HTTP-01 challenge is answered. Port 443 must be reachable for anyone to use the result.
+//!   With `.challenge(AcmeChallenge::TlsAlpn01)` the CA validates on port 443 instead, and the
+//!   redirect listener becomes optional.
 //! - **Binding 80 and 443 needs privilege.** Prefer a capability or a socket-activation unit
 //!   over running as root: `sudo setcap 'cap_net_bind_service=+ep' ./target/debug/examples/lets_encrypt`
 //! - **`STORE` must persist across restarts and be owner-only.** It holds the account key and
@@ -29,7 +34,7 @@
 //! Run with:
 //!
 //! ```sh
-//! cargo run --example lets_encrypt --features acme
+//! cargo run --example lets_encrypt --features acme,aws-lc-rs
 //! ```
 //!
 //! ACME runs in the background, so progress and failures are reported as `tracing` events —

@@ -12,15 +12,103 @@ compatible. While the crate is `0.0.x`, every release may break.
 
 ### Added
 
-- Re-export `CryptoType`, `SigType`, `I2pRouter` and `RouterConfig` from `tachyon_web::i2p`, so
+- ACME renewal information (ARI, RFC 9773): renewal happens at a random instant in the CA's
+  suggested window, re-polled as its `Retry-After` asks, and renewal orders name the certificate
+  they replace, which exempts them from Let's Encrypt's rate limits. Without ARI, renewal falls
+  two thirds through the lifetime; either way, never later than five sixths.
+- ACME certificate profiles (`draft-ietf-acme-profiles`): `Acme::profile` and `AcmeProfile`
+  (`TlsServer`, `ShortLived`, `CaDefault`, `Named`). A profile the CA's directory does not list
+  fails the order instead of falling back to another lifetime.
+- ACME certificates for IP addresses (RFC 8738), under `AcmeProfile::ShortLived` (Let's
+  Encrypt's 160-hour `shortlived` profile). IPv6 identifiers are ordered in RFC 5952 form.
+- `CertificateInfo::not_before`.
+- ACME TLS-ALPN-01 (RFC 8737, and RFC 8738 §6 for IP addresses):
+  `Acme::challenge(AcmeChallenge::TlsAlpn01)` validates on the HTTPS listener itself, so ACME no
+  longer needs a `.redirect` listener on port 80. A client offering only `acme-tls/1` is served
+  the pending challenge certificate or fails the handshake; the connection closes once the
+  handshake is done.
+- `ServerInfo::renewals` and `RenewalStatus`: each ACME certificate's account URL, next order
+  time and last error. The account URL is also logged as a ready-made CAA record
+  (`0 issue "<CA>; accounturi=<URL>"`, RFC 8657), the CA's name taken from its directory.
+- An ACME account the CA reports unknown or no longer valid (`accountDoesNotExist`, or
+  `unauthorized` confirmed by fetching the account) is replaced: a new account is registered
+  and cached, and the order retried once without `replaces`.
+
+- Re-export `I2pRouter`, `RouterConfig`, `Encryption` and `Reseed` from `tachyon_web::i2p`, so
   configuring an eepsite needs no direct `tachyon-i2p` dependency.
+- `I2pConfig::router_config`, for the router's tunnels, encryption types, lease set type and
+  reseed sources.
+- Crypto provider features `aws-lc-rs`, `ring` and `glomar` (via `glomar-rustls`), beside
+  `fips`. `tls` needs exactly one; none or two is a `compile_error!`. Each enables `tls`.
+- `KeyExchange::Secp384r1MlKem1024` (`SECP384R1MLKEM1024`), under `glomar`.
 
 ### Changed
 
+- **Breaking:** `i2p` runs on `tachyon-i2p` 0.1, a pure-Rust I2P router under
+  `#![forbid(unsafe_code)]`, replacing the `libi2pd` C++ router behind `i2pd-sys`. No C, C++ or
+  Boost is linked any more, and `i2p` no longer sits outside the crate's `forbid(unsafe_code)`
+  guarantee. The router runs hidden: it only dials out over NTCP2, relays nothing, and keeps
+  long-lived guards in its data directory.
+  - Eepsites publish an encrypted `LeaseSet2` by default, under a 56-character `.b32.i2p`
+    address, so an existing eepsite's address changes.
+    `RouterConfig::with_encrypted_lease_set(false)` keeps the 52-character one. Keys files stay
+    at `<data_dir>/<nickname>.keys` and are reused; only Ed25519 keys (the old default) load.
+  - The address is published once the first tunnels are up, not when the destination is
+    created; the first start reseeds and can take a few minutes.
+  - `i2p` needs a crypto provider feature; without one, `tachyon-i2p` fails to build. I2P runs on
+    AWS-LC under `aws-lc-rs`/`fips` and on glomar under `ring`/`glomar`; glomar is always
+    linked for what AWS-LC lacks. `tracing` also enables `tachyon-i2p`'s logs.
+  - `I2pConfig::router` takes an `Arc<I2pRouter>`; `data_dir` now sets the router's data
+    directory, which also holds its peer cache. `I2pRouter::start` takes a `RouterConfig`.
+  - Removed `I2pConfig::signature_type` and `I2pConfig::encryption_types`, and the
+    `CryptoType`/`SigType` re-exports: destinations are Ed25519 only, and encryption types are
+    set per router with `RouterConfig::with_encryption`.
+- **Breaking:** `Acme::lets_encrypt` and `Acme::lets_encrypt_staging` order 45-day `tlsserver`
+  certificates instead of the 90-day default. The profile is part of the certificate cache key,
+  so the first start after upgrading orders one new certificate. `AcmeProfile::CaDefault` keeps
+  the old cache and lifetime (64 days from 2027-02-10).
+- Let's Encrypt certificates (`Acme::lets_encrypt`, `Acme::lets_encrypt_staging`) are renewed
+  as if they lived at most 45 days, whatever the profile: a 90-day `classic` certificate is
+  replaced by day 37½ at the latest, ahead of the CA/Browser Forum's falling lifetime caps.
+- A failed ACME order waits at least the CA's `Retry-After` (delay-seconds or IMF-fixdate, held
+  to at most 7 days) before the next attempt, instead of only the exponential backoff; a
+  rate-limited renewal-information poll waits it out too.
+- ACME no longer renews at a fixed 30 days before expiry with a daily check: the renewal loop
+  sleeps until the scheduled renewal or the next renewal-information poll, so 6-day
+  certificates renew on time. A certificate that is due as soon as it is issued (a clock
+  running ahead) is logged and retried with the failure backoff, not re-ordered back to back.
 - `fips` builds can negotiate `X25519MLKEM768`, and now prefer it: the hybrid browsers offer
   for post-quantum key exchange. Its ML-KEM-768 secret comes first, so under SP 800-56C rev2
   it is FIPS-approved, as rustls counts it. Before, a `fips` server fell back to classical P-384
   with every browser.
+- **Breaking:** `tls` no longer selects AWS-LC: add `aws-lc-rs` (the previous behaviour),
+  `fips`, `ring` or `glomar`. `fips` now implies `aws-lc-rs`.
+- **Breaking:** HTTP/3 runs on `quinn` and `h3` instead of `tachyon-quic`/`s2n-quic`. All of
+  QUIC's crypto (TLS session, packet and header protection, Retry integrity tag,
+  stateless-reset and token keys) runs on the build's provider through in-crate glue, so
+  `glomar` + `http3` no longer links AWS-LC, and no provider links another's library.
+- HTTP/3 serves QUIC v1 only; the obsolete drafts 29–34 now get Version Negotiation.
+- **Breaking:** under `ring`, `KeyAlgorithm` has only `EcdsaP256`/`EcdsaP384` and `KeyExchange`
+  only the classical groups.
+- The ACME client is in-crate (RFC 8555), replacing `instant-acme`: the account
+  key signs on the build's provider, so `glomar` + `acme` no longer links AWS-LC, and `rcgen`,
+  `time` and `serde_derive` leave the dependency tree. Every CA request now has a 30 s timeout
+  and a 1 MiB response cap. Accounts cached by earlier versions keep working.
+- Self-signed certificates and ACME CSRs are written in-crate and signed through the provider's
+  rustls key, replacing `rcgen`. Self-signed certificates are now `CN=self-signed` and valid
+  until `99991231235959Z` (RFC 5280's "no expiration date").
+- Dependencies updated to their latest releases, among them `aws-lc-rs` 1.19, `rustls` 0.23.46
+  and `arti-client` 0.48.
+- The ACME client speaks HTTP/1.1 over one `tokio-rustls` connection per request, replacing
+  `hyper-rustls` and `hyper-util`'s pooled client; a timed-out request now also closes its
+  connection. A failed validation is reported with the CA's reason for each identifier.
+- `tokio`'s `macros` feature is no longer enabled, so the default build compiles no
+  `syn`/`tokio-macros`.
+
+### Removed
+
+- **Breaking:** the `cnsa` feature. Nearest equivalent: `glomar` with a `TlsPolicy` of
+  `KeyExchange::Secp384r1MlKem1024`, `Cipher::Aes256Gcm` and `KeyAlgorithm::MlDsa87` certificates.
 
 ## [0.0.3] - 2026-09-28
 

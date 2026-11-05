@@ -5,7 +5,7 @@ use crate::server::REQUEST_TIMEOUT;
 #[cfg(feature = "tls")]
 use crate::server::TLS_HANDSHAKE_TIMEOUT;
 use crate::server::accept::ConnectionLimit;
-use crate::server::conn::{Shutdown, serve_connection};
+use crate::server::conn::{Either, Shutdown, race, serve_connection};
 use crate::server::shared::{Origin, Shared};
 use crate::server::stall::WriteDeadline;
 use axum::body::Body;
@@ -156,12 +156,10 @@ pub(crate) async fn accept_next(
 ) -> Option<(tokio::net::TcpStream, std::net::SocketAddr)> {
     loop {
         // Biased: with clients queued, an unbiased pick kept accepting during the drain.
-        tokio::select! {
-            biased;
-            () = shutdown.requested() => return None,
-            accepted = accept_tuned(listener, log_tag) => if accepted.is_some() {
-                return accepted;
-            },
+        match race(shutdown.requested(), accept_tuned(listener, log_tag)).await {
+            Either::Left(()) => return None,
+            Either::Right(accepted) if accepted.is_some() => return accepted,
+            Either::Right(_) => {}
         }
     }
 }
@@ -248,6 +246,11 @@ pub(crate) async fn serve_tls(
             else {
                 return;
             };
+            // RFC 8737 §3: a TLS-ALPN-01 validation is over once the handshake is.
+            #[cfg(feature = "acme")]
+            if tls.get_ref().1.alpn_protocol() == Some(crate::tls::acme::ACME_TLS_ALPN) {
+                return;
+            }
             let origin = Origin {
                 peer: Some(peer),
                 secure: true,

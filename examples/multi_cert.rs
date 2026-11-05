@@ -15,7 +15,7 @@
 //! certificate. Run with:
 //!
 //! ```sh
-//! cargo run --example multi_cert --features acme
+//! cargo run --example multi_cert --features acme,aws-lc-rs
 //!
 //! # Browser path: the Let's Encrypt certificate.
 //! curl -sS https://example.com/.well-known/pins
@@ -29,7 +29,7 @@
 use std::fmt::Write as _;
 
 use axum::{Router, routing::get};
-use tachyon_web::tls::{Acme, KeyAlgorithm, Tls};
+use tachyon_web::tls::{Acme, Tls};
 use tachyon_web::{Server, ServerInfo};
 
 const DOMAIN: &str = "example.com";
@@ -60,9 +60,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let tls = Tls::new()
         .domains([DOMAIN])
         .store("/var/lib/tachyon/tls")
-        .acme(Acme::lets_encrypt_staging().contact("admin@example.com"))
-        .self_signed(KeyAlgorithm::MlDsa87)
-        .self_signed(KeyAlgorithm::EcdsaP521);
+        .acme(Acme::lets_encrypt_staging().contact("admin@example.com"));
+    // *ring* can generate neither.
+    #[cfg(not(feature = "ring"))]
+    let tls = {
+        use tachyon_web::tls::KeyAlgorithm;
+        tls.self_signed(KeyAlgorithm::MlDsa87)
+            .self_signed(KeyAlgorithm::EcdsaP521)
+    };
 
     Server::new(Router::new().route("/.well-known/pins", get(pins)))
         .https("0.0.0.0:443", tls)

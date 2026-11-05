@@ -1,130 +1,34 @@
-//! Tests for native I2P `.b32.i2p` eepsite support (the `i2p` feature).
+//! I2P eepsites (the `i2p` feature), against the live network.
 //!
-//! Most coverage lives as unit tests inside `src/server/i2p/config.rs` — `I2pConfig`'s
-//! nickname validation, encryption types and keys-file path resolution are pure and tested
-//! there without needing any network access.
-//!
-//! This file covers one full round-trip test that starts the vendored `libi2pd` router,
-//! publishes an eepsite, and fetches a page from it over a real I2P stream (via a second,
-//! transient destination sharing the same router — only one [`I2pRouter`] may run per
-//! process). It's marked `#[ignore]` since it needs I2P network egress and real tunnels take
-//! minutes to build; run it explicitly with:
+//! `tachyon-i2p` serves only, so this checks publishing, not a round trip. Ignored by default:
+//! it needs network egress, and the first reseed and tunnel builds take minutes. Run with:
 //!
 //! ```sh
-//! cargo test --features i2p --test it -- --ignored
+//! cargo test --features i2p,aws-lc-rs --test it -- --ignored i2p
 //! ```
 
-use axum::Router;
-use tachyon_i2p::I2pRouter;
-use tachyon_web::i2p::I2pConfig;
+use std::time::Duration;
 
-/// Publishes a real eepsite serving a tiny [`Router`], connects to it from a second, transient
-/// destination sharing the same [`I2pRouter`], and asserts the HTTP response round-trips
-/// correctly over a real I2P stream.
-///
-/// Ignored by default: this needs outbound network access to the live I2P network and building
-/// real tunnels commonly takes from several seconds up to a few minutes, which is too slow and
-/// too flaky-under-sandboxing for a default test run.
+use axum::Router;
+use tachyon_web::i2p::I2pConfig;
+use tachyon_web::{Network, Reachability, Server};
+
 #[tokio::test]
 #[ignore = "needs live I2P network egress; run explicitly with `-- --ignored`"]
-async fn eepsite_round_trip_over_a_real_i2p_stream() {
-    use axum::routing::get;
-    use std::time::Duration;
-    use tachyon_web::Server;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    async fn hello() -> &'static str {
-        "hello from an eepsite"
-    }
-
-    let app = Router::new().route("/", get(hello));
-
-    let router = I2pRouter::start("tachyon-web-test-i2p")
-        .await
-        .expect("start I2pRouter");
-
-    let keys_dir = tempfile::tempdir().expect("create temp dir");
-    let config = I2pConfig::new("tachyon-web-test-eepsite")
-        .data_dir(keys_dir.path())
-        .router(router.clone());
-    let server = Server::new(app).i2p(config);
+async fn eepsite_publishes_an_encrypted_lease_set_address() {
+    let data_dir = tempfile::tempdir().expect("create temp dir");
+    let nickname = format!("site-{:x}", rand::random::<u64>());
+    let server = Server::new(Router::new()).i2p(I2pConfig::new(nickname).data_dir(data_dir.path()));
     let info = server.info();
     let server_task = tokio::spawn(server.serve().into_future());
 
-    let eepsite_host = crate::common::endpoint_where(&info, Duration::from_mins(3), |e| {
-        e.network == tachyon_web::Network::I2p
-    })
-    .await
-    .host;
-
-    let client_dest = router
-        .create_transient_destination()
-        .await
-        .expect("create client destination");
-
-    // Decode the `.b32.i2p` address back to its raw IdentHash for `connect` -- the safe API
-    // deliberately has no other way to get one from a bare address string, since every real
-    // caller either already has the `Destination` (and thus `ident_hash()`) or is connecting to
-    // a *different* process's eepsite, in which case this same decode is exactly what's needed.
-    let ident_hash = b32_decode_ident_hash(&eepsite_host);
-
-    eprintln!("connecting to {eepsite_host} (up to 180s)...");
-    let mut stream = client_dest
-        .connect(ident_hash, Duration::from_mins(3))
-        .await
-        .expect("connect to eepsite over I2P");
-
-    stream
-        .write_all(
-            format!("GET / HTTP/1.1\r\nHost: {eepsite_host}\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
-        )
-        .await
-        .expect("send request");
-
-    let mut response = Vec::new();
-    stream
-        .read_to_end(&mut response)
-        .await
-        .expect("read response");
-    let response = String::from_utf8_lossy(&response);
-
-    assert!(
-        response.contains("200 OK"),
-        "unexpected response: {response}"
-    );
-    assert!(
-        response.contains("hello from an eepsite"),
-        "unexpected response body: {response}"
-    );
+    let endpoint =
+        crate::common::endpoint_where(&info, Duration::from_mins(8), |e| e.network == Network::I2p)
+            .await;
+    let label = endpoint.host.strip_suffix(".b32.i2p").expect("b32 address");
+    assert_eq!(label.len(), 56, "{}", endpoint.host);
+    assert_eq!((endpoint.port, endpoint.tls), (80, false));
+    assert_eq!(endpoint.reachability, Reachability::Unconfirmed);
 
     server_task.abort();
-}
-
-/// Decodes a `<52 chars>.b32.i2p` address back to its raw 32-byte `IdentHash` (RFC 4648 base32,
-/// lowercase, no padding) -- test-only; the safe API has no public equivalent since real callers
-/// either already hold the `Destination` (and its `ident_hash()`) or, like here, are simulating
-/// a second, unrelated process that only has the address string.
-#[allow(clippy::expect_used)]
-fn b32_decode_ident_hash(host: &str) -> [u8; 32] {
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
-    let encoded = host
-        .strip_suffix(".b32.i2p")
-        .expect("unexpected address format");
-    let mut bits: u64 = 0;
-    let mut bit_count = 0u32;
-    let mut out = Vec::with_capacity(32);
-    for c in encoded.bytes() {
-        let val = ALPHABET
-            .iter()
-            .position(|&a| a == c.to_ascii_lowercase())
-            .expect("invalid base32 character");
-        bits = (bits << 5) | u64::try_from(val).unwrap();
-        bit_count = bit_count.saturating_add(5);
-        if bit_count >= 8 {
-            bit_count = bit_count.saturating_sub(8);
-            out.push(u8::try_from((bits >> bit_count) & 0xff).unwrap());
-        }
-    }
-    out.try_into().expect("decoded length was not 32 bytes")
 }

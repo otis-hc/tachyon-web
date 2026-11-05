@@ -8,7 +8,7 @@
 //! Run with:
 //!
 //! ```sh
-//! cargo run --example onion_i2p_server --features tor,i2p,tls
+//! cargo run --example onion_i2p_server --features tor,i2p,aws-lc-rs
 //! curl -sS http://127.0.0.1:8080/
 //! ```
 
@@ -19,6 +19,12 @@ use tachyon_web::i2p::I2pConfig;
 use tachyon_web::tls::{KeyAlgorithm, Tls};
 use tachyon_web::tor::OnionConfig;
 use tachyon_web::{Network, Server, ServerInfo};
+
+#[cfg(not(feature = "ring"))]
+const CERTIFICATE: KeyAlgorithm = KeyAlgorithm::MlDsa87;
+// *ring* has no ML-DSA.
+#[cfg(feature = "ring")]
+const CERTIFICATE: KeyAlgorithm = KeyAlgorithm::EcdsaP384;
 
 async fn mirrors(info: ServerInfo) -> String {
     let mut page = String::from("Hello from Tachyon-Web. Mirrors:\n");
@@ -57,8 +63,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .tls(
             Tls::new()
                 .store("./.tachyon-tor/tls")
-                .self_signed(KeyAlgorithm::MlDsa87),
+                .self_signed(CERTIFICATE),
         );
+    // The first start reseeds and builds tunnels; the address shows up after a few minutes.
     let eepsite = I2pConfig::new("tachyon-example").data_dir("./.tachyon-i2p");
 
     Server::new(app)

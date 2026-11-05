@@ -1,95 +1,80 @@
 //! The crypto policy every TLS endpoint of a [`Server`](crate::Server) shares.
 
 use rustls::SupportedProtocolVersion;
-use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use std::sync::Arc;
+
+use super::backend::provider;
 
 /// A TLS key-exchange group.
 ///
-/// The variants a build has *are* its compliance profile: under `fips` only the groups FIPS
-/// 140-3 approves exist (NIST P-curves and the ML-KEM-768 hybrids, whose ML-KEM secret comes
-/// first and so carries approval under SP 800-56C rev2; no standalone X25519 or ML-KEM), and
-/// under `cnsa` only ML-KEM-1024 (CNSSP-15). Naming anything else there is a compile error.
+/// The variants a build has *are* its compliance profile: naming a group the build's provider
+/// lacks, or that `fips` does not approve, is a compile error. `ring` has the classical groups
+/// alone. `fips` drops standalone X25519 and ML-KEM; it keeps the ML-KEM-768 hybrids, whose
+/// ML-KEM secret comes first and so carries approval under SP 800-56C rev2.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum KeyExchange {
     /// X25519 + ML-KEM-768 hybrid: what browsers offer for post-quantum key exchange.
-    #[cfg(not(feature = "cnsa"))]
+    #[cfg(not(feature = "ring"))]
     X25519MlKem768,
     /// NIST P-256 + ML-KEM-768 hybrid.
-    #[cfg(not(feature = "cnsa"))]
+    #[cfg(not(feature = "ring"))]
     Secp256r1MlKem768,
+    /// NIST P-384 + ML-KEM-1024 hybrid: NIST security category 5 on both halves.
+    #[cfg(feature = "glomar")]
+    Secp384r1MlKem1024,
     /// ML-KEM-768 alone (FIPS 203).
-    #[cfg(not(feature = "fips"))]
+    #[cfg(not(any(feature = "fips", feature = "ring")))]
     MlKem768,
-    /// ML-KEM-1024 alone (FIPS 203); the only group CNSA 2.0 permits.
-    #[cfg(any(not(feature = "fips"), feature = "cnsa"))]
+    /// ML-KEM-1024 alone (FIPS 203).
+    #[cfg(not(any(feature = "fips", feature = "ring")))]
     MlKem1024,
     /// ECDHE over NIST P-384.
-    #[cfg(not(feature = "cnsa"))]
     Secp384r1,
     /// ECDHE over X25519.
     #[cfg(not(feature = "fips"))]
     X25519,
     /// ECDHE over NIST P-256.
-    #[cfg(not(feature = "cnsa"))]
     Secp256r1,
 }
 
 impl KeyExchange {
-    /// Every group this build permits.
-    #[cfg(test)]
-    pub(crate) const ALL: &[Self] = &[
-        #[cfg(not(feature = "cnsa"))]
-        Self::X25519MlKem768,
-        #[cfg(not(feature = "cnsa"))]
-        Self::Secp256r1MlKem768,
-        #[cfg(not(feature = "fips"))]
-        Self::MlKem768,
-        #[cfg(any(not(feature = "fips"), feature = "cnsa"))]
-        Self::MlKem1024,
-        #[cfg(not(feature = "cnsa"))]
-        Self::Secp384r1,
-        #[cfg(not(feature = "fips"))]
-        Self::X25519,
-        #[cfg(not(feature = "cnsa"))]
-        Self::Secp256r1,
-    ];
-
-    /// This build's default, most preferred first.
+    /// This build's default, most preferred first; every group the build permits.
     const DEFAULT: &[Self] = &[
-        #[cfg(not(feature = "cnsa"))]
+        #[cfg(not(feature = "ring"))]
         Self::X25519MlKem768,
-        #[cfg(not(feature = "cnsa"))]
+        #[cfg(not(feature = "ring"))]
         Self::Secp256r1MlKem768,
-        #[cfg(any(not(feature = "fips"), feature = "cnsa"))]
+        #[cfg(feature = "glomar")]
+        Self::Secp384r1MlKem1024,
+        #[cfg(not(any(feature = "fips", feature = "ring")))]
         Self::MlKem1024,
-        #[cfg(not(feature = "fips"))]
+        #[cfg(not(any(feature = "fips", feature = "ring")))]
         Self::MlKem768,
-        #[cfg(not(feature = "cnsa"))]
         Self::Secp384r1,
         #[cfg(not(feature = "fips"))]
         Self::X25519,
-        #[cfg(not(feature = "cnsa"))]
         Self::Secp256r1,
     ];
 
     fn group(self) -> &'static dyn SupportedKxGroup {
+        use provider::kx_group as kx;
         match self {
-            #[cfg(not(feature = "cnsa"))]
-            Self::X25519MlKem768 => aws_lc_rs::kx_group::X25519MLKEM768,
-            #[cfg(not(feature = "cnsa"))]
-            Self::Secp256r1MlKem768 => aws_lc_rs::kx_group::SECP256R1MLKEM768,
+            #[cfg(not(feature = "ring"))]
+            Self::X25519MlKem768 => kx::X25519MLKEM768,
+            #[cfg(not(feature = "ring"))]
+            Self::Secp256r1MlKem768 => kx::SECP256R1MLKEM768,
+            #[cfg(feature = "glomar")]
+            Self::Secp384r1MlKem1024 => kx::SECP384R1MLKEM1024,
+            #[cfg(not(any(feature = "fips", feature = "ring")))]
+            Self::MlKem768 => kx::MLKEM768,
+            #[cfg(not(any(feature = "fips", feature = "ring")))]
+            Self::MlKem1024 => kx::MLKEM1024,
+            Self::Secp384r1 => kx::SECP384R1,
             #[cfg(not(feature = "fips"))]
-            Self::MlKem768 => aws_lc_rs::kx_group::MLKEM768,
-            #[cfg(any(not(feature = "fips"), feature = "cnsa"))]
-            Self::MlKem1024 => aws_lc_rs::kx_group::MLKEM1024,
-            #[cfg(not(feature = "cnsa"))]
-            Self::Secp384r1 => aws_lc_rs::kx_group::SECP384R1,
-            #[cfg(not(feature = "fips"))]
-            Self::X25519 => aws_lc_rs::kx_group::X25519,
-            #[cfg(not(feature = "cnsa"))]
-            Self::Secp256r1 => aws_lc_rs::kx_group::SECP256R1,
+            Self::X25519 => kx::X25519,
+            Self::Secp256r1 => kx::SECP256R1,
         }
     }
 }
@@ -97,7 +82,7 @@ impl KeyExchange {
 /// A TLS AEAD cipher.
 ///
 /// As with [`KeyExchange`], only the ciphers the build's profile permits exist: `fips` drops
-/// ChaCha20-Poly1305 (not FIPS-approved), `cnsa` keeps AES-256-GCM alone.
+/// ChaCha20-Poly1305, which is not FIPS-approved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum Cipher {
@@ -107,7 +92,6 @@ pub enum Cipher {
     #[cfg(not(feature = "fips"))]
     ChaCha20Poly1305,
     /// AES-128-GCM: `TLS_AES_128_GCM_SHA256`.
-    #[cfg(not(feature = "cnsa"))]
     Aes128Gcm,
 }
 
@@ -118,7 +102,6 @@ impl Cipher {
         Self::Aes256Gcm,
         #[cfg(not(feature = "fips"))]
         Self::ChaCha20Poly1305,
-        #[cfg(not(feature = "cnsa"))]
         Self::Aes128Gcm,
     ];
 
@@ -132,18 +115,18 @@ impl Cipher {
     ];
 
     const fn tls13(self) -> rustls::SupportedCipherSuite {
+        use provider::cipher_suite as cs;
         match self {
-            Self::Aes256Gcm => aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            Self::Aes256Gcm => cs::TLS13_AES_256_GCM_SHA384,
             #[cfg(not(feature = "fips"))]
-            Self::ChaCha20Poly1305 => aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-            #[cfg(not(feature = "cnsa"))]
-            Self::Aes128Gcm => aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+            Self::ChaCha20Poly1305 => cs::TLS13_CHACHA20_POLY1305_SHA256,
+            Self::Aes128Gcm => cs::TLS13_AES_128_GCM_SHA256,
         }
     }
 
     #[cfg(feature = "tls12-legacy")]
     const fn tls12(self) -> [rustls::SupportedCipherSuite; 2] {
-        use aws_lc_rs::cipher_suite as cs;
+        use provider::cipher_suite as cs;
         match self {
             Self::Aes256Gcm => [
                 cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
@@ -154,7 +137,6 @@ impl Cipher {
                 cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
                 cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
             ],
-            #[cfg(not(feature = "cnsa"))]
             Self::Aes128Gcm => [
                 cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
                 cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
@@ -170,7 +152,7 @@ impl Cipher {
 /// ```rust
 /// use tachyon_web::tls::{Cipher, KeyExchange, TlsPolicy};
 ///
-/// # #[cfg(not(feature = "fips"))]
+/// # #[cfg(not(any(feature = "fips", feature = "ring")))]
 /// let policy = TlsPolicy::new()
 ///     .key_exchange([KeyExchange::X25519MlKem768, KeyExchange::X25519])
 ///     .ciphers([Cipher::Aes256Gcm, Cipher::ChaCha20Poly1305]);
@@ -178,10 +160,9 @@ impl Cipher {
 ///
 /// # Compliance is a property of the build
 ///
-/// Only what the build's profile permits can be named: see [`KeyExchange`] and [`Cipher`]. So
-/// a `fips` or `cnsa` server cannot be configured out of compliance, and there is no way to
-/// hand it a raw `rustls` config or provider. Under `cnsa` the profile is fixed: TLS 1.3,
-/// `TLS_AES_256_GCM_SHA384`, ML-KEM-1024, and session resumption off.
+/// Only what the build's provider has, and its profile permits, can be named: see
+/// [`KeyExchange`] and [`Cipher`]. So a `fips` server cannot be configured out of compliance,
+/// and there is no way to hand it a raw `rustls` config or provider.
 ///
 /// # Preference order
 ///
@@ -194,7 +175,7 @@ impl Cipher {
 ///
 /// TLS 1.3 only, unless the `tls12-legacy` feature is enabled. That holds even when another
 /// dependency enables `rustls/tls12` (`tor` does): the version exists in the binary but is
-/// never offered here. `cnsa` and `tls12-legacy` cannot be combined.
+/// never offered here.
 #[derive(Clone, Debug)]
 pub struct TlsPolicy {
     key_exchange: Vec<KeyExchange>,
@@ -206,10 +187,11 @@ pub struct TlsPolicy {
 impl TlsPolicy {
     /// This build's default policy.
     ///
-    /// Without `fips`: hybrid post-quantum groups first (`X25519MLKEM768`, `SECP256R1MLKEM768`),
-    /// then ML-KEM alone and the classical ECDHE groups for interoperability; AES-256-GCM, then
-    /// ChaCha20-Poly1305, then AES-128-GCM. With `fips`: `X25519MLKEM768`, `SECP256R1MLKEM768`,
-    /// P-384, P-256 and AES-256-GCM. With `cnsa`: the fixed CNSA 2.0 profile.
+    /// Every group the build permits, post-quantum hybrids first (`X25519MLKEM768`,
+    /// `SECP256R1MLKEM768`, and under `glomar` `SECP384R1MLKEM1024`), then ML-KEM alone and the
+    /// classical ECDHE groups for interoperability; AES-256-GCM, then ChaCha20-Poly1305, then
+    /// AES-128-GCM. `fips` narrows that to the ML-KEM-768 hybrids, P-384, P-256 and AES-256-GCM;
+    /// `ring` has only the classical groups.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -220,7 +202,7 @@ impl TlsPolicy {
                 #[cfg(feature = "tls12-legacy")]
                 &rustls::version::TLS12,
             ],
-            disable_resumption: cfg!(feature = "cnsa"),
+            disable_resumption: false,
         }
     }
 
@@ -249,8 +231,7 @@ impl TlsPolicy {
     /// Disables every session-resumption path: 0-RTT data, the stateful session cache, and
     /// TLS 1.3 session tickets. Every reconnect pays a full handshake, but there is no replay
     /// surface and no cross-connection linkability signal — worth it for anonymity endpoints.
-    /// Default `false`; not available under `cnsa`, which always disables resumption.
-    #[cfg(not(feature = "cnsa"))]
+    /// Default `false`.
     #[must_use]
     pub const fn disable_resumption(mut self, disable: bool) -> Self {
         self.disable_resumption = disable;
@@ -288,7 +269,7 @@ impl TlsPolicy {
         CryptoProvider {
             cipher_suites: tls13.collect(),
             kx_groups: self.key_exchange.iter().map(|kx| kx.group()).collect(),
-            ..aws_lc_rs::default_provider()
+            ..provider::default_provider()
         }
     }
 
@@ -365,7 +346,7 @@ mod tests {
     /// ciphers are picked in the server's order.
     #[test]
     fn a_policy_keeps_its_order_and_drops_repeats() {
-        let groups = shuffled(KeyExchange::ALL);
+        let groups = shuffled(KeyExchange::DEFAULT);
         let ciphers = shuffled(Cipher::ALL);
         let policy = TlsPolicy {
             key_exchange: super::unique(&[groups.as_slice(), &groups].concat()),
@@ -420,42 +401,16 @@ mod tests {
     fn every_expressible_policy_is_fips_approved() {
         let mut policy = TlsPolicy::new();
         assert!(config(&policy).fips());
-        policy.key_exchange = shuffled(KeyExchange::ALL);
+        policy.key_exchange = shuffled(KeyExchange::DEFAULT);
         policy.ciphers = shuffled(Cipher::ALL);
         assert!(config(&policy).fips());
-        for &group in KeyExchange::ALL {
+        for &group in KeyExchange::DEFAULT {
             for &cipher in Cipher::ALL {
                 assert!(config(&TlsPolicy::new().key_exchange([group]).ciphers([cipher])).fips());
             }
         }
     }
 
-    #[cfg(feature = "cnsa")]
-    #[test]
-    fn cnsa_is_one_fixed_profile() {
-        let config = config(&TlsPolicy::new());
-        let provider = config.crypto_provider();
-        assert_eq!(
-            provider
-                .cipher_suites
-                .iter()
-                .map(rustls::SupportedCipherSuite::suite)
-                .collect::<Vec<_>>(),
-            [rustls::CipherSuite::TLS13_AES_256_GCM_SHA384]
-        );
-        assert_eq!(
-            provider
-                .kx_groups
-                .iter()
-                .map(|g| g.name())
-                .collect::<Vec<_>>(),
-            [rustls::NamedGroup::MLKEM1024]
-        );
-        assert_eq!(config.max_early_data_size, 0);
-        assert!(!config.session_storage.can_cache());
-    }
-
-    #[cfg(not(feature = "cnsa"))]
     #[test]
     fn resumption_lockdown_disables_every_resumption_path() {
         let config = config(&TlsPolicy::new().disable_resumption(true));

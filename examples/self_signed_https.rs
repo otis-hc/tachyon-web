@@ -8,8 +8,8 @@
 //! Run with:
 //!
 //! ```sh
-//! cargo run --example self_signed_https --features tls
-//! cargo run --example self_signed_https --features tls,http3
+//! cargo run --example self_signed_https --features aws-lc-rs
+//! cargo run --example self_signed_https --features glomar,http3
 //! ```
 //!
 //! Then:
@@ -28,27 +28,17 @@
 //! curl -ksS https://localhost:8443/certs
 //! ```
 //!
-//! A `cnsa` build has neither P-256 nor ML-DSA-65, so there this example only says so.
+//! A `ring` build has no ML-DSA, so there only the P-256 certificate is served.
 
-#[cfg(not(feature = "cnsa"))]
-use {
-    axum::{Router, routing::get},
-    std::fmt::Write as _,
-    tachyon_web::tls::{KeyAlgorithm, Tls, TlsPolicy},
-    tachyon_web::{Limits, Server, ServerInfo},
-};
+use axum::{Router, routing::get};
+use std::fmt::Write as _;
+use tachyon_web::tls::{KeyAlgorithm, Tls, TlsPolicy};
+use tachyon_web::{Limits, Server, ServerInfo};
 
-#[cfg(feature = "cnsa")]
-fn main() {
-    eprintln!("self_signed_https uses P-256 and ML-DSA-65, which a `cnsa` build does not have");
-}
-
-#[cfg(not(feature = "cnsa"))]
 async fn index() -> &'static str {
     "hello over TLS\n"
 }
 
-#[cfg(not(feature = "cnsa"))]
 async fn certs(info: ServerInfo) -> String {
     let mut out = String::new();
     for cert in info.certificates() {
@@ -63,7 +53,6 @@ async fn certs(info: ServerInfo) -> String {
     out
 }
 
-#[cfg(not(feature = "cnsa"))]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt::init();
@@ -77,8 +66,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // for every client that offers it. Add `.store(dir)` to keep the keys across restarts.
     let tls = Tls::new()
         .domains(["localhost", "127.0.0.1"])
-        .self_signed(KeyAlgorithm::EcdsaP256)
-        .self_signed(KeyAlgorithm::MlDsa65);
+        .self_signed(KeyAlgorithm::EcdsaP256);
+    #[cfg(not(feature = "ring"))]
+    let tls = tls.self_signed(KeyAlgorithm::MlDsa65);
 
     Server::new(app)
         // Shared by every TLS endpoint the server runs. The default already negotiates TLS 1.3

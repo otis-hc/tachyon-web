@@ -156,7 +156,7 @@ mod tests {
         let extra = format!("{:x}.example", rand::random::<u64>());
         let tls = Tls::new()
             .domains([extra.clone()])
-            .self_signed(KeyAlgorithm::MlDsa87);
+            .self_signed(KeyAlgorithm::EcdsaP384);
         let explicit = SecurityPolicy::new().allowed_hosts(["clearnet.example"]);
 
         for (policy, answers_extra) in [(SecurityPolicy::new(), true), (explicit, false)] {

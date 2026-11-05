@@ -22,20 +22,6 @@ than the fastest thing that could ever catch it. That's the property being named
 this crate serves over Tor or I2P is architecturally hard to pin to a physical origin. Nothing
 in this project claims to outrun anyone; it claims to be difficult to catch.
 
-## ⚠️ Still `0.0.x`
-
-Breaking changes can land in any release — nothing here should be called stable yet. Tachyon
-leans on audited, widely-deployed crates for the parts that matter most (`axum` for the app
-layer, `rustls`/`aws-lc-rs` for TLS, `arti-client` for Tor) rather than reimplementing them, and
-compiles under `#![forbid(unsafe_code)]`, so it isn't starting from zero — but a young
-integration layer around mature pieces is still a young integration layer. Try it, expect API
-changes across `0.0.x` releases, and report what broke.
-
-**Tachyon-Web is an independent project.** It is not affiliated with, endorsed by, or
-associated with the Axum project, Tokio, the Tor Project, I2P, or any other project it
-interoperates with. "Serves an Axum app" describes compatibility, not a relationship with
-their maintainers.
-
 ## Quick start
 
 ```toml
@@ -123,6 +109,38 @@ async fn main() -> Result<(), tachyon_web::Error> {
 }
 ```
 
+## Short-lived certificates
+
+ACME certificates renew in-process when the CA's renewal information
+([RFC 9773](https://www.rfc-editor.org/rfc/rfc9773)) says to, or two thirds through their
+lifetime when it has none. Renewals name the certificate they replace, which exempts them from
+Let's Encrypt's rate limits; a rate-limited order waits out the CA's `Retry-After`. A Let's
+Encrypt certificate is never kept past 45 days: one ordered under a longer profile is renewed as
+if it were 45 days long. Any lifetime works with no tuning:
+
+| `AcmeProfile` | Let's Encrypt profile | Lifetime | Names |
+|---|---|---|---|
+| `TlsServer` (default for `Acme::lets_encrypt`) | `tlsserver` | 45 days | DNS |
+| `ShortLived` | `shortlived` | 160 hours | DNS and IP addresses |
+| `CaDefault` | `classic` | 90 days, 64 from 2027-02-10 | DNS |
+
+```rust,no_run
+use tachyon_web::tls::{Acme, AcmeProfile, Tls};
+
+// A browser-trusted certificate for a bare IP address, renewed every few days.
+let tls = Tls::new()
+    .domains(["203.0.113.7"])
+    .store("/var/lib/tachyon/tls")
+    .acme(Acme::lets_encrypt().profile(AcmeProfile::ShortLived));
+```
+
+Names are validated over HTTP-01 on the `.redirect` listener by default.
+`Acme::challenge(AcmeChallenge::TlsAlpn01)` validates on port 443 instead
+([RFC 8737](https://www.rfc-editor.org/rfc/rfc8737)), with no port-80 listener. An account the CA
+no longer knows, or has deactivated, is replaced by a new one. The account URL is logged as the
+CAA record that lets only it issue for your names ([RFC 8657](https://www.rfc-editor.org/rfc/rfc8657)),
+and `ServerInfo::renewals` reports it with each certificate's next renewal and last error.
+
 TLS lets a client say which *algorithms* it verifies, not which *trust anchor* it wants — so a
 browser that verifies P-521 would get a pinned P-521 certificate placed before the CA-issued one,
 and reject it. Put what browsers must see first. Chrome does not verify P-521 at all, and no
@@ -141,14 +159,17 @@ it is known, with a `Reachability` saying whether its network confirms it reacha
 
 ## Tor and I2P
 
-The same app publishes as a Tor v3 onion service (on pure-Rust `arti-client`) or an I2P eepsite
-(on an embedded `libi2pd`) with no external daemon and no SAM/BOB bridge — alongside clearnet
-listeners, and each with its own optional `Tls` set. See
-[`examples/onion_i2p_server.rs`](examples/onion_i2p_server.rs).
+The same app publishes as a Tor v3 onion service (on `arti-client`) or an I2P eepsite (on the
+embedded [`tachyon-i2p`](https://crates.io/crates/tachyon-i2p) router) with no external daemon
+and no SAM/BOB bridge — alongside clearnet listeners, and each with its own optional `Tls` set.
+See [`examples/onion_i2p_server.rs`](examples/onion_i2p_server.rs).
 
-`i2p` is the one feature that links C++ through an FFI shim (`tachyon-i2p`/`i2pd-sys`), so it sits
-outside the crate's `#![forbid(unsafe_code)]` guarantee. Read the `tachyon_web::i2p` module
-docs before using it for anything security-sensitive.
+Both stacks are pure Rust under `#![forbid(unsafe_code)]`. The I2P router runs hidden: it only
+dials out, relays nothing, and reaches the network through a few long-lived guards. Eepsites
+publish an encrypted `LeaseSet2` under a 56-character `.b32.i2p` address by default, and prefer
+ML-KEM-768 + X25519. The first start reseeds over HTTPS and builds tunnels, so the address
+appears after a few minutes. `tachyon-i2p` has not been audited: read its threat model, linked
+from the `tachyon_web::i2p` module docs, before using it for anything security-sensitive.
 
 ## Examples
 
@@ -173,37 +194,48 @@ Axum's own features (`json`, `ws`, `macros`, …) belong on your `axum` dependen
 | `http1` | on | HTTP/1.1 |
 | `http2` | on | HTTP/2 over TLS, and h2c when `SecurityPolicy::allow_h2c` is set |
 | `tracing` | on | transport-layer `tracing` events; nothing is emitted without a subscriber |
-| `tls` | | TLS 1.3 via `rustls` + `aws-lc-rs`, and self-signed ECDSA / ML-DSA certificates |
+| `tls` | | TLS 1.3 via `rustls`, and self-signed certificates. Needs one crypto provider, below |
+| `aws-lc-rs` | | provider: AWS-LC — post-quantum key exchange, ECDSA and ML-DSA certificates |
+| `fips` | | provider: AWS-LC's FIPS 140-3 Level 1 module in approved mode, and the restricted TLS policy |
+| `ring` | | provider: *ring* — classical ECDHE, ECDSA P-256/P-384 certificates |
+| `glomar` | | provider: [glomar](https://crates.io/crates/glomar) — pure-Rust, constant-time, post-quantum included |
 | `tls12-legacy` | | additionally offer TLS 1.2, for clients without 1.3 |
-| `http3` | | HTTP/3 over QUIC beside every HTTPS endpoint, via [`tachyon-quic`](https://crates.io/crates/tachyon-quic) |
-| `acme` | | in-process ACME (Let's Encrypt, or any RFC 8555 CA) issuance and renewal |
-| `fips` | | AWS-LC's FIPS 140-3 Level 1 module in approved mode, and the restricted TLS policy |
-| `cnsa` | | the CNSA 2.0 profile: `fips`, TLS 1.3 AES-256-GCM, ML-KEM-1024, ML-DSA-87 only, no resumption; excludes `acme`, `tls12-legacy`, `tor` and `i2p` |
+| `http3` | | HTTP/3 over QUIC beside every HTTPS endpoint, via [`quinn`](https://crates.io/crates/quinn) and [`h3`](https://crates.io/crates/h3) |
+| `acme` | | in-process ACME (Let's Encrypt, or any RFC 8555 CA) issuance and ARI-driven renewal, for DNS names and IP addresses |
 | `tor` | | Tor v3 onion services via `arti-client` |
-| `i2p` | | I2P eepsites via an embedded `libi2pd`. Links `unsafe` FFI — see [Tor and I2P](#tor-and-i2p) |
+| `i2p` | | I2P eepsites via the embedded pure-Rust `tachyon-i2p` router. Needs a provider — see [Tor and I2P](#tor-and-i2p) |
 
 At least one of `http1`/`http2` must stay enabled; disabling both is a `compile_error!`.
 
-## Minimum supported Rust version
+### Crypto providers
 
-Rust **1.92**. Raising it is a breaking change, announced in the release notes; while the crate
-is `0.0.x` that still means a patch release can carry one.
+`tls` (and everything that implies it) and `i2p` need exactly one provider; none, or two, is a
+`compile_error!`. Each provider enables `tls` itself, so `features = ["glomar", "http3"]` is a
+complete HTTPS + HTTP/3 build. `fips` is `aws-lc-rs` in FIPS mode and may be combined with it.
 
-## Acknowledgements
+One library does all of a build's crypto: TLS, QUIC packet protection, QUIC reset and token
+keys, certificate and CSR keys and signatures, and fingerprints. What it cannot do is not
+nameable — a `ring` build has no `KeyAlgorithm::MlDsa87`, a `fips` build no
+`KeyExchange::X25519` — so the provider is the build's compliance profile.
 
-[Axum](https://github.com/tokio-rs/axum) *is* the application layer here — `Router`,
-extractors, responses, and middleware come from your own `axum` dependency, unmodified. See
-[`NOTICE.md`](NOTICE.md) for the required MIT attribution. [Salvo](https://github.com/salvo-rs/salvo)
-is the reason TLS, HTTP/3, and certificate management are built in rather than assembled by
-every user.
+| | `aws-lc-rs` | `fips` | `ring` | `glomar` |
+|---|:---:|:---:|:---:|:---:|
+| ML-KEM-768 hybrids | ✓ | ✓ | | ✓ |
+| `SECP384R1MLKEM1024` | | | | ✓ |
+| ML-KEM alone, X25519 | ✓ | | X25519 | ✓ |
+| ChaCha20-Poly1305 | ✓ | | ✓ | ✓ |
+| ECDSA P-521, ML-DSA certificates | ✓ | ✓ | | ✓ |
+
+A build links only its provider's library: `quinn` runs on the provider too, QUIC Retry's
+integrity tag included. The one exception is `i2p`: `tachyon-i2p` runs I2P on AWS-LC under
+`aws-lc-rs`/`fips` and on glomar under `ring`/`glomar`, and always links glomar for what AWS-LC
+lacks (Elligator2, SipHash, raw ChaCha20, Red25519 blinding). Under `fips`, the I2P transport
+is therefore not FIPS-approved; TLS on the eepsite is.
 
 ## License
 
-Licensed under the [0BSD license](LICENSE).
-
-Tachyon-Web's own code is 0BSD; it is built directly on [Axum](https://github.com/tokio-rs/axum),
-used under the MIT license — see [`NOTICE.md`](NOTICE.md) for the full attribution required by
-that license.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
-this crate shall be licensed as above, without any additional terms or conditions.
+Licensed under either [0BSD](https://opensource.org/license/0bsd) or
+[Apache-2.0](https://opensource.org/license/apache-2-0), at your option. Unless
+you explicitly state otherwise, any contribution intentionally submitted for
+inclusion in this crate shall be licensed as above, without any additional
+terms or conditions.

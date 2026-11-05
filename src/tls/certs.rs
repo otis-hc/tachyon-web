@@ -10,7 +10,7 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 
 use super::store::Store;
-use super::{KeyAlgorithm, Source, Tls, TlsPolicy, der, pem};
+use super::{KeyAlgorithm, Source, Tls, TlsPolicy, backend, der, pem, x509};
 use crate::Error;
 
 /// Who vouches for a certificate.
@@ -47,9 +47,12 @@ pub struct CertificateInfo {
     pub algorithm: Option<KeyAlgorithm>,
     /// Who issued it.
     pub issuer: Issuer,
-    /// The names it covers: its DNS SANs, or for a generated certificate the names it was
-    /// generated for (which may include IP literals and `.onion`/`.b32.i2p` addresses).
+    /// The names it covers: its DNS SANs (and, from ACME, its IP SANs), or for a generated
+    /// certificate the names it was generated for (which may include IP literals and
+    /// `.onion`/`.b32.i2p` addresses).
     pub names: Vec<String>,
+    /// When it became valid.
+    pub not_before: SystemTime,
     /// When it expires.
     pub not_after: SystemTime,
     /// The origins of the endpoints serving it, e.g. `https://example.com`.
@@ -114,10 +117,10 @@ impl Slot {
         }
     }
 
-    /// When the certificate being served expires, or `None` before one is loaded.
+    /// The certificate being served, or `None` before one is loaded.
     #[cfg(feature = "acme")]
-    pub(crate) fn expiry(&self) -> Option<SystemTime> {
-        Some(self.0.read().ok()?.as_ref()?.info.not_after)
+    pub(crate) fn info(&self) -> Option<Arc<CertificateInfo>> {
+        Some(self.0.read().ok()?.as_ref()?.info.clone())
     }
 }
 
@@ -158,6 +161,14 @@ impl CertStore {
 
 impl ResolvesServerCert for CertStore {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        // RFC 8737 §3: a validator offers `acme-tls/1` alone, and gets the challenge
+        // certificate or nothing.
+        #[cfg(feature = "acme")]
+        if hello.alpn().is_some_and(|mut offered| {
+            offered.next() == Some(super::acme::ACME_TLS_ALPN) && offered.next().is_none()
+        }) {
+            return hello.server_name().and_then(super::acme::tls_alpn01);
+        }
         let offered = hello.signature_schemes();
         let verifiable = |loaded: &Loaded| loaded.schemes.iter().any(|s| offered.contains(s));
         // A certificate for the requested name wins; otherwise any verifiable one, as every
@@ -194,11 +205,10 @@ pub(crate) fn validate(tls: &Tls, anonymous: bool) -> Result<(), Error> {
         ));
     }
     #[cfg(feature = "acme")]
-    if tls
-        .sources
-        .iter()
-        .any(|source| matches!(source, Source::Acme(_)))
-    {
+    for source in &tls.sources {
+        let Source::Acme(acme) = source else {
+            continue;
+        };
         if anonymous {
             return Err(Error::config(
                 "ACME cannot issue for .onion or .b32.i2p addresses",
@@ -209,15 +219,7 @@ pub(crate) fn validate(tls: &Tls, anonymous: bool) -> Result<(), Error> {
                 "ACME needs a certificate store: call Tls::store",
             ));
         }
-        if let Some(name) = tls
-            .domains
-            .iter()
-            .find(|name| name.starts_with("*.") || name.parse::<std::net::IpAddr>().is_ok())
-        {
-            return Err(Error::config(format!(
-                "ACME orders DNS names over HTTP-01, which cannot validate {name:?}"
-            )));
-        }
+        acme.validate(&tls.domains)?;
     }
     Ok(())
 }
@@ -281,6 +283,18 @@ pub(crate) fn build(
         slots.push(slot);
     }
 
+    // Last, so no client that offers anything else ever negotiates it.
+    #[cfg(feature = "acme")]
+    let alpn = {
+        let mut alpn = alpn;
+        let tls_alpn = tls.sources.iter().any(|source| {
+            matches!(source, Source::Acme(acme) if acme.uses(super::AcmeChallenge::TlsAlpn01))
+        });
+        if tls_alpn {
+            alpn.push(super::acme::ACME_TLS_ALPN.to_vec());
+        }
+        alpn
+    };
     let store = Arc::new(CertStore { slots });
     let mut config = policy.config_builder()?.with_cert_resolver(store.clone());
     config.alpn_protocols = alpn;
@@ -293,7 +307,7 @@ pub(crate) fn build(
 }
 
 /// A certified key and its published facts, from a chain and key loaded through `policy`'s
-/// provider — under `fips` a stock provider would be a different, unvalidated module.
+/// provider — the build's one crypto library, under `fips` its validated module.
 pub(crate) fn certify(
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
@@ -318,28 +332,23 @@ pub(crate) fn certify(
     let parsed = webpki::EndEntityCert::try_from(leaf)
         .map_err(|e| Error::certificate(format!("unparsable certificate: {e}")))?;
     let names = names.unwrap_or_else(|| parsed.valid_dns_names().map(str::to_owned).collect());
-    let not_after = der::parse_not_after(leaf.as_ref())
+    let (not_before, not_after) = der::parse_validity(leaf.as_ref())
         .map_err(|e| Error::certificate(format!("unparsable certificate validity: {e}")))?;
     let algorithm = SCHEMES
         .into_iter()
         .find(|scheme| certified.key.choose_scheme(&[*scheme]).is_some())
         .and_then(KeyAlgorithm::from_scheme);
-    if cfg!(feature = "cnsa") && algorithm != Some(KeyAlgorithm::MlDsa87) {
-        return Err(Error::certificate(
-            "CNSA mode requires an ML-DSA-87 certificate and key",
-        ));
-    }
-
     let info = CertificateInfo {
         pem: chain
             .iter()
             .map(|cert| der::pem_encode("CERTIFICATE", cert))
             .collect(),
-        sha256: sha256(leaf),
-        spki_sha256: sha256(&parsed.subject_public_key_info()),
+        sha256: backend::sha256(leaf),
+        spki_sha256: backend::sha256(&parsed.subject_public_key_info()),
         algorithm,
         issuer,
         names,
+        not_before,
         not_after,
         endpoints: endpoints.to_vec(),
         chain,
@@ -404,30 +413,37 @@ fn self_signed(
         }
     }
 
-    let key_pair = rcgen::KeyPair::generate_for(alg.rcgen())
-        .map_err(|e| Error::certificate(format!("{alg:?} key generation failed: {e}")))?;
-    let cert = rcgen::CertificateParams::new(names.to_vec())
-        .and_then(|params| params.self_signed(&key_pair))
-        .map_err(|e| Error::certificate(format!("self-signing failed: {e}")))?;
-    let (cert_pem, key_pem) = (cert.pem(), key_pair.serialize_pem());
+    let (key, signer) = generate(alg, policy)?;
+    let cert = x509::self_signed(names, &*signer, alg)?;
+    let cert_pem = der::pem_encode("CERTIFICATE", &cert);
     if let Some(store) = store {
-        store.write(&key_file, key_pem.as_bytes())?;
+        store.write(&key_file, key.as_bytes())?;
         store.write(&cert_file, cert_pem.as_bytes())?;
     }
-    certify_pem(cert_pem.as_bytes(), key_pem.as_bytes())
+    certify_pem(cert_pem.as_bytes(), key.as_bytes())
+}
+
+/// A fresh `alg` key as PEM, and the signer it loads as through `policy`'s provider.
+pub(crate) fn generate(
+    alg: KeyAlgorithm,
+    policy: &TlsPolicy,
+) -> Result<(String, Arc<dyn rustls::sign::SigningKey>), Error> {
+    let pkcs8 = backend::generate_key(alg)?;
+    let pem = der::pem_encode("PRIVATE KEY", pkcs8.secret_pkcs8_der());
+    let signer = policy
+        .provider()
+        .key_provider
+        .load_private_key(pkcs8.into())
+        .map_err(|e| Error::certificate(format!("{alg:?} key does not load: {e}")))?;
+    Ok((pem, signer))
 }
 
 /// A short stable identifier for a set of names, so each set gets its own store files.
 pub(crate) fn names_id(names: &[String]) -> String {
     let mut sorted: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
     sorted.sort_unstable();
-    let digest = sha256(sorted.join("\n").as_bytes());
+    let digest = backend::sha256(sorted.join("\n").as_bytes());
     hex(digest.get(..8).unwrap_or_default())
-}
-
-pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
-    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
-    digest.as_ref().try_into().unwrap_or([0; 32])
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -450,6 +466,20 @@ mod tests {
         vec!["https://example".to_string()]
     }
 
+    fn random_algorithm() -> KeyAlgorithm {
+        let index = rand::random_range(..KeyAlgorithm::ALL.len());
+        KeyAlgorithm::ALL.get(index).copied().unwrap()
+    }
+
+    /// A P-384 certificate and key from an independent implementation, as PEM.
+    fn rcgen_p384(names: Vec<String>) -> (String, String) {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("key");
+        let cert = rcgen::CertificateParams::new(names)
+            .and_then(|params| params.self_signed(&key))
+            .expect("cert");
+        (cert.pem(), key.serialize_pem())
+    }
+
     /// Every algorithm generates, loads through the policy's provider, and reports itself —
     /// with fingerprints that match the certificate actually served.
     #[test]
@@ -461,7 +491,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{alg:?}: {e}"));
             let leaf = key.cert.first().expect("leaf");
             assert_eq!(info.algorithm, Some(alg));
-            assert_eq!(info.sha256, sha256(leaf));
+            assert_eq!(info.sha256, backend::sha256(leaf));
             assert_eq!(info.names, names);
             assert_eq!(info.issuer, Issuer::SelfSigned);
             assert_eq!(pem::certs(info.pem.as_bytes()).expect("pem"), key.cert);
@@ -473,7 +503,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Store::open(&dir.path().join("tls")).expect("store");
         let policy = TlsPolicy::new();
-        let alg = KeyAlgorithm::MlDsa87;
+        let alg = random_algorithm();
         let names = random_names();
 
         let generate = |names: &[String]| {
@@ -494,14 +524,7 @@ mod tests {
     #[test]
     fn a_mismatched_certificate_and_key_are_refused() {
         let policy = TlsPolicy::new();
-        let generate = || {
-            let key = rcgen::KeyPair::generate_for(KeyAlgorithm::MlDsa87.rcgen()).expect("key");
-            let cert = rcgen::CertificateParams::new(random_names())
-                .and_then(|params| params.self_signed(&key))
-                .expect("cert");
-            (cert.pem(), key.serialize_pem())
-        };
-        let ((cert, _), (_, other_key)) = (generate(), generate());
+        let ((cert, _), (_, other_key)) = (rcgen_p384(random_names()), rcgen_p384(random_names()));
         assert!(matches!(
             provided(cert.as_bytes(), other_key.as_bytes(), &policy, &endpoint()),
             Err(Error::Certificate(_))
@@ -511,11 +534,7 @@ mod tests {
     /// A domain that could never match a request or name a certificate is refused.
     #[test]
     fn malformed_domains_are_refused() {
-        let tls = |name: String| {
-            Tls::new()
-                .domains([name])
-                .self_signed(KeyAlgorithm::MlDsa87)
-        };
+        let tls = |name: String| Tls::new().domains([name]).self_signed(random_algorithm());
         let host = random_names().remove(0);
         for good in [host.clone(), format!("*.{host}"), "::1".to_string()] {
             assert!(validate(&tls(good.clone()), false).is_ok(), "{good}");
@@ -529,41 +548,17 @@ mod tests {
         }
     }
 
-    /// A provided certificate is the one place CNSA can't be settled at compile time: its
-    /// algorithm is data, so anything but ML-DSA-87 is refused when it loads.
-    #[cfg(feature = "cnsa")]
-    #[test]
-    fn cnsa_refuses_a_provided_certificate_that_is_not_ml_dsa_87() {
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("key");
-        let cert = rcgen::CertificateParams::new(random_names())
-            .and_then(|params| params.self_signed(&key))
-            .expect("cert");
-        let loaded = provided(
-            cert.pem().as_bytes(),
-            key.serialize_pem().as_bytes(),
-            &TlsPolicy::new(),
-            &endpoint(),
-        );
-        assert!(matches!(loaded, Err(Error::Certificate(_))));
-    }
-
     /// Provided certificates load from memory or files and report their own SANs and issuer.
-    #[cfg(not(feature = "cnsa"))]
     #[test]
     fn provided_certificates_report_their_own_names() {
         let names = random_names();
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("key");
-        let cert = rcgen::CertificateParams::new(names.clone())
-            .and_then(|params| params.self_signed(&key))
-            .expect("cert");
+        let (cert, key) = rcgen_p384(names.clone());
         let dir = tempfile::tempdir().expect("temp dir");
         let (cert_file, key_file) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
-        std::fs::write(&cert_file, cert.pem()).expect("write cert");
-        std::fs::write(&key_file, key.serialize_pem()).expect("write key");
+        std::fs::write(&cert_file, &cert).expect("write cert");
+        std::fs::write(&key_file, &key).expect("write key");
 
-        let tls = Tls::new()
-            .pem(cert.pem(), key.serialize_pem())
-            .pem_files(&cert_file, &key_file);
+        let tls = Tls::new().pem(cert, key).pem_files(&cert_file, &key_file);
         validate(&tls, false).expect("provided certificates need no domains");
         let built = build(&tls, &TlsPolicy::new(), &[], "https://x", Vec::new()).expect("build");
         let infos = built.store.infos();

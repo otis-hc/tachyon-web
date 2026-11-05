@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
-use super::conn::Shutdown;
+use super::conn::{Either, Shutdown, race};
 use super::security::{HostRule, valid_host_entry};
 use super::shared::Shared;
 use super::{Server, Transport};
@@ -82,7 +82,7 @@ struct Https {
     endpoint: Endpoint,
     /// HTTP/3 on the same port, over UDP.
     #[cfg(feature = "http3")]
-    quic: tachyon_quic::s2n_quic::Server,
+    quic: quinn::Endpoint,
 }
 
 impl Server {
@@ -132,13 +132,15 @@ impl Server {
             #[cfg(feature = "acme")]
             if redirects == 0
                 && https.iter().any(|tls| {
-                    tls.sources
-                        .iter()
-                        .any(|s| matches!(s, crate::tls::Source::Acme(_)))
+                    tls.sources.iter().any(|s| {
+                        matches!(s, crate::tls::Source::Acme(acme)
+                            if acme.uses(crate::tls::AcmeChallenge::Http01))
+                    })
                 })
             {
                 return Err(Error::config(
-                    "ACME answers HTTP-01 on the redirect listener: add .redirect(\"0.0.0.0:80\")",
+                    "ACME answers HTTP-01 on the redirect listener: add .redirect(\"0.0.0.0:80\"), \
+                     or validate on port 443 with AcmeChallenge::TlsAlpn01",
                 ));
             }
         }
@@ -154,8 +156,8 @@ impl Server {
                 .collect::<Vec<_>>();
             if eepsites.len() > 1 && eepsites.iter().any(|config| config.starts_router()) {
                 return Err(Error::config(
-                    "only one I2P router runs per process: give every eepsite the same \
-                     I2pConfig::router",
+                    "each eepsite would start its own I2P router: give every eepsite the \
+                     same I2pConfig::router",
                 ));
             }
         }
@@ -191,13 +193,19 @@ impl Server {
         startup.spawn(&shared, &mut tasks)?;
 
         let signal = signal.unwrap_or_else(|| Box::pin(std::future::pending()));
-        let outcome = tokio::select! {
-            () = signal => Ok(()),
-            Some(stopped) = tasks.join_next() => match stopped {
-                Ok(Ok(())) => Err(Error::Io(std::io::Error::other("a transport stopped"))),
-                Ok(Err(e)) => Err(e),
-                Err(e) => Err(Error::Io(std::io::Error::other(e))),
-            },
+        let stopped = async {
+            match tasks.join_next().await {
+                Some(stopped) => stopped,
+                None => std::future::pending().await,
+            }
+        };
+        let outcome = match race(signal, stopped).await {
+            Either::Left(()) => Ok(()),
+            Either::Right(Ok(Ok(()))) => {
+                Err(Error::Io(std::io::Error::other("a transport stopped")))
+            }
+            Either::Right(Ok(Err(e))) => Err(e),
+            Either::Right(Err(e)) => Err(Error::Io(std::io::Error::other(e))),
         };
         let _ = trigger.send(true);
         // Drain before aborting: the QUIC endpoint, onion service and I2P destination live in
@@ -391,6 +399,7 @@ fn spawn_https(shared: &Arc<Shared>, tasks: &mut JoinSet<Result<(), Error>>, htt
     shared.info.add_certificates(https.built.store);
     #[cfg(feature = "acme")]
     for manager in https.built.acme {
+        shared.info.add_renewal(manager.status());
         tasks.spawn(forever(manager.run()));
     }
     shared.info.publish(https.endpoint);

@@ -2,33 +2,29 @@
 
 use std::sync::Arc;
 
-use tachyon_i2p::I2pRouter;
-
 use super::I2pConfig;
+use super::I2pRouter;
+use super::config::RouterSource;
 use crate::server::accept::ConnectionLimit;
 use crate::server::anonymous::serve_stream;
+use crate::server::conn::{Either, race};
 use crate::server::shared::Shared;
 use crate::{Endpoint, Error, Network, Reachability};
 
-/// Publishes `config`'s eepsite and serves it until the destination closes or the future is
+/// Publishes `config`'s eepsite and serves it until the router shuts down or the future is
 /// dropped.
 pub(crate) async fn serve(shared: Arc<Shared>, config: I2pConfig) -> Result<(), Error> {
-    let router = match &config.router {
-        Some(router) => router.clone(),
-        None => I2pRouter::start(config.nickname.clone())
-            .await
-            .map_err(Error::transport)?,
+    let keys_file = config.keys_file();
+    let router = match config.router {
+        RouterSource::Shared(router) => router,
+        RouterSource::Own(router_config) => Arc::new(
+            I2pRouter::start(router_config)
+                .await
+                .map_err(Error::transport)?,
+        ),
     };
-    let mut destination = router
-        .destination_from_keys_file(
-            config.keys_path(),
-            true,
-            config.sig_type,
-            &config.encryption_types,
-        )
-        .await
-        .map_err(Error::transport)?;
-    let host = destination.b32_address().to_string();
+    let mut service = router.publish(keys_file).await.map_err(Error::transport)?;
+    let host = service.address().to_owned();
     shared.allow_hosts([host.clone()]);
 
     #[cfg(feature = "tls")]
@@ -47,12 +43,11 @@ pub(crate) async fn serve(shared: Arc<Shared>, config: I2pConfig) -> Result<(), 
     });
 
     loop {
-        let accepted = tokio::select! {
-            biased;
-            () = shared.shutdown.requested() => break,
-            accepted = destination.accept() => accepted,
+        let accepted = match race(shared.shutdown.requested(), service.accept()).await {
+            Either::Left(()) => break,
+            Either::Right(accepted) => accepted,
         };
-        // `accept` only fails once the destination has closed, for good.
+        // `accept` only fails once the router has shut down, for good.
         let stream = accepted.map_err(Error::transport)?;
         let permit = shared.connections.acquire().await;
         let shared = shared.clone();
@@ -63,6 +58,6 @@ pub(crate) async fn serve(shared: Arc<Shared>, config: I2pConfig) -> Result<(), 
             }
         });
     }
-    // Keep `destination` alive while its connections drain; the task is aborted after.
+    // Keep the service and router alive while connections drain; the task is aborted after.
     std::future::pending().await
 }

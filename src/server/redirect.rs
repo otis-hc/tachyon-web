@@ -117,7 +117,7 @@ pub(crate) fn redirect_or_challenge<B>(
             .uri()
             .path()
             .strip_prefix("/.well-known/acme-challenge/")
-        && let Some(key_auth) = crate::tls::acme::get_challenge(token)
+        && let Some(key_auth) = crate::tls::acme::http01_challenge(token)
     {
         let mut response = Response::new(Body::from(key_auth));
         let _ = response.headers_mut().insert(

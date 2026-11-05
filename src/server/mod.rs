@@ -64,7 +64,7 @@ pub(crate) const NO_PEER_ADDR: std::net::SocketAddr =
 /// | `https` | HTTP/1.1 + HTTP/2 over TLS, plus HTTP/3 on the same port with `http3` | `tls` |
 /// | `redirect` | `308` to HTTPS, and ACME HTTP-01 answers | `tls` |
 /// | `onion` | a Tor v3 onion service | `tor` |
-/// | `i2p` | an I2P eepsite (breaks `forbid(unsafe_code)`, see the `i2p` module) | `i2p` |
+/// | `i2p` | an I2P eepsite, on an embedded pure-Rust router | `i2p` |
 ///
 /// All of them share one set of [`Limits`], one [`SecurityPolicy`], one TLS policy, and one
 /// graceful shutdown. Add transports, optionally tune [`limits`](Self::limits),
@@ -171,7 +171,7 @@ impl Server {
         self
     }
 
-    /// Publishes an I2P eepsite ([breaks `forbid(unsafe_code)`](crate::i2p)).
+    /// Publishes an I2P eepsite; see the [`i2p`](crate::i2p) module.
     #[cfg(feature = "i2p")]
     #[must_use]
     pub fn i2p(mut self, config: i2p::I2pConfig) -> Self {
@@ -194,7 +194,7 @@ impl Server {
     }
 
     /// Sets the crypto policy for every TLS endpoint and the keys their certificates load
-    /// with. A `fips` or `cnsa` build cannot express a non-compliant one.
+    /// with. A `fips` build cannot express a non-compliant one.
     #[cfg(feature = "tls")]
     #[must_use]
     pub fn tls_policy(mut self, policy: crate::tls::TlsPolicy) -> Self {

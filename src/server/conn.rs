@@ -27,18 +27,47 @@ impl Shutdown {
     }
 }
 
+/// The output of whichever [`race`] future finished first.
+pub(crate) enum Either<L, R> {
+    Left(L),
+    Right(R),
+}
+
+/// Runs both futures until one finishes, dropping the other. Biased: `left` is polled first.
+pub(crate) async fn race<L: Future, R: Future>(left: L, right: R) -> Either<L::Output, R::Output> {
+    let mut left = std::pin::pin!(left);
+    let mut right = std::pin::pin!(right);
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(output) = left.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Either::Left(output));
+        }
+        right.as_mut().poll(cx).map(Either::Right)
+    })
+    .await
+}
+
+/// `future`, or a future that never finishes when not `enabled` — a disabled [`race`] branch.
+#[cfg(feature = "tor")]
+pub(crate) async fn when<F: Future>(enabled: bool, future: F) -> F::Output {
+    if enabled {
+        future.await
+    } else {
+        std::future::pending().await
+    }
+}
+
 /// Drives a hyper connection future, switching it to graceful shutdown when `shutdown` fires.
 /// A macro because the connection types share `graceful_shutdown` by name, not by trait.
 macro_rules! serve_gracefully {
     ($shutdown:expr, $conn:expr) => {{
         let conn = $conn;
         tokio::pin!(conn);
-        tokio::select! {
-            result = conn.as_mut() => result,
-            () = $shutdown.requested() => {
+        match race($shutdown.requested(), conn.as_mut()).await {
+            Either::Left(()) => {
                 conn.as_mut().graceful_shutdown();
                 conn.await
             }
+            Either::Right(result) => result,
         }
     }};
 }

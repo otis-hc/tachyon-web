@@ -18,6 +18,7 @@ use super::OnionConfig;
 use super::config::parse_nickname;
 use crate::server::accept::ConnectionLimit;
 use crate::server::anonymous::{Acceptor, serve_stream};
+use crate::server::conn::{Either, race, when};
 use crate::server::shared::Shared;
 use crate::{Endpoint, Error, Network, Reachability};
 
@@ -79,10 +80,15 @@ pub(crate) async fn serve(shared: Arc<Shared>, config: OnionConfig) -> Result<()
     // On shutdown, stop taking streams but keep `service` alive: dropping it cuts the
     // connections still draining. The task is aborted once they have closed.
     let mut draining = false;
+    let mut status_open = true;
     loop {
-        tokio::select! {
-            () = shared.shutdown.requested(), if !draining => draining = true,
-            Some(status) = status_events.next() => {
+        let shutdown = when(!draining, shared.shutdown.requested());
+        let status = when(status_open, status_events.next());
+        let stream = when(!draining, streams.next());
+        match race(shutdown, race(status, stream)).await {
+            Either::Left(()) => draining = true,
+            Either::Right(Either::Left(None)) => status_open = false,
+            Either::Right(Either::Left(Some(status))) => {
                 let state = status.state();
                 if last_state != Some(state) {
                     crate::telemetry_info!("[tor] onion service status: {state:?}");
@@ -95,7 +101,7 @@ pub(crate) async fn serve(shared: Arc<Shared>, config: OnionConfig) -> Result<()
                     shared.info.set_reachability(&host, reachability);
                 }
             }
-            request = streams.next(), if !draining => {
+            Either::Right(Either::Right(request)) => {
                 let Some(request) = request else { break };
                 let permit = shared.connections.acquire().await;
                 let shared = shared.clone();
@@ -107,7 +113,6 @@ pub(crate) async fn serve(shared: Arc<Shared>, config: OnionConfig) -> Result<()
                     }
                 });
             }
-            else => std::future::pending().await,
         }
     }
     drop(service);

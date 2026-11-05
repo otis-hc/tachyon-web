@@ -3,50 +3,61 @@
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt as _;
 use hyper::{Request, Response, StatusCode};
+use quinn::VarInt;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::server::accept::ConnectionLimit;
+use crate::server::conn::{Either, race};
 use crate::server::http::body_time_earned;
 use crate::server::shared::{Origin, Shared};
 use crate::server::{REQUEST_TIMEOUT, RESPONSE_WRITE_TIMEOUT};
+use crate::tls::backend::quic;
+
+type RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+
+/// Aggressive, to reject slow clients quickly: each handshake holds a connection permit.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Builds the QUIC endpoint HTTP/3 is served over, from a rustls config and a bind address.
 pub(crate) fn build_quic_server(
     config: Arc<rustls::ServerConfig>,
-    io: impl tachyon_quic::s2n_quic::provider::io::TryInto<
-        Error: std::error::Error + Send + Sync + 'static,
-    >,
+    addr: SocketAddr,
     max_concurrent_streams: usize,
-) -> Result<tachyon_quic::s2n_quic::Server, Box<dyn std::error::Error + Send + Sync>> {
-    let limits = tachyon_quic::s2n_quic::provider::limits::Limits::new()
-        // 1 MB flow-control windows match H/2 settings and saturate LAN pipes.
-        .with_data_window(1_048_576)?
-        .with_bidirectional_local_data_window(1_048_576)?
-        .with_bidirectional_remote_data_window(1_048_576)?
-        // 100ms is a safe, standard default initial RTT for public internet clients.
-        .with_initial_round_trip_time(Duration::from_millis(100))?
+) -> Result<quinn::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
+    let crypto = quic::ServerCrypto::new(config)?;
+
+    // 1 MB flow-control windows match H/2 settings and saturate LAN pipes.
+    let window = VarInt::from_u32(1_048_576);
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .receive_window(window)
+        .stream_receive_window(window)
+        .initial_rtt(Duration::from_millis(100))
         // Equal to the per-connection budget `handle_h3_connection` enforces, so QUIC flow
         // control applies the backpressure instead of us resetting streams on arrival.
-        .with_max_open_remote_bidirectional_streams(
-            u64::try_from(max_concurrent_streams).unwrap_or(u64::MAX),
-        )?
-        // Keep ACK overhead low: ACK every 4th packet (default is every 2nd).
-        .with_ack_elicitation_interval(4)?
-        // Disable active migration (saves state tracking).
-        .with_active_connection_migration(false)?
-        // Reduce connection-ID slots (fewer is fine for 0-RTT / stationary peers).
-        .with_max_active_connection_ids(2)?
-        // Aggressive handshake timeout: reject slow clients quickly.
-        .with_max_handshake_duration(Duration::from_secs(5))?;
+        .max_concurrent_bidi_streams(
+            u64::try_from(max_concurrent_streams)
+                .ok()
+                .and_then(|n| VarInt::from_u64(n).ok())
+                .unwrap_or(VarInt::MAX),
+        );
 
-    Ok(tachyon_quic::s2n_quic::Server::builder()
-        .with_tls(tachyon_quic::s2n_quic::provider::tls::rustls::Server::from(
-            config,
-        ))?
-        .with_limits(limits)?
-        .with_io(io)?
-        .start()?)
+    let mut server =
+        quinn::ServerConfig::new(Arc::new(crypto), Arc::new(quic::TokenKey::generate()?));
+    server
+        .transport_config(Arc::new(transport))
+        // Saves the per-path state tracking.
+        .migration(false);
+    let mut endpoint = quinn::EndpointConfig::new(Arc::new(quic::ResetKey::generate()?));
+    endpoint.supported_versions(vec![quic::VERSION_1]);
+    Ok(quinn::Endpoint::new(
+        endpoint,
+        Some(server),
+        std::net::UdpSocket::bind(addr)?,
+        Arc::new(quinn::TokioRuntime),
+    )?)
 }
 
 /// Bounds one response-write await by [`RESPONSE_WRITE_TIMEOUT`], collapsing a stall into the
@@ -68,47 +79,42 @@ async fn write_within<T, E>(
 ///
 /// Bounded like every other write: these are the cheapest responses for a peer to provoke, and
 /// a peer holding its flow-control window shut would otherwise pin a stream permit each.
-async fn send_head_only(
-    stream: &mut tachyon_quic::h3::server::RequestStream<tachyon_quic::BidiStream<Bytes>, Bytes>,
-    response: Response<()>,
-) {
+async fn send_head_only(stream: &mut RequestStream, response: Response<()>) {
     let _ = write_within(stream.send_response(response)).await;
     let _ = write_within(stream.finish()).await;
 }
 
-/// Serves HTTP/3 on `quic_server` until the future is dropped. Stops accepting on shutdown,
+/// Serves HTTP/3 on `endpoint` until the future is dropped. Stops accepting on shutdown,
 /// but keeps the endpoint open: the connections still draining live on it.
-pub(crate) async fn serve_h3(shared: Arc<Shared>, mut quic_server: tachyon_quic::s2n_quic::Server) {
-    let port = quic_server.local_addr().ok().map(|addr| addr.port());
+pub(crate) async fn serve_h3(shared: Arc<Shared>, endpoint: quinn::Endpoint) {
+    let port = endpoint.local_addr().ok().map(|addr| addr.port());
     loop {
-        let conn = tokio::select! {
-            biased;
-            () = shared.shutdown.requested() => break,
-            conn = quic_server.accept() => conn,
+        let incoming = match race(shared.shutdown.requested(), endpoint.accept()).await {
+            Either::Left(()) => break,
+            Either::Right(incoming) => incoming,
         };
-        let Some(conn) = conn else {
+        let Some(incoming) = incoming else {
             return;
         };
         let permit = shared.connections.acquire().await;
         let shared = shared.clone();
         ConnectionLimit::serve(permit, async move {
-            shared.handle_h3_connection(conn, port).await;
+            let Ok(connecting) = incoming.accept() else {
+                return;
+            };
+            match tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting).await {
+                Ok(Ok(conn)) => shared.handle_h3_connection(conn, port).await,
+                _ => crate::telemetry_debug!("[h3] QUIC handshake failed or timed out"),
+            }
         });
     }
     std::future::pending::<()>().await;
 }
 
 impl Shared {
-    async fn handle_h3_connection(
-        self: Arc<Self>,
-        conn: tachyon_quic::s2n_quic::Connection,
-        port: Option<u16>,
-    ) {
-        let Ok(peer) = conn.remote_addr() else {
-            return;
-        };
+    async fn handle_h3_connection(self: Arc<Self>, conn: quinn::Connection, port: Option<u16>) {
         let origin = Origin {
-            peer: Some(peer),
+            peer: Some(conn.remote_address()),
             secure: true,
             h3_port: port,
         };
@@ -117,7 +123,7 @@ impl Shared {
         // QUIC handshake, keep it alive with PINGs, and never open its HTTP/3 control stream.
         let setup = tokio::time::timeout(
             REQUEST_TIMEOUT,
-            tachyon_quic::h3::server::Connection::new(tachyon_quic::Connection::new(conn)),
+            h3::server::Connection::new(h3_quinn::Connection::new(conn)),
         );
         let Ok(Ok(mut h3_server)) = setup.await else {
             crate::telemetry_debug!("[h3] connection setup failed or timed out");
@@ -131,16 +137,20 @@ impl Shared {
             // `accept()` also drives the control stream, QPACK and GOAWAY, so it must run every
             // iteration rather than wait behind the stream semaphore — otherwise a peer holding
             // every stream open would stall the connection's control plane.
-            let accepted = tokio::select! {
-                accepted = h3_server.accept() => accepted,
-                () = self.shutdown.requested(), if !draining => {
-                    draining = true;
-                    // GOAWAY: in-flight streams finish, new ones are refused, and `accept`
-                    // then returns `None`.
-                    if h3_server.shutdown(0).await.is_err() {
-                        break;
+            let accepted = if draining {
+                h3_server.accept().await
+            } else {
+                match race(self.shutdown.requested(), h3_server.accept()).await {
+                    Either::Left(()) => {
+                        draining = true;
+                        // GOAWAY: in-flight streams finish, new ones are refused, and `accept`
+                        // then returns `None`.
+                        if h3_server.shutdown(0).await.is_err() {
+                            break;
+                        }
+                        continue;
                     }
-                    continue;
+                    Either::Right(accepted) => accepted,
                 }
             };
             match accepted {
@@ -176,10 +186,7 @@ impl Shared {
     async fn read_h3_body(
         &self,
         parts: &hyper::http::request::Parts,
-        stream: &mut tachyon_quic::h3::server::RequestStream<
-            tachyon_quic::BidiStream<Bytes>,
-            Bytes,
-        >,
+        stream: &mut RequestStream,
     ) -> Result<Bytes, StatusCode> {
         let content_length = crate::server::security::content_length(&parts.headers)
             .map_err(|()| StatusCode::BAD_REQUEST)?;
@@ -235,7 +242,7 @@ impl Shared {
 
     async fn handle_h3_request(
         self: Arc<Self>,
-        resolver: tachyon_quic::h3::server::RequestResolver<tachyon_quic::Connection, Bytes>,
+        resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
         origin: Origin,
     ) {
         let resolve_res = tokio::time::timeout(REQUEST_TIMEOUT, resolver.resolve_request()).await;
@@ -279,7 +286,7 @@ impl Shared {
         let mut body = body;
         while let Some(frame) = body.frame().await {
             let Ok(frame) = frame else {
-                stream.stop_stream(tachyon_quic::h3::error::Code::H3_INTERNAL_ERROR);
+                stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
                 return;
             };
             let send_res = if let Some(data) = frame.data_ref() {
@@ -297,8 +304,7 @@ impl Shared {
     }
 }
 
-// The test client offers neither ML-KEM-1024 nor ML-DSA-87, all a `cnsa` server accepts.
-#[cfg(all(test, not(feature = "cnsa")))]
+#[cfg(test)]
 mod tests {
     use crate::Limits;
     use crate::server::shared::Shared;
@@ -341,9 +347,12 @@ mod tests {
             .first()
             .map(|info| info.pem.clone())
             .expect("certificate");
-        let quic_server =
-            super::build_quic_server(built.config, "127.0.0.1:0", limits.max_h3_streams)
-                .expect("start quic server");
+        let quic_server = super::build_quic_server(
+            built.config,
+            ([127, 0, 0, 1], 0).into(),
+            limits.max_h3_streams,
+        )
+        .expect("start quic server");
         let addr = quic_server.local_addr().expect("local addr");
 
         let (trigger, shutdown) = crate::server::conn::Shutdown::new();
@@ -372,33 +381,33 @@ mod tests {
         addr: std::net::SocketAddr,
         cert_pem: &str,
     ) -> (
-        tachyon_quic::h3::client::SendRequest<tachyon_quic::OpenStreams, Bytes>,
+        h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
         tokio::task::JoinHandle<()>,
     ) {
-        let client_tls = tachyon_quic::s2n_quic::provider::tls::rustls::Client::builder()
-            .with_certificate(cert_pem)
-            .expect("with_certificate")
-            .with_application_protocols(std::iter::once("h3"))
-            .expect("with_application_protocols")
-            .build()
-            .expect("build client tls");
-        let client = tachyon_quic::s2n_quic::Client::builder()
-            .with_tls(client_tls)
-            .expect("with_tls")
-            .with_io("127.0.0.1:0")
-            .expect("with_io")
-            .start()
-            .expect("start quic client");
+        let policy = crate::tls::TlsPolicy::new();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in crate::tls::pem::certs(cert_pem.as_bytes()).expect("certificate PEM") {
+            roots.add(cert).expect("trust anchor");
+        }
+        let mut tls = rustls::ClientConfig::builder_with_provider(policy.provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let initial = crate::tls::backend::quic::initial_suite().expect("initial suite");
+        let quic = quinn::crypto::rustls::QuicClientConfig::with_initial(Arc::new(tls), initial)
+            .expect("QUIC client config");
 
+        let mut client = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("client");
+        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
         let quic_conn = client
-            .connect(
-                tachyon_quic::s2n_quic::client::Connect::new(addr).with_server_name("localhost"),
-            )
+            .connect(addr, "localhost")
+            .expect("connect")
             .await
             .expect("quic connect");
 
-        let h3_conn = tachyon_quic::Connection::new(quic_conn);
-        let (mut driver, send_request) = tachyon_quic::h3::client::new(h3_conn)
+        let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(quic_conn))
             .await
             .expect("h3 client new");
         let driver_task = tokio::spawn(async move {
@@ -409,9 +418,9 @@ mod tests {
     }
 
     /// Reads all remaining `DATA` frames off a response stream into a `Vec<u8>`.
-    async fn recv_all<S>(stream: &mut tachyon_quic::h3::client::RequestStream<S, Bytes>) -> Vec<u8>
+    async fn recv_all<S>(stream: &mut h3::client::RequestStream<S, Bytes>) -> Vec<u8>
     where
-        S: tachyon_quic::h3::quic::RecvStream,
+        S: h3::quic::RecvStream,
     {
         let mut body = Vec::new();
         while let Some(mut chunk) = stream.recv_data().await.expect("recv_data") {
@@ -423,7 +432,7 @@ mod tests {
         body
     }
 
-    /// Full loopback HTTP/3 round trip: a real `s2n-quic`/`h3` client speaking QUIC to a real
+    /// Full loopback HTTP/3 round trip: a real `quinn`/`h3` client speaking QUIC to a real
     /// `serve_h3`. Exercises `handle_h3_connection`'s setup and accept loop,
     /// `read_h3_body` for both a bodyless GET and a Content-Length-driven POST, and
     /// `handle_h3_request`'s full response path (`send_response`, the `frame()`/`send_data()`

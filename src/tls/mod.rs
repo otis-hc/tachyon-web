@@ -17,7 +17,7 @@
 //! by what they offer:
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "acme")] {
+//! # #[cfg(all(feature = "acme", not(feature = "ring")))] {
 //! use tachyon_web::tls::{Acme, KeyAlgorithm, Tls};
 //!
 //! let tls = Tls::new()
@@ -38,13 +38,15 @@
 
 #[cfg(feature = "acme")]
 pub(crate) mod acme;
+pub(crate) mod backend;
 pub(crate) mod certs;
 mod der;
 mod policy;
 mod store;
+mod x509;
 
 #[cfg(feature = "acme")]
-pub use acme::{Acme, AcmeKey};
+pub use acme::{Acme, AcmeChallenge, AcmeKey, AcmeProfile, RenewalStatus};
 pub use certs::{CertificateInfo, Issuer};
 pub use policy::{Cipher, KeyExchange, TlsPolicy};
 
@@ -56,79 +58,58 @@ use std::path::PathBuf;
 /// P-521 at all; no browser verifies ML-DSA yet (`draft-ietf-tls-mldsa`). The ML-DSA
 /// parameter sets are FIPS 204's.
 ///
-/// A `cnsa` build has only [`MlDsa87`](Self::MlDsa87), so no other certificate can be
-/// generated there.
+/// A `ring` build has only the ECDSA P-256 and P-384 variants: *ring* can do no more.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum KeyAlgorithm {
     /// ECDSA over NIST P-256 with SHA-256.
-    #[cfg(not(feature = "cnsa"))]
     EcdsaP256,
     /// ECDSA over NIST P-384 with SHA-384.
-    #[cfg(not(feature = "cnsa"))]
     EcdsaP384,
     /// ECDSA over NIST P-521 with SHA-512.
-    #[cfg(not(feature = "cnsa"))]
+    #[cfg(not(feature = "ring"))]
     EcdsaP521,
     /// ML-DSA-44 (NIST security category 2).
-    #[cfg(not(feature = "cnsa"))]
+    #[cfg(not(feature = "ring"))]
     MlDsa44,
     /// ML-DSA-65 (NIST security category 3).
-    #[cfg(not(feature = "cnsa"))]
+    #[cfg(not(feature = "ring"))]
     MlDsa65,
-    /// ML-DSA-87 (NIST security category 5; the only one CNSA 2.0 permits).
+    /// ML-DSA-87 (NIST security category 5).
+    #[cfg(not(feature = "ring"))]
     MlDsa87,
 }
 
 impl KeyAlgorithm {
     pub(crate) const ALL: &[Self] = &[
-        #[cfg(not(feature = "cnsa"))]
         Self::EcdsaP256,
-        #[cfg(not(feature = "cnsa"))]
         Self::EcdsaP384,
-        #[cfg(not(feature = "cnsa"))]
+        #[cfg(not(feature = "ring"))]
         Self::EcdsaP521,
-        #[cfg(not(feature = "cnsa"))]
+        #[cfg(not(feature = "ring"))]
         Self::MlDsa44,
-        #[cfg(not(feature = "cnsa"))]
+        #[cfg(not(feature = "ring"))]
         Self::MlDsa65,
+        #[cfg(not(feature = "ring"))]
         Self::MlDsa87,
     ];
 
-    pub(crate) fn rcgen(self) -> &'static rcgen::SignatureAlgorithm {
-        match self {
-            #[cfg(not(feature = "cnsa"))]
-            Self::EcdsaP256 => &rcgen::PKCS_ECDSA_P256_SHA256,
-            #[cfg(not(feature = "cnsa"))]
-            Self::EcdsaP384 => &rcgen::PKCS_ECDSA_P384_SHA384,
-            #[cfg(not(feature = "cnsa"))]
-            Self::EcdsaP521 => &rcgen::PKCS_ECDSA_P521_SHA512,
-            #[cfg(not(feature = "cnsa"))]
-            Self::MlDsa44 => &rcgen::PKCS_ML_DSA_44,
-            #[cfg(not(feature = "cnsa"))]
-            Self::MlDsa65 => &rcgen::PKCS_ML_DSA_65,
-            Self::MlDsa87 => &rcgen::PKCS_ML_DSA_87,
-        }
-    }
-
     pub(crate) const fn scheme(self) -> rustls::SignatureScheme {
         match self {
-            #[cfg(not(feature = "cnsa"))]
             Self::EcdsaP256 => rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            #[cfg(not(feature = "cnsa"))]
             Self::EcdsaP384 => rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            #[cfg(not(feature = "cnsa"))]
+            #[cfg(not(feature = "ring"))]
             Self::EcdsaP521 => rustls::SignatureScheme::ECDSA_NISTP521_SHA512,
-            #[cfg(not(feature = "cnsa"))]
+            #[cfg(not(feature = "ring"))]
             Self::MlDsa44 => rustls::SignatureScheme::ML_DSA_44,
-            #[cfg(not(feature = "cnsa"))]
+            #[cfg(not(feature = "ring"))]
             Self::MlDsa65 => rustls::SignatureScheme::ML_DSA_65,
+            #[cfg(not(feature = "ring"))]
             Self::MlDsa87 => rustls::SignatureScheme::ML_DSA_87,
         }
     }
 
-    /// The algorithm behind `scheme`, or `None` for one this build cannot generate — which a
-    /// `cnsa` build then refuses to serve.
+    /// The algorithm behind `scheme`, or `None` for one this build cannot generate.
     pub(crate) fn from_scheme(scheme: rustls::SignatureScheme) -> Option<Self> {
         Self::ALL.iter().copied().find(|alg| alg.scheme() == scheme)
     }
@@ -136,16 +117,15 @@ impl KeyAlgorithm {
     /// A short stable name, used in certificate store file names.
     pub(crate) const fn tag(self) -> &'static str {
         match self {
-            #[cfg(not(feature = "cnsa"))]
             Self::EcdsaP256 => "p256",
-            #[cfg(not(feature = "cnsa"))]
             Self::EcdsaP384 => "p384",
-            #[cfg(not(feature = "cnsa"))]
+            #[cfg(not(feature = "ring"))]
             Self::EcdsaP521 => "p521",
-            #[cfg(not(feature = "cnsa"))]
+            #[cfg(not(feature = "ring"))]
             Self::MlDsa44 => "mldsa44",
-            #[cfg(not(feature = "cnsa"))]
+            #[cfg(not(feature = "ring"))]
             Self::MlDsa65 => "mldsa65",
+            #[cfg(not(feature = "ring"))]
             Self::MlDsa87 => "mldsa87",
         }
     }
@@ -237,7 +217,7 @@ impl Tls {
     }
 
     /// Adds a certificate chain and private key, both PEM. The key may be PKCS#8, PKCS#1 or
-    /// SEC1. Under `cnsa` it must be ML-DSA-87, checked when the server starts.
+    /// SEC1, of any type the build's provider loads.
     #[must_use]
     pub fn pem(mut self, cert_chain: impl Into<Vec<u8>>, key: impl Into<Vec<u8>>) -> Self {
         self.sources.push(Source::Pem {
@@ -258,8 +238,10 @@ impl Tls {
     }
 
     /// Adds a certificate issued and renewed in-process by an ACME CA. Needs a
-    /// [`store`](Self::store), [`domains`](Self::domains), and a
-    /// [`Server::redirect`](crate::Server::redirect) listener on port 80 to answer HTTP-01.
+    /// [`store`](Self::store), [`domains`](Self::domains) (DNS names, or IP addresses under
+    /// [`AcmeProfile::ShortLived`]), and either a [`Server::redirect`](crate::Server::redirect)
+    /// listener on port 80 to answer HTTP-01, or this endpoint on port 443 to answer
+    /// [`AcmeChallenge::TlsAlpn01`].
     #[cfg(feature = "acme")]
     #[must_use]
     pub fn acme(mut self, acme: Acme) -> Self {

@@ -1,36 +1,39 @@
 //! Native I2P `.b32.i2p` eepsite support (see the `i2p` feature).
 //!
-//! Wraps [`tachyon_i2p`] (a wrapper around the vendored `libi2pd` router) so a
-//! [`Server`](crate::Server) is published directly as an eepsite — no external
-//! `i2pd`/Java-I2P process, no SAM/BOB bridge.
+//! Runs an embedded [`tachyon_i2p`] router in-process, so a [`Server`](crate::Server) is
+//! published directly as an eepsite — no external `i2pd`/Java-I2P process, no SAM/BOB bridge.
+//! `tachyon-i2p` is pure Rust under `#![forbid(unsafe_code)]`, like this crate.
 //!
-//! # This feature does not honor `forbid(unsafe_code)`
+//! The router runs in hidden mode: it only dials out over NTCP2, never publishes its
+//! `RouterInfo` and relays nothing for others. Its hop next to us is always one of a few
+//! long-lived guards, kept in the data directory. Read `tachyon-i2p`'s
+//! [threat model](tachyon_i2p#threat-model) before relying on it: neither it nor glomar has had
+//! an independent audit.
 //!
-//! This crate's own source stays `#![forbid(unsafe_code)]`, but `libi2pd` is C++ with no
-//! stable C ABI. Reaching it goes through [`i2pd-sys`](https://docs.rs/i2pd-sys) (a
-//! hand-written `extern "C"` shim) and [`tachyon-i2p`](https://docs.rs/tachyon-i2p), both
-//! written for this project and far less scrutinized than `arti` is for `tor`. Enabling `i2p`
-//! statically links `libi2pd`, Boost and AWS-LC C/C++ code into your process:
+//! Add one with [`Server::i2p`](crate::Server::i2p). On first start the router reseeds its
+//! peer list over HTTPS, then builds the service's tunnels; that can take a few minutes. The
+//! address appears in [`ServerInfo`](crate::ServerInfo) once the first tunnels are up and the
+//! lease set is being published, as [`Reachability::Unconfirmed`](crate::Reachability::Unconfirmed):
+//! I2P gives no signal when peers can reach it.
 //!
-//! - Memory safety here rests on this project's review of `libi2pd`'s threading/ownership
-//!   contracts (documented in `i2pd-sys/shim/shim.h` and `tachyon-i2p`), not on the compiler.
-//! - A memory-safety bug in `libi2pd` or the glue is a bug in *your* process; there is no
-//!   process isolation as with a standalone `i2pd` daemon.
-//! - Review `tachyon-i2p` yourself and treat it like any other C/C++ dependency before
-//!   exposing it to hostile input.
+//! # Addresses
 //!
-//! Add one with [`Server::i2p`](crate::Server::i2p). The eepsite's address appears in
-//! [`ServerInfo`](crate::ServerInfo) as soon as its destination is created, as
-//! [`Reachability::Unconfirmed`](crate::Reachability::Unconfirmed): libi2pd publishes the
-//! `LeaseSet` in the background and reports no signal when peers can reach it.
+//! By default the service publishes an encrypted `LeaseSet2` under a 56-character `.b32.i2p`
+//! address: floodfills see only a key blinded per UTC day.
+//! [`RouterConfig::with_encrypted_lease_set(false)`](RouterConfig::with_encrypted_lease_set)
+//! switches to the usual 52-character address. The same `nickname` and data directory keep the
+//! same address across restarts: the keys file `<data_dir>/<nickname>.keys` is created on first
+//! run and reused. It uses i2pd's private-keys format; only Ed25519 destinations are supported.
 //!
-//! # FIPS
+//! # Crypto
 //!
-//! Under `fips`, `i2pd-sys` links the FIPS-validated AWS-LC module too. That covers TLS
-//! termination on the eepsite, **not** the I2P
-//! transport: every [`CryptoType`] uses X25519, and every signature type but
-//! [`SigType::EcdsaP521`] uses a non-approved curve. See
-//! [`i2pd-sys`'s README](https://docs.rs/i2pd-sys) before relying on it for compliance.
+//! I2P runs on AWS-LC under `aws-lc-rs` and `fips`, and on glomar under `glomar` and `ring`
+//! (*ring* lacks what I2P needs). glomar is linked in every `i2p` build for what AWS-LC lacks:
+//! Elligator2, `SipHash`, raw `ChaCha20`, Red25519 key blinding and reseed RSA verification.
+//! Under `fips` that covers TLS on the eepsite, **not** the I2P transport.
+//!
+//! Services prefer ML-KEM-768 + X25519 and accept plain X25519; [`RouterConfig::with_encryption`]
+//! narrows that. Tunnel build records stay X25519-only, as I2P has no post-quantum variant yet.
 //!
 //! # Example
 //!
@@ -56,27 +59,34 @@
 //! # }
 //! ```
 //!
-//! Reusing the same `nickname` and data directory across restarts keeps the same `.b32.i2p`
-//! address — the destination's keys file is created on first run and reused after that.
+//! # Tuning the router, or sharing one
 //!
-//! # Choosing the identity's signature algorithm, and the destination's encryption capability
-//!
-//! [`I2pConfig::signature_type`] picks the identity's signature algorithm, used only when the
-//! keys are first generated (default [`SigType::Eddsa25519`]).
-//! [`I2pConfig::encryption_types`] narrows the encryption types the `LeaseSet2` advertises, on every
-//! run. By default that is `ElGamal` + ECIES-X25519, plus ML-KEM-768 hybrid on a PQ-capable
-//! backend:
+//! [`I2pConfig::router_config`] sets tunnels, encryption types, the lease set type and reseed
+//! sources. Several eepsites share one router through [`I2pConfig::router`], so they share its
+//! guards and peer cache:
 //!
 //! ```rust,no_run
-//! use tachyon_web::i2p::{CryptoType, I2pConfig, SigType};
+//! use std::sync::Arc;
+//! use axum::Router;
+//! use tachyon_web::Server;
+//! use tachyon_web::i2p::{Encryption, I2pConfig, I2pRouter, RouterConfig};
 //!
-//! let config = I2pConfig::new("my-eepsite")
-//!     .signature_type(SigType::Eddsa25519)
-//!     .encryption_types([CryptoType::EciesX25519]); // classical-only, no ML-KEM component
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let config = RouterConfig::new("/var/lib/tachyon/i2p")
+//!     .with_tunnels(3, 3..=8)
+//!     .with_encryption([Encryption::MlKem768X25519]); // post-quantum clients only
+//! let router = Arc::new(I2pRouter::start(config).await?);
+//! Server::new(Router::new())
+//!     .i2p(I2pConfig::new("site-a").router(router.clone()))
+//!     .i2p(I2pConfig::new("site-b").router(router))
+//!     .serve()
+//!     .await?;
+//! # Ok(())
+//! # }
 //! ```
 
 mod config;
 pub(crate) mod serve;
 
 pub use config::I2pConfig;
-pub use tachyon_i2p::{CryptoType, I2pRouter, RouterConfig, SigType};
+pub use tachyon_i2p::{Config as RouterConfig, Encryption, Reseed, Router as I2pRouter};

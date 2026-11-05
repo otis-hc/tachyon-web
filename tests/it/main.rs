@@ -1,8 +1,8 @@
 //! Single aggregated integration-test binary.
 //!
 //! Cargo compiles and links each `tests/*.rs` file as its own binary. With TLS/QUIC/Tor/I2P
-//! enabled these suites statically link heavy crypto and native (`libi2pd`) code, so keeping
-//! them as modules of one binary pays that link cost once rather than once per suite.
+//! enabled these suites link heavy crypto and the Tor and I2P stacks, so keeping them as
+//! modules of one binary pays that link cost once rather than once per suite.
 
 // Relaxations for the whole test binary.
 #![allow(
@@ -29,8 +29,8 @@ mod static_dir_tests;
 
 #[cfg(feature = "i2p")]
 mod i2p_tests;
-// Exercises P-256, P-384, P-521 and ML-DSA-65, none of which a `cnsa` build has.
-#[cfg(all(feature = "tls", feature = "http1", not(feature = "cnsa")))]
+// Exercises P-521 and ML-DSA-65, which a `ring` build lacks.
+#[cfg(all(feature = "tls", feature = "http1", not(feature = "ring")))]
 mod tls_tests;
 #[cfg(feature = "tor")]
 mod tor_tests;

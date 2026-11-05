@@ -1,110 +1,73 @@
 //! [`I2pConfig`]: how [`Server::i2p`](crate::Server::i2p) publishes the app.
 
 use std::path::PathBuf;
-use tachyon_i2p::{CryptoType, I2pRouter, SigType};
+use std::sync::Arc;
 
+use super::{I2pRouter, RouterConfig};
 use crate::Error;
+
+const DEFAULT_DATA_DIR: &str = ".tachyon-i2p";
 
 /// An I2P eepsite publishing the app, added with [`Server::i2p`](crate::Server::i2p).
 ///
 /// Plaintext by default — I2P already encrypts and authenticates the connection to the
 /// `.b32.i2p` address. I2P streaming has no ports, so a destination serves one mode: with
-/// [`tls`](Self::tls) it serves HTTPS only. The same `nickname` and
-/// [`data_dir`](Self::data_dir) keep the same address across restarts.
-///
-/// See the [module docs](super) for the `forbid(unsafe_code)` disclosure that applies to this
-/// whole feature.
+/// [`tls`](Self::tls) it serves HTTPS only. The same `nickname` and router data directory keep
+/// the same address across restarts.
+#[derive(Debug)]
 pub struct I2pConfig {
     pub(super) nickname: String,
-    pub(super) data_dir: Option<PathBuf>,
-    pub(super) sig_type: SigType,
-    pub(super) encryption_types: Vec<CryptoType>,
-    pub(super) router: Option<I2pRouter>,
+    pub(super) router: RouterSource,
     #[cfg(feature = "tls")]
     pub(super) tls: Option<crate::tls::Tls>,
 }
 
-impl std::fmt::Debug for I2pConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut out = f.debug_struct("I2pConfig");
-        let _ = out
-            .field("nickname", &self.nickname)
-            .field("data_dir", &self.data_dir)
-            .field("sig_type", &self.sig_type)
-            .field("encryption_types", &self.encryption_types)
-            .field("router", &self.router.is_some());
-        #[cfg(feature = "tls")]
-        let _ = out.field("tls", &self.tls);
-        out.finish()
-    }
+#[derive(Debug)]
+pub(super) enum RouterSource {
+    Own(RouterConfig),
+    Shared(Arc<I2pRouter>),
 }
 
 impl I2pConfig {
-    /// Creates a new configuration for a service published under `nickname`. `nickname` also
-    /// seeds libi2pd's own default data directory name (its router keys/netDb cache, separate
-    /// from this eepsite's own persistent destination keys — see [`data_dir`](Self::data_dir)).
+    /// Creates a configuration for a service whose keys are `<data_dir>/<nickname>.keys`.
     ///
-    /// Defaults: plaintext, keys at `./.tachyon-i2p/<nickname>.keys`,
-    /// [`SigType::default`], and libi2pd's automatic encryption set (see
-    /// [`encryption_types`](Self::encryption_types)).
+    /// Defaults: plaintext, and a router of its own with [`RouterConfig`]'s defaults in
+    /// `./.tachyon-i2p`.
     #[must_use]
     pub fn new(nickname: impl Into<String>) -> Self {
         Self {
             nickname: nickname.into(),
-            data_dir: None,
-            sig_type: SigType::default(),
-            encryption_types: Vec::new(),
-            router: None,
+            router: RouterSource::Own(RouterConfig::new(DEFAULT_DATA_DIR)),
             #[cfg(feature = "tls")]
             tls: None,
         }
     }
 
-    /// Overrides the directory this eepsite's persistent destination keys file is stored under
-    /// (as `<data_dir>/<nickname>.keys`). Reusing the same directory (and `nickname`) across
-    /// restarts keeps the same `.b32.i2p` address. Defaults to `./.tachyon-i2p` relative to the
-    /// current working directory.
+    /// Starts the router in `dir`, with [`RouterConfig`]'s defaults. The directory holds the
+    /// service's keys, the peer cache and the router's guards.
+    ///
+    /// Shorthand for `.router_config(RouterConfig::new(dir))`; replaces any earlier
+    /// [`router_config`](Self::router_config) or [`router`](Self::router).
     #[must_use]
-    pub fn data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.data_dir = Some(dir.into());
+    pub fn data_dir(self, dir: impl Into<PathBuf>) -> Self {
+        self.router_config(RouterConfig::new(dir))
+    }
+
+    /// Starts the router with `config`: its data directory, tunnels, encryption types, lease
+    /// set type and reseed sources. Replaces any earlier [`data_dir`](Self::data_dir) or
+    /// [`router`](Self::router).
+    #[must_use]
+    pub fn router_config(mut self, config: RouterConfig) -> Self {
+        self.router = RouterSource::Own(config);
         self
     }
 
-    /// Overrides the signature algorithm used when this destination's keys are **first**
-    /// generated; an existing keys file keeps its own. Defaults to [`SigType::default`]
-    /// (`Eddsa25519`).
+    /// Publishes through an already-started router instead of starting one. A server with more
+    /// than one eepsite must give each of them the same router. The keys file is resolved in
+    /// that router's data directory.
     #[must_use]
-    pub const fn signature_type(mut self, sig: SigType) -> Self {
-        self.sig_type = sig;
-        self
-    }
-
-    /// Overrides the encryption algorithms this destination's `LeaseSet2` advertises, on every
-    /// run. The first entry is preferred; peers skip entries they don't understand, so later
-    /// entries are fallbacks:
-    ///
-    /// ```rust,no_run
-    /// use tachyon_web::i2p::{CryptoType, I2pConfig};
-    ///
-    /// let config = I2pConfig::new("my-eepsite").encryption_types([
-    ///     CryptoType::EciesMlkem1024X25519, // preferred: strongest post-quantum option
-    ///     CryptoType::EciesX25519,          // fallback: peers that don't understand ML-KEM yet
-    /// ]);
-    /// ```
-    ///
-    /// By default (or given an empty list) libi2pd publishes `ElGamal` + ECIES-X25519, plus
-    /// ML-KEM-768+X25519 on a post-quantum-capable backend, which suits most callers.
-    #[must_use]
-    pub fn encryption_types(mut self, types: impl IntoIterator<Item = CryptoType>) -> Self {
-        self.encryption_types = types.into_iter().collect();
-        self
-    }
-
-    /// Publishes through an already-started router. Only one may run per process, so a server
-    /// with more than one eepsite must give each of them the same router.
-    #[must_use]
-    pub fn router(mut self, router: I2pRouter) -> Self {
-        self.router = Some(router);
+    pub fn router(mut self, router: Arc<I2pRouter>) -> Self {
+        self.router = RouterSource::Shared(router);
         self
     }
 
@@ -119,7 +82,7 @@ impl I2pConfig {
 
     /// Whether serving this eepsite starts a router of its own.
     pub(crate) const fn starts_router(&self) -> bool {
-        self.router.is_none()
+        matches!(self.router, RouterSource::Own(_))
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
@@ -131,16 +94,13 @@ impl I2pConfig {
         Ok(())
     }
 
-    /// The keys-file path this configuration resolves to (`<data_dir>/<nickname>.keys`).
-    pub(super) fn keys_path(&self) -> PathBuf {
-        self.data_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(".tachyon-i2p"))
-            .join(format!("{}.keys", self.nickname))
+    /// The keys file, relative to the router's data directory.
+    pub(super) fn keys_file(&self) -> PathBuf {
+        PathBuf::from(format!("{}.keys", self.nickname))
     }
 }
 
-/// Rejects nicknames that could escape [`I2pConfig::data_dir`] in `<data_dir>/<nickname>.keys`.
+/// Rejects nicknames that could escape the data directory in `<data_dir>/<nickname>.keys`.
 fn validate_nickname(nickname: &str) -> Result<(), Error> {
     // Both separators by hand on every platform; `components()` covers empty, `.`, `..`, and
     // Windows drive prefixes like `C:`, which `Path::join` treats as absolute.
@@ -163,7 +123,15 @@ mod tests {
     #[test]
     fn nicknames_cannot_escape_the_data_dir() {
         assert!(validate_nickname("my-eepsite").is_ok());
-        for bad in ["..", ".", "", "../../etc/passwd", "a/b", "a\\b"] {
+        for bad in [
+            "..",
+            ".",
+            "",
+            "../../etc/passwd",
+            "/etc/passwd",
+            "a/b",
+            "a\\b",
+        ] {
             assert!(validate_nickname(bad).is_err(), "{bad:?} accepted");
         }
         // Drive-relative on Windows, where `Path::join` would drop `data_dir` entirely.
@@ -172,23 +140,8 @@ mod tests {
 
         let nickname = format!("site-{:x}", rand::random::<u64>());
         assert_eq!(
-            I2pConfig::new(nickname.clone())
-                .data_dir("/srv/i2p")
-                .keys_path(),
-            std::path::Path::new(&format!("/srv/i2p/{nickname}.keys"))
+            I2pConfig::new(nickname.clone()).keys_file(),
+            std::path::Path::new(&format!("{nickname}.keys"))
         );
-    }
-
-    #[test]
-    fn encryption_types_keep_preference_order_and_replace_each_other() {
-        use tachyon_i2p::CryptoType;
-        let config = I2pConfig::new("nick")
-            .encryption_types([CryptoType::EciesMlkem1024X25519, CryptoType::EciesX25519]);
-        assert_eq!(
-            config.encryption_types,
-            [CryptoType::EciesMlkem1024X25519, CryptoType::EciesX25519]
-        );
-        let config = config.encryption_types([CryptoType::EciesX25519]);
-        assert_eq!(config.encryption_types, [CryptoType::EciesX25519]);
     }
 }
