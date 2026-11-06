@@ -40,6 +40,7 @@ pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The largest request header block, as RFC 9113 §6.5.2 and RFC 9114 §4.2.2 size it (each
 /// field's name and value plus 32), on HTTP/2 and HTTP/3. HTTP/1.1's read buffer caps it at
 /// 8 KiB.
+#[cfg(any(feature = "http2", feature = "http3"))]
 pub(crate) const MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
 /// Handshake timeout for TLS connections.
 #[cfg(feature = "tls")]

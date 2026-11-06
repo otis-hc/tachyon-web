@@ -41,6 +41,8 @@ compatible. While the crate is `0.0.x`, every release may break.
 - Crypto provider features `aws-lc-rs`, `ring` and `glomar` (via `glomar-rustls`), beside
   `fips`. `tls` needs exactly one; none or two is a `compile_error!`. Each enables `tls`.
 - `KeyExchange::Secp384r1MlKem1024` (`SECP384R1MLKEM1024`), under `glomar`.
+- `Limits::anonymous_share`: the percentage of `max_connections` and `max_tls_handshakes` the Tor
+  and I2P transports may hold together beside a clearnet transport. Default: 50.
 
 ### Changed
 
@@ -117,11 +119,30 @@ compatible. While the crate is `0.0.x`, every release may break.
   idle timeout, or for good if it kept sending PINGs. A draining connection now closes with
   `H3_NO_ERROR` once its requests are done, after a few round trips for the last response to be
   acknowledged.
+- HTTP/3 `GOAWAY` named the last accepted request as the first unprocessed one (RFC 9114 §5.2),
+  so browsers abandoned or retried that request: a graceful shutdown aborted whatever was in
+  flight in Firefox. It now names the next stream, and a stream at that ID is no longer served.
+- An HTTP/3 connection is idle only with no request in flight. A download or event stream
+  outliving the one-minute idle timeout with nothing beside it drew a `GOAWAY`, which Firefox answered by
+  aborting it and stalling its next page load until the stream would have ended.
 - An HTTP/1.1 request without `Host` is answered `400`, as RFC 9112 §3.2 requires; it reached
   the app whenever no host allow-list was in force.
 - Two onion services with the same nickname on the same Tor state, or two eepsites with the
   same nickname on the same router, are a configuration error. Arti refused the second only
   after bootstrapping, which stopped the whole server.
+- Two onion services bootstrapping their own Tor client on the same `state_dir` (or both on
+  Arti's default) are a configuration error. The second client could not take the state lock
+  and ran read-only, so its guards were never persisted and were re-picked on every restart.
+  Share one client with `OnionConfig::client`, or give each service its own `state_dir`.
+- HTTP/3 responses carry a `Date` header (RFC 9110 §6.6.1), as HTTP/1.1 and HTTP/2 ones
+  already did; `h3` adds none. One the app sets is kept.
+- HTTPS endpoints ordering the same ACME certificate (same store, CA, key, profile and names,
+  as an IPv4 and an IPv6 listener do) share one manager: it is ordered and renewed once and
+  swapped into all of them. Each endpoint ran its own, so every order and renewal happened
+  twice, against the CA's rate limits, with both racing over one cache file and withdrawing
+  each other's TLS-ALPN-01 challenge. Two such endpoints with different `Acme` settings are a
+  configuration error. `ServerInfo::certificates` lists a shared certificate once, naming
+  every endpoint serving it.
 
 ### Security
 
@@ -137,6 +158,17 @@ compatible. While the crate is `0.0.x`, every release may break.
 - Each transport negotiates only the protocols it carries: TLS over TCP no longer offers `h3`,
   and HTTP/3's QUIC endpoint offers `h3` alone instead of also `h2`, `http/1.1` and, with
   TLS-ALPN-01, `acme-tls/1` (RFC 9001 §8.1).
+- An HTTP/3 handshake from an address not yet validated no longer holds a connection permit
+  unconditionally. A spoofed-source UDP flood of ~1 MB/s pinned every permit, starving TCP, Tor
+  and I2P too. Past `Limits::max_tls_handshakes` such handshakes in flight, new clients are sent
+  a stateless Retry and must prove their address first (RFC 9000 §8.1).
+- HTTP/3 no longer accepts QUIC DATAGRAM frames. quinn buffered ~1.25 MB of them per connection
+  outside flow control, and nothing read them: ~5 GB a peer could pin at the default limits.
+- An onion service's rendezvous circuit is torn down past 32 open streams; Arti's default of
+  65,535 let one anonymous client take every connection permit.
+- Beside a clearnet transport, Tor and I2P peers hold at most `Limits::anonymous_share` of the
+  connections and TLS handshakes. They share the server's budgets and can be neither told apart
+  nor blocked, so ~70 stalled onion TLS handshakes a second shed every clearnet HTTPS one.
 
 ## [0.0.3] - 2026-09-28
 

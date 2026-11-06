@@ -5,14 +5,18 @@ use std::sync::Arc;
 use super::I2pConfig;
 use super::I2pRouter;
 use super::config::RouterSource;
-use crate::server::anonymous::serve_stream;
+use crate::server::anonymous::{Budget, serve_stream};
 use crate::server::conn::{Either, race};
 use crate::server::shared::Shared;
 use crate::{Endpoint, Error, Network, Reachability};
 
-/// Publishes `config`'s eepsite and serves it until the router shuts down or the future is
-/// dropped.
-pub(crate) async fn serve(shared: Arc<Shared>, config: I2pConfig) -> Result<(), Error> {
+/// Publishes `config`'s eepsite and serves it, drawing on `budget`, until the router shuts down
+/// or the future is dropped.
+pub(crate) async fn serve(
+    shared: Arc<Shared>,
+    config: I2pConfig,
+    budget: Budget,
+) -> Result<(), Error> {
     let keys_file = config.keys_file();
     let router = match config.router {
         RouterSource::Shared(router) => router,
@@ -41,7 +45,6 @@ pub(crate) async fn serve(shared: Arc<Shared>, config: I2pConfig) -> Result<(), 
         reachability: Reachability::Unconfirmed,
     });
 
-    let connections = shared.connections.clone();
     loop {
         let accepted = match race(shared.shutdown.requested(), service.accept()).await {
             Either::Left(()) => break,
@@ -49,11 +52,13 @@ pub(crate) async fn serve(shared: Arc<Shared>, config: I2pConfig) -> Result<(), 
         };
         // `accept` only fails once the router has shut down, for good.
         let stream = accepted.map_err(Error::transport)?;
-        let permit = connections.acquire().await;
+        let permit = budget.connections.acquire().await;
         let shared = shared.clone();
         let acceptor = acceptor.clone();
-        connections.spawn(async move {
-            if let Err(e) = serve_stream(shared, stream, permit, acceptor).await {
+        let stream_budget = budget.clone();
+        budget.connections.spawn(async move {
+            let served = serve_stream(shared, stream, permit, acceptor, &stream_budget);
+            if let Err(e) = served.await {
                 crate::telemetry_debug!("[i2p] connection error: {e}");
             }
         });

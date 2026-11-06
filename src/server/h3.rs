@@ -7,6 +7,7 @@ use quinn::VarInt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 use crate::server::conn::{Either, race};
 use crate::server::http::body_time_earned;
@@ -41,6 +42,9 @@ pub(crate) fn build_quic_server(
         .receive_window(window)
         .stream_receive_window(window)
         .initial_rtt(Duration::from_millis(100))
+        // quinn accepts ~1.25 MB of DATAGRAM frames per connection by default, outside flow
+        // control, and h3 never reads them: unread, they were memory any peer could pin.
+        .datagram_receive_buffer_size(None)
         // Equal to the per-connection budget `handle_h3_connection` enforces, so QUIC flow
         // control applies the backpressure instead of us resetting streams on arrival.
         .max_concurrent_bidi_streams(
@@ -81,12 +85,25 @@ async fn write_within<T, E>(
     }
 }
 
+/// Sends a response head with a `Date` (RFC 9110 §6.6.1), as hyper adds on HTTP/1.1 and HTTP/2
+/// and `h3` does not. One the app set is kept.
+async fn send_head(stream: &mut RequestStream, mut response: Response<()>) -> Result<(), ()> {
+    let now = crate::tls::der::format_http_date(std::time::SystemTime::now());
+    if let Ok(date) = hyper::header::HeaderValue::try_from(now) {
+        let _ = response
+            .headers_mut()
+            .entry(hyper::header::DATE)
+            .or_insert(date);
+    }
+    write_within(stream.send_response(response)).await
+}
+
 /// Sends a bodyless response and finishes the stream.
 ///
 /// Bounded like every other write: these are the cheapest responses for a peer to provoke, and
 /// a peer holding its flow-control window shut would otherwise pin a stream permit each.
 async fn send_head_only(stream: &mut RequestStream, response: Response<()>) {
-    let _ = write_within(stream.send_response(response)).await;
+    let _ = send_head(stream, response).await;
     let _ = write_within(stream.finish()).await;
 }
 
@@ -95,6 +112,10 @@ async fn send_head_only(stream: &mut RequestStream, response: Response<()>) {
 pub(crate) async fn serve_h3(shared: Arc<Shared>, endpoint: quinn::Endpoint) {
     let port = endpoint.local_addr().ok().map(|addr| addr.port());
     let connections = shared.connections.clone();
+    // A spoofed source never finishes its handshake, yet held a connection permit until it
+    // timed out: a cheap UDP flood pinned the pool every transport shares. Past this many
+    // unproven sources, a stateless Retry makes each prove its address first (RFC 9000 §8.1).
+    let unvalidated = Arc::new(Semaphore::new(shared.limits.max_tls_handshakes));
     loop {
         let incoming = match race(shared.shutdown.requested(), endpoint.accept()).await {
             Either::Left(()) => break,
@@ -103,6 +124,14 @@ pub(crate) async fn serve_h3(shared: Arc<Shared>, endpoint: quinn::Endpoint) {
         let Some(incoming) = incoming else {
             return;
         };
+        let probation = if incoming.remote_address_validated() {
+            None
+        } else if let Ok(permit) = unvalidated.clone().try_acquire_owned() {
+            Some(permit)
+        } else {
+            let _ = incoming.retry();
+            continue;
+        };
         let permit = connections.acquire().await;
         let shared = shared.clone();
         connections.spawn(async move {
@@ -110,7 +139,9 @@ pub(crate) async fn serve_h3(shared: Arc<Shared>, endpoint: quinn::Endpoint) {
             let Ok(connecting) = incoming.accept() else {
                 return;
             };
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting).await {
+            let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting).await;
+            drop(probation);
+            match handshake {
                 Ok(Ok(conn)) => shared.handle_h3_connection(conn, port).await,
                 _ => crate::telemetry_debug!("[h3] QUIC handshake failed or timed out"),
             }
@@ -141,7 +172,7 @@ impl Shared {
             return;
         };
 
-        let stream_semaphore = Arc::new(tokio::sync::Semaphore::new(self.limits.max_h3_streams));
+        let stream_semaphore = Arc::new(Semaphore::new(self.limits.max_h3_streams));
         let streams = u32::try_from(self.limits.max_h3_streams).unwrap_or(u32::MAX);
 
         let mut draining = false;
@@ -157,13 +188,23 @@ impl Shared {
                     Either::Right(accepted) => accepted,
                 }
             } else {
-                // A fresh idle timer per pass: each pass is one accepted request.
-                let stop = race(self.shutdown.requested(), tokio::time::sleep(IDLE_TIMEOUT));
-                match race(stop, h3_server.accept()).await {
+                // Idle means no request in flight: a long download or event stream must not be
+                // cut by a GOAWAY just because no *new* request arrived beside it.
+                let idle = async {
+                    loop {
+                        tokio::time::sleep(IDLE_TIMEOUT).await;
+                        if stream_semaphore.available_permits() == self.limits.max_h3_streams {
+                            break;
+                        }
+                    }
+                };
+                match race(race(self.shutdown.requested(), idle), h3_server.accept()).await {
                     Either::Left(_) => {
                         draining = true;
-                        // GOAWAY: in-flight streams finish, new ones are refused.
-                        if h3_server.shutdown(0).await.is_err() {
+                        // GOAWAY carries the first stream ID *not* processed (RFC 9114 §5.2), so
+                        // it must count the last accepted request in: with `0`, the client reads
+                        // that in-flight request as unprocessed and abandons or retries it.
+                        if h3_server.shutdown(1).await.is_err() {
                             break;
                         }
                         continue;
@@ -172,6 +213,9 @@ impl Shared {
                 }
             };
             match accepted {
+                // Past our GOAWAY, `h3` still hands over the stream at exactly its ID, which the
+                // client already counts as unprocessed and retries elsewhere: never serve it.
+                Ok(Some(resolver)) if draining => drop(resolver),
                 Ok(Some(resolver)) => {
                     if let Ok(stream_permit) = stream_semaphore.clone().try_acquire_owned() {
                         let state = self.clone();
@@ -308,7 +352,7 @@ impl Shared {
         // handler producing data, which an SSE or long-poll route is entitled to sit on
         // indefinitely. Only the *write* is something a peer can stall, by holding its
         // flow-control window shut, and only that needs a deadline.
-        if write_within(stream.send_response(resp)).await.is_err() {
+        if send_head(&mut stream, resp).await.is_err() {
             return;
         }
         let mut body = body;
@@ -359,9 +403,9 @@ mod tests {
         shared: Arc<Shared>,
     }
 
-    /// Serves `app` over HTTP/3 on loopback (OS-assigned port) with a fresh self-signed
-    /// certificate.
-    fn start_h3_server(app: Router<()>, limits: Limits, hosts: Option<Vec<String>>) -> H3Server {
+    /// A QUIC endpoint on loopback (OS-assigned port) with a fresh self-signed certificate,
+    /// and that certificate's PEM.
+    fn quic_endpoint(limits: Limits) -> (quinn::Endpoint, String) {
         let tls = crate::tls::Tls::new()
             .domains(["localhost"])
             .self_signed(crate::tls::KeyAlgorithm::EcdsaP256);
@@ -385,6 +429,12 @@ mod tests {
             limits.max_h3_streams,
         )
         .expect("start quic server");
+        (quic_server, cert_pem)
+    }
+
+    /// Serves `app` over HTTP/3 on [`quic_endpoint`].
+    fn start_h3_server(app: Router<()>, limits: Limits, hosts: Option<Vec<String>>) -> H3Server {
+        let (quic_server, cert_pem) = quic_endpoint(limits);
         let addr = quic_server.local_addr().expect("local addr");
 
         let (trigger, shutdown) = crate::server::conn::Shutdown::new();
@@ -406,17 +456,8 @@ mod tests {
         }
     }
 
-    /// Connects a real HTTP/3 client (over loopback UDP) to `addr`, trusting `cert_pem`. The
-    /// returned `JoinHandle` drives the connection's control/QPACK streams in the background —
-    /// per `h3::client::Connection`'s own docs, this must stay alive and polled for the
-    /// connection to make progress while requests are in flight.
-    async fn h3_connect(
-        addr: std::net::SocketAddr,
-        cert_pem: &str,
-    ) -> (
-        h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-        tokio::task::JoinHandle<()>,
-    ) {
+    /// A QUIC connection from a loopback client to `addr`, trusting `cert_pem`.
+    async fn quic_connect(addr: std::net::SocketAddr, cert_pem: &str) -> quinn::Connection {
         let policy = crate::tls::TlsPolicy::new();
         let mut roots = rustls::RootCertStore::empty();
         for cert in crate::tls::pem::certs(cert_pem.as_bytes()).expect("certificate PEM") {
@@ -434,12 +475,25 @@ mod tests {
 
         let mut client = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("client");
         client.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
-        let quic_conn = client
+        client
             .connect(addr, "localhost")
             .expect("connect")
             .await
-            .expect("quic connect");
+            .expect("quic connect")
+    }
 
+    /// Connects a real HTTP/3 client (over loopback UDP) to `addr`, trusting `cert_pem`. The
+    /// returned `JoinHandle` drives the connection's control/QPACK streams in the background —
+    /// per `h3::client::Connection`'s own docs, this must stay alive and polled for the
+    /// connection to make progress while requests are in flight.
+    async fn h3_connect(
+        addr: std::net::SocketAddr,
+        cert_pem: &str,
+    ) -> (
+        h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let quic_conn = quic_connect(addr, cert_pem).await;
         let (mut driver, send_request) = h3::client::new(h3_quinn::Connection::new(quic_conn))
             .await
             .expect("h3 client new");
@@ -496,6 +550,7 @@ mod tests {
             .expect("finish GET request stream");
         let get_response = get_stream.recv_response().await.expect("recv GET response");
         assert_eq!(get_response.status(), hyper::StatusCode::OK);
+        assert!(get_response.headers().contains_key(hyper::header::DATE));
         let get_body = recv_all(&mut get_stream).await;
         assert_eq!(get_body, b"hello from h3");
 
@@ -532,6 +587,37 @@ mod tests {
 
         drop(send_request);
         driver_task.abort();
+    }
+
+    /// Past its budget of unproven sources, `serve_h3` answers with a Retry. The token is sealed
+    /// and opened by this crate's own `TokenKey`, so a broken one would lock every client out
+    /// exactly when the server is busiest.
+    #[tokio::test]
+    async fn a_retried_client_proves_its_address_and_connects() {
+        let (server, cert_pem) = quic_endpoint(Limits::default());
+        let addr = server.local_addr().expect("local addr");
+        let accepting = async {
+            let first = server.accept().await.expect("first Initial");
+            assert!(!first.remote_address_validated());
+            first.retry().expect("a fresh Initial may be retried");
+            let second = server.accept().await.expect("retried Initial");
+            assert!(
+                second.remote_address_validated(),
+                "the Retry token did not open"
+            );
+            second.accept().expect("accept").await.expect("handshake")
+        };
+
+        let (_client, _server_side) = tokio::join!(quic_connect(addr, &cert_pem), accepting);
+    }
+
+    /// h3 never reads QUIC DATAGRAM frames, which quinn buffers outside flow control: the
+    /// endpoint must not advertise them at all.
+    #[tokio::test]
+    async fn datagrams_are_not_advertised() {
+        let server = start_h3_server(Router::new(), Limits::default(), None);
+        let client = quic_connect(server.addr, &server.cert_pem).await;
+        assert_eq!(client.max_datagram_size(), None);
     }
 
     /// A body that doesn't match its declared `Content-Length` is malformed (RFC 9114 §4.1.2)
@@ -638,6 +724,7 @@ mod tests {
                 .expect("answered without waiting for the body")
                 .expect("recv response");
         assert_eq!(response.status(), hyper::StatusCode::MISDIRECTED_REQUEST);
+        assert!(response.headers().contains_key(hyper::header::DATE));
 
         drop(send_request);
         driver_task.abort();

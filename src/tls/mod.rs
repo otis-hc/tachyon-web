@@ -40,7 +40,7 @@
 pub(crate) mod acme;
 pub(crate) mod backend;
 pub(crate) mod certs;
-mod der;
+pub(crate) mod der;
 mod policy;
 mod store;
 mod x509;

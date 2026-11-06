@@ -103,17 +103,17 @@ pub(crate) struct Slot(RwLock<Option<Loaded>>);
 
 impl Slot {
     pub(crate) fn set(&self, key: CertifiedKey, info: CertificateInfo) {
+        self.set_shared(Arc::new(key), Arc::new(info));
+    }
+
+    /// As [`set`](Self::set), with a certificate other slots may serve too.
+    pub(crate) fn set_shared(&self, key: Arc<CertifiedKey>, info: Arc<CertificateInfo>) {
         let schemes = SCHEMES
             .into_iter()
             .filter(|scheme| key.key.choose_scheme(&[*scheme]).is_some())
             .collect();
-        let loaded = Loaded {
-            key: Arc::new(key),
-            info: Arc::new(info),
-            schemes,
-        };
         if let Ok(mut slot) = self.0.write() {
-            *slot = Some(loaded);
+            *slot = Some(Loaded { key, info, schemes });
         }
     }
 
@@ -121,6 +121,14 @@ impl Slot {
     #[cfg(feature = "acme")]
     pub(crate) fn info(&self) -> Option<Arc<CertificateInfo>> {
         Some(self.0.read().ok()?.as_ref()?.info.clone())
+    }
+
+    /// The certified key and facts being served, or `None` before one is loaded.
+    #[cfg(feature = "acme")]
+    pub(crate) fn loaded(&self) -> Option<(Arc<CertifiedKey>, Arc<CertificateInfo>)> {
+        let slot = self.0.read().ok()?;
+        slot.as_ref()
+            .map(|loaded| (loaded.key.clone(), loaded.info.clone()))
     }
 }
 

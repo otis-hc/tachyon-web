@@ -67,9 +67,9 @@ impl ConnectionLimit {
         let _ = self.tasks.acquire_many(permits).await;
     }
 
-    /// The same pool, additionally capped at `permits` connections for the one transport that
-    /// uses the returned limiter.
-    #[cfg(feature = "tls")]
+    /// The same pool, additionally capped at `permits` connections for the transports that
+    /// use the returned limiter.
+    #[cfg(any(feature = "tls", feature = "tor", feature = "i2p"))]
     pub(crate) fn with_share(&self, permits: usize) -> Self {
         Self {
             share: Some(Arc::new(Semaphore::new(permits))),

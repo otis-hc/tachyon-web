@@ -121,24 +121,30 @@ impl OnionConfig {
     }
 
     /// Refuses a service `others` already launch: arti runs a nickname once per state, and
-    /// would fail the second only after bootstrapping.
+    /// would fail the second only after bootstrapping. Also refuses two clients bootstrapped on
+    /// one state directory: the second can't take its lock and runs read-only, so its guards
+    /// are never persisted and are re-picked on every restart.
     pub(crate) fn validate_beside<'a>(
         &self,
         others: impl IntoIterator<Item = &'a Self>,
     ) -> Result<(), Error> {
-        let same = |other: &Self| {
-            self.nickname == other.nickname
-                && match (&self.client, &other.client) {
-                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                    (None, None) => self.state_dir == other.state_dir,
-                    _ => false,
+        for other in others {
+            let shared_state = match (&self.client, &other.client) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) if self.state_dir == other.state_dir => {
+                    return Err(Error::config(
+                        "two onion services would bootstrap Tor on the same state_dir: share \
+                         one client with OnionConfig::client, or give each its own state_dir",
+                    ));
                 }
-        };
-        if others.into_iter().any(same) {
-            return Err(Error::config(format!(
-                "two onion services are named {:?} on the same Tor state",
-                self.nickname
-            )));
+                _ => false,
+            };
+            if shared_state && self.nickname == other.nickname {
+                return Err(Error::config(format!(
+                    "two onion services are named {:?} on the same Tor state",
+                    self.nickname
+                )));
+            }
         }
         Ok(())
     }

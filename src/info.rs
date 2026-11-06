@@ -135,15 +135,19 @@ impl ServerInfo {
     }
 
     /// Every certificate currently served, across all TLS endpoints, in each endpoint's
-    /// preference order.
+    /// preference order. One that several endpoints share is listed once, naming them all.
     #[cfg(feature = "tls")]
     #[must_use]
     pub fn certificates(&self) -> Vec<Arc<crate::tls::CertificateInfo>> {
-        self.0
-            .certificates
-            .read()
-            .map(|stores| stores.iter().flat_map(|store| store.infos()).collect())
-            .unwrap_or_default()
+        let mut infos: Vec<Arc<crate::tls::CertificateInfo>> = Vec::new();
+        if let Ok(stores) = self.0.certificates.read() {
+            for info in stores.iter().flat_map(|store| store.infos()) {
+                if !infos.iter().any(|known| Arc::ptr_eq(known, &info)) {
+                    infos.push(info);
+                }
+            }
+        }
+        infos
     }
 
     /// The renewal state of every ACME certificate, across all TLS endpoints: its account,

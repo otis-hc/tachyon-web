@@ -26,7 +26,7 @@ pub use renewal::RenewalStatus;
 use challenge::Served;
 use client::{Account, Challenge, Client, Credentials, Order, ari_recheck};
 
-use super::certs::{Issuer, Slot, certify, generate, names_id};
+use super::certs::{Built, Issuer, Slot, certify, generate, names_id};
 use super::store::Store;
 use super::{CertificateInfo, KeyAlgorithm, TlsPolicy, backend, der, pem, x509};
 use crate::{Error, telemetry_error as error, telemetry_info as info, telemetry_warn as warn};
@@ -68,7 +68,7 @@ const LETS_ENCRYPT_MAX_LIFETIME: Duration = Duration::from_hours(45 * 24);
 ///             .challenge(AcmeChallenge::TlsAlpn01),
 ///     );
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Acme {
     directory: String,
     contact: Option<String>,
@@ -284,13 +284,57 @@ fn acme_error(e: impl std::fmt::Display) -> Failure {
     }
 }
 
-/// Keeps one ACME certificate issued, cached, renewed, and loaded into its [`Slot`].
+/// One server's ACME managers, one per certificate. Endpoints ordering the same certificate —
+/// the same store, CA, key, profile and names, as an IPv4 and an IPv6 listener do — share its
+/// manager, so it is ordered, cached and renewed once and swapped into all of them.
+#[derive(Default)]
+pub(crate) struct Managers(Vec<Manager>);
+
+impl Managers {
+    /// Takes on the managers of `built`, an endpoint's TLS, merging each into the one already
+    /// keeping its certificate. Different settings for one certificate would race over its
+    /// cache, so they are refused.
+    pub(crate) fn adopt(&mut self, mut built: Built) -> Result<Built, Error> {
+        for manager in std::mem::take(&mut built.acme) {
+            self.add(manager)?;
+        }
+        Ok(built)
+    }
+
+    fn add(&mut self, manager: Manager) -> Result<(), Error> {
+        let stem = manager.cert_stem();
+        let existing = self
+            .0
+            .iter_mut()
+            .find(|known| known.store == manager.store && known.cert_stem() == stem);
+        let Some(existing) = existing else {
+            self.0.push(manager);
+            return Ok(());
+        };
+        if existing.acme != manager.acme {
+            return Err(Error::config(format!(
+                "two endpoints order the ACME certificate for {:?} into one store with \
+                 different Acme settings: give them the same Acme",
+                existing.domains
+            )));
+        }
+        existing.absorb(manager);
+        Ok(())
+    }
+
+    pub(crate) fn into_inner(self) -> Vec<Manager> {
+        self.0
+    }
+}
+
+/// Keeps one ACME certificate issued, cached, renewed, and loaded into the [`Slot`] of every
+/// endpoint serving it.
 pub(crate) struct Manager {
     acme: Acme,
     domains: Vec<String>,
     store: Store,
     policy: TlsPolicy,
-    slot: Arc<Slot>,
+    slots: Vec<Arc<Slot>>,
     endpoints: Vec<String>,
     roots: Arc<rustls::RootCertStore>,
     status: Arc<RwLock<RenewalStatus>>,
@@ -316,13 +360,40 @@ impl Manager {
             domains,
             store,
             policy: policy.clone(),
-            slot,
+            slots: vec![slot],
             endpoints,
             roots: Arc::new(rustls::RootCertStore {
                 roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
             }),
             status: Arc::new(RwLock::new(status)),
         }
+    }
+
+    /// Takes over `other`'s endpoints and slots, and serves them this certificate.
+    fn absorb(&mut self, other: Self) {
+        for endpoint in other.endpoints {
+            if !self.endpoints.contains(&endpoint) {
+                self.endpoints.push(endpoint);
+            }
+        }
+        self.slots.extend(other.slots);
+        if let Some((key, info)) = self.slots.first().and_then(|slot| slot.loaded()) {
+            let mut info = CertificateInfo::clone(&info);
+            info.endpoints.clone_from(&self.endpoints);
+            self.activate(&key, &Arc::new(info));
+        }
+    }
+
+    /// Serves `key` at every endpoint, one shared certificate rather than a copy each.
+    fn activate(&self, key: &Arc<CertifiedKey>, info: &Arc<CertificateInfo>) {
+        for slot in &self.slots {
+            slot.set_shared(key.clone(), info.clone());
+        }
+    }
+
+    /// The certificate being served, or `None` before one is loaded.
+    fn served(&self) -> Option<Arc<CertificateInfo>> {
+        self.slots.first()?.info()
     }
 
     /// This certificate's renewal state, kept current for [`ServerInfo`](crate::ServerInfo).
@@ -368,7 +439,7 @@ impl Manager {
         match loaded {
             Ok(Some((key, info))) if info.not_after > SystemTime::now() => {
                 if same_names(&info.names, &self.domains) {
-                    self.slot.set(key, info);
+                    self.activate(&Arc::new(key), &Arc::new(info));
                     info!("[acme] loaded cached certificate {stem}");
                 } else {
                     warn!("[acme] cached {stem} does not cover {:?}", self.domains);
@@ -419,7 +490,7 @@ impl Manager {
         let mut pacing = renewal::Pacing::new();
         let mut chosen = None;
         loop {
-            let served = self.slot.info();
+            let served = self.served();
             if let Some(served) = &served {
                 let (due, recheck) = self.schedule(served, &mut chosen).await;
                 let wait = due.duration_since(SystemTime::now()).unwrap_or_default();
@@ -549,7 +620,7 @@ impl Manager {
         {
             error!("[acme] failed to cache {stem}: {e}");
         }
-        self.slot.set(key, info);
+        self.activate(&Arc::new(key), &Arc::new(info));
         info!("[acme] issued and activated {stem}");
         Ok(())
     }
@@ -734,11 +805,49 @@ mod tests {
         write_cached(&manager, &cert, &key);
 
         manager.load_cached();
-        let served = manager
-            .slot
-            .info()
-            .expect("a still-valid cert is activated");
+        let served = manager.served().expect("a still-valid cert is activated");
         assert!(renewal::deadline(&served, None) < SystemTime::now());
+    }
+
+    /// Endpoints ordering the same certificate — an IPv4 and an IPv6 listener — share one
+    /// manager: one order and one renewal, swapped into both. Different settings for it would
+    /// race over its cache, so they are refused.
+    #[test]
+    fn endpoints_ordering_one_certificate_share_its_manager() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let domains = random_domains();
+        let (cert, key) = cert_for(&domains, Duration::from_hours(30 * 24));
+        write_cached(&manager(dir.path(), domains.clone()), &cert, &key);
+
+        let mut managers = Managers::default();
+        let mut endpoint = |acme, url: &str| {
+            let tls = crate::tls::Tls::new()
+                .domains(domains.clone())
+                .store(dir.path().join("tls"))
+                .acme(acme);
+            let built =
+                crate::tls::certs::build(&tls, &TlsPolicy::new(), &domains, url, Vec::new());
+            managers.adopt(built.expect("build"))
+        };
+        let host = domains.first().expect("a domain");
+        let port = rand::random_range(1024..u16::MAX);
+        let urls = [format!("https://{host}"), format!("https://{host}:{port}")];
+        let first = endpoint(Acme::lets_encrypt_staging(), &urls[0]).expect("first endpoint");
+        let second = endpoint(Acme::lets_encrypt_staging(), &urls[1]).expect("second endpoint");
+        let contact = Acme::lets_encrypt_staging().contact("admin@example.com");
+        assert!(matches!(endpoint(contact, &urls[1]), Err(Error::Config(_))));
+        assert_eq!(managers.0.len(), 1);
+
+        let served = |built: &crate::tls::certs::Built| {
+            built
+                .store
+                .infos()
+                .first()
+                .cloned()
+                .expect("cached certificate")
+        };
+        assert!(Arc::ptr_eq(&served(&first), &served(&second)));
+        assert_eq!(served(&first).endpoints, urls);
     }
 
     /// A failed write can strand a cert beside a stale key, or leave a cert for other names;
@@ -752,14 +861,14 @@ mod tests {
         let (_, stale_key) = cert_for(&domains, Duration::from_hours(90 * 24));
         write_cached(&manager, &cert, &stale_key);
         manager.load_cached();
-        assert!(manager.slot.info().is_none());
+        assert!(manager.served().is_none());
 
         let mut wider = domains;
         wider.extend(random_domains());
         let (cert, key) = cert_for(&wider, Duration::from_hours(90 * 24));
         write_cached(&manager, &cert, &key);
         manager.load_cached();
-        assert!(manager.slot.info().is_none());
+        assert!(manager.served().is_none());
     }
 
     /// HTTP-01 cannot prove a wildcard, and Let's Encrypt issues for IP addresses only under
@@ -1007,7 +1116,7 @@ mod tests {
             .expect("account cached")
             .path();
         let credentials = std::fs::read(&account).expect("credentials");
-        let first = manager.slot.info().expect("activated");
+        let first = manager.served().expect("activated");
         let lifetime = first.not_after.duration_since(first.not_before).unwrap();
         assert!(lifetime <= Duration::from_hours(7 * 24), "{lifetime:?}");
         assert!(same_names(&first.names, &domains), "{:?}", first.names);
@@ -1022,7 +1131,7 @@ mod tests {
         let replaces = der::ari_cert_id(first.chain.first().unwrap()).unwrap();
         manager.provision(Some(&replaces)).await.expect("renewal");
         assert_eq!(std::fs::read(&account).expect("credentials"), credentials);
-        let renewed = manager.slot.info().expect("activated");
+        let renewed = manager.served().expect("activated");
         assert_ne!(renewed.sha256, first.sha256);
 
         let manager = pebble(AcmeChallenge::TlsAlpn01);
@@ -1035,13 +1144,10 @@ mod tests {
             .expect("renewal on a new account");
         assert_ne!(std::fs::read(&account).expect("credentials"), credentials);
         assert_ne!(manager.status().read().unwrap().account, old_account);
-        let renewed = manager.slot.info().expect("activated");
+        let renewed = manager.served().expect("activated");
 
         let restarted = pebble(AcmeChallenge::Http01);
         restarted.load_cached();
-        assert_eq!(
-            restarted.slot.info().expect("reloaded").sha256,
-            renewed.sha256
-        );
+        assert_eq!(restarted.served().expect("reloaded").sha256, renewed.sha256);
     }
 }

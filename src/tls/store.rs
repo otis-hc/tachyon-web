@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const MAX_FILE_SIZE: u64 = 1024 * 1024;
 
 /// A validated, owner-only certificate directory.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Store {
     dir: PathBuf,
 }

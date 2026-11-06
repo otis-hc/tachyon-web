@@ -241,8 +241,8 @@ pub(crate) async fn serve_tls(
         let shared = shared.clone();
         let acceptor = acceptor.clone();
         connections.spawn(async move {
-            let Some(tls) = tls_handshake(&shared, &acceptor, io, TLS_HANDSHAKE_TIMEOUT).await
-            else {
+            let handshake = tls_handshake(&shared, None, &acceptor, io, TLS_HANDSHAKE_TIMEOUT);
+            let Some(tls) = handshake.await else {
                 return;
             };
             // RFC 8737 §3: a TLS-ALPN-01 validation is over once the handshake is.
@@ -266,10 +266,11 @@ pub(crate) async fn serve_tls(
 
 /// A TLS handshake bounded in concurrency and time: excess handshakes are shed before any
 /// asymmetric crypto runs, and a stalled one gives its connection permit back. Shared by every
-/// TLS transport.
+/// TLS transport; `share`, when set, caps that transport's handshakes within the server's.
 #[cfg(feature = "tls")]
 pub(crate) async fn tls_handshake<IO>(
     shared: &Shared,
+    share: Option<&tokio::sync::Semaphore>,
     acceptor: &TlsAcceptor,
     io: IO,
     timeout: std::time::Duration,
@@ -277,7 +278,10 @@ pub(crate) async fn tls_handshake<IO>(
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let Ok(_permit) = shared.tls_handshakes.clone().try_acquire_owned() else {
+    let (Ok(_share), Ok(_permit)) = (
+        share.map(tokio::sync::Semaphore::try_acquire).transpose(),
+        shared.tls_handshakes.try_acquire(),
+    ) else {
         crate::telemetry_debug!("[tls] handshake shed at concurrency limit");
         return None;
     };

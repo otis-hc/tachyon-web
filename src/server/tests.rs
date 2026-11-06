@@ -163,11 +163,11 @@ async fn contradictory_configurations_fail_before_binding() {
     }
     #[cfg(feature = "tor")]
     {
-        let nickname = format!("a{:x}", rand::random::<u64>());
+        let onion = || tor::OnionConfig::new(format!("a{:x}", rand::random::<u64>()));
         assert!(config_error(
             Server::new(Router::new())
-                .onion(tor::OnionConfig::new(nickname.clone()))
-                .onion(tor::OnionConfig::new(nickname))
+                .onion(onion())
+                .onion(onion())
                 .serve()
                 .await
         ));

@@ -17,7 +17,7 @@ use tor_rtcompat::PreferredRuntime;
 use super::OnionConfig;
 use super::config::parse_nickname;
 use crate::server::accept::ConnectionPermit;
-use crate::server::anonymous::{Acceptor, serve_stream};
+use crate::server::anonymous::{Acceptor, Budget, serve_stream};
 use crate::server::conn::{Either, race, when};
 use crate::server::shared::Shared;
 use crate::{Endpoint, Error, Network, Reachability};
@@ -27,16 +27,25 @@ const ONION_HTTP_PORT: u16 = 80;
 /// The virtual port HTTPS clients connect to.
 #[cfg(feature = "tls")]
 const ONION_HTTPS_PORT: u16 = 443;
+/// Streams one rendezvous circuit may hold open; past it arti tears the circuit down. Arti's
+/// default of 65,535 let one anonymous client take every connection permit. A browser opens
+/// at most 6 HTTP/1.1 connections per host, so this leaves room for its web sockets too.
+const MAX_STREAMS_PER_CIRCUIT: u32 = 32;
 
-/// Publishes `config`'s onion service and serves it until the service stops or the future is
-/// dropped.
-pub(crate) async fn serve(shared: Arc<Shared>, config: OnionConfig) -> Result<(), Error> {
+/// Publishes `config`'s onion service and serves it, drawing on `budget`, until the service
+/// stops or the future is dropped.
+pub(crate) async fn serve(
+    shared: Arc<Shared>,
+    config: OnionConfig,
+    budget: Budget,
+) -> Result<(), Error> {
     let client = match config.client.clone() {
         Some(client) => client,
         None => bootstrap(&config).await?,
     };
     let service_config = OnionServiceConfigBuilder::default()
         .nickname(parse_nickname(&config.nickname)?)
+        .max_concurrent_streams_per_circuit(MAX_STREAMS_PER_CIRCUIT)
         .build()
         .map_err(Error::transport)?;
     let Some((service, requests)) = client
@@ -81,7 +90,6 @@ pub(crate) async fn serve(shared: Arc<Shared>, config: OnionConfig) -> Result<()
     // connections still draining. The task is aborted once they have closed.
     let mut draining = false;
     let mut status_open = true;
-    let connections = shared.connections.clone();
     loop {
         let shutdown = when(!draining, shared.shutdown.requested());
         let status = when(status_open, status_events.next());
@@ -104,12 +112,21 @@ pub(crate) async fn serve(shared: Arc<Shared>, config: OnionConfig) -> Result<()
             }
             Either::Right(Either::Right(request)) => {
                 let Some(request) = request else { break };
-                let permit = connections.acquire().await;
+                let permit = budget.connections.acquire().await;
                 let shared = shared.clone();
                 let acceptor = acceptor.clone();
                 let host = host.clone();
-                connections.spawn(async move {
-                    let served = handle_stream(shared, request, permit, acceptor, redirect, host);
+                let stream_budget = budget.clone();
+                budget.connections.spawn(async move {
+                    let served = handle_stream(
+                        shared,
+                        request,
+                        permit,
+                        acceptor,
+                        redirect,
+                        host,
+                        &stream_budget,
+                    );
                     if let Err(e) = served.await {
                         crate::telemetry_debug!("[tor] connection error: {e}");
                     }
@@ -208,6 +225,7 @@ async fn handle_stream(
     acceptor: Option<Acceptor>,
     redirect_http: bool,
     host: Arc<str>,
+    budget: &Budget,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(not(feature = "tls"))]
     let _ = host;
@@ -221,17 +239,13 @@ async fn handle_stream(
             Ok(())
         }
         OnionAction::ServePlaintext => {
-            serve_stream(shared, accept_onion_stream(request).await?, permit, None).await
+            let stream = accept_onion_stream(request).await?;
+            serve_stream(shared, stream, permit, None, budget).await
         }
         #[cfg(feature = "tls")]
         OnionAction::ServeTls => {
-            serve_stream(
-                shared,
-                accept_onion_stream(request).await?,
-                permit,
-                acceptor,
-            )
-            .await
+            let stream = accept_onion_stream(request).await?;
+            serve_stream(shared, stream, permit, acceptor, budget).await
         }
         #[cfg(feature = "tls")]
         OnionAction::Redirect => {

@@ -242,6 +242,57 @@ pub(crate) fn parse_http_date(text: &str) -> Result<SystemTime, &'static str> {
     )
 }
 
+/// `time` as an IMF-fixdate (RFC 9110 §5.6.7), truncated to the second. A time before the
+/// epoch reads as the epoch.
+#[cfg(feature = "http3")]
+pub(crate) fn format_http_date(time: SystemTime) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (days, of_day) = (secs / 86_400, secs % 86_400);
+    let (year, month, day) = civil_from_days(days);
+    let weekday = usize::try_from(days % 7).ok().and_then(|i| DAYS.get(i));
+    let month = usize::try_from(month)
+        .ok()
+        .and_then(|m| MONTHS.get((Wrapping(m) - Wrapping(1)).0));
+    format!(
+        "{}, {day:02} {} {year:04} {:02}:{:02}:{:02} GMT",
+        weekday.unwrap_or(&"Thu"),
+        month.unwrap_or(&"Jan"),
+        of_day / 3600,
+        of_day % 3600 / 60,
+        of_day % 60,
+    )
+}
+
+/// `(year, month, day)` of the proleptic-Gregorian date `days` after 1970-01-01: the inverse
+/// of [`days_from_civil`] (Howard Hinnant's `civil_from_days`), for dates from the epoch on.
+#[cfg(feature = "http3")]
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = Wrapping(days) + Wrapping(719_468);
+    let era = Wrapping(z.0 / 146_097);
+    let doe = z - era * Wrapping(146_097); // [0, 146096]
+    let yoe = Wrapping(
+        (doe - Wrapping(doe.0 / 1460) + Wrapping(doe.0 / 36_524) - Wrapping(doe.0 / 146_096)).0
+            / 365,
+    ); // [0, 399]
+    let doy = doe - (yoe * Wrapping(365) + Wrapping(yoe.0 / 4) - Wrapping(yoe.0 / 100)); // [0, 365]
+    let mp = Wrapping((Wrapping(5) * doy + Wrapping(2)).0 / 153); // [0, 11], Mar=0 .. Feb=11
+    let day = doy - Wrapping((Wrapping(153) * mp + Wrapping(2)).0 / 5) + Wrapping(1);
+    let month = if mp.0 < 10 {
+        mp + Wrapping(3)
+    } else {
+        mp - Wrapping(9)
+    };
+    let year = yoe + era * Wrapping(400) + Wrapping(u64::from(month.0 <= 2));
+    (year.0, month.0, day.0)
+}
+
 fn parse_utc_time(b: &[u8]) -> Result<SystemTime, &'static str> {
     // UTCTime, RFC 5280 profile: `YYMMDDHHMMSSZ` — always UTC, always seconds, always `Z`.
     if b.len() != 13 || b.get(12) != Some(&b'Z') {
@@ -418,6 +469,25 @@ mod tests {
     #[test]
     fn epoch_day_zero() {
         assert_eq!(days_from_civil(1970, 1, 1), 0);
+    }
+
+    /// RFC 9110 §5.6.7's own example, then a random instant up to year 9999 back through the
+    /// parser.
+    #[cfg(feature = "http3")]
+    #[test]
+    fn http_dates_format_as_imf_fixdate() {
+        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        assert_eq!(
+            format_http_date(at(784_111_777)),
+            "Sun, 06 Nov 1994 08:49:37 GMT"
+        );
+        assert_eq!(format_http_date(at(0)), "Thu, 01 Jan 1970 00:00:00 GMT");
+
+        #[cfg(feature = "acme")]
+        {
+            let random = at(rand::random_range(0..253_402_300_800));
+            assert_eq!(parse_http_date(&format_http_date(random)), Ok(random));
+        }
     }
 
     #[test]

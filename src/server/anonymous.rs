@@ -6,7 +6,7 @@ use std::sync::Arc;
 use hyper::service::service_fn;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::server::accept::ConnectionPermit;
+use crate::server::accept::{ConnectionLimit, ConnectionPermit};
 use crate::server::conn::serve_connection;
 use crate::server::http::hyper_handler;
 use crate::server::shared::{Origin, Shared};
@@ -18,6 +18,39 @@ pub(crate) type Acceptor = tokio_rustls::TlsAcceptor;
 #[cfg(not(feature = "tls"))]
 #[derive(Clone)]
 pub(crate) enum Acceptor {}
+
+/// The connections and TLS handshakes every Tor and I2P transport draws on together.
+#[derive(Clone, Debug)]
+pub(crate) struct Budget {
+    pub(crate) connections: ConnectionLimit,
+    /// `None` when the server's whole handshake budget is theirs.
+    #[cfg(feature = "tls")]
+    tls_handshakes: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl Budget {
+    /// The server's whole budget, or beside a clearnet transport only
+    /// [`Limits::anonymous_share`](crate::Limits::anonymous_share) of it: an anonymous peer can
+    /// be neither told apart nor blocked, so it must not be able to starve the clearnet.
+    pub(crate) fn new(shared: &Shared, clearnet: bool) -> Self {
+        if !clearnet {
+            return Self {
+                connections: shared.connections.clone(),
+                #[cfg(feature = "tls")]
+                tls_handshakes: None,
+            };
+        }
+        Self {
+            connections: shared
+                .connections
+                .with_share(shared.limits.anonymous_connections()),
+            #[cfg(feature = "tls")]
+            tls_handshakes: Some(Arc::new(tokio::sync::Semaphore::new(
+                shared.limits.anonymous_handshakes(),
+            ))),
+        }
+    }
+}
 
 /// Loads `tls`'s certificates for the service at `host`, which is always among their names,
 /// and publishes them. Under the automatic host rule their names are answered too, as a
@@ -56,16 +89,20 @@ pub(crate) fn acceptor(
     Ok(Some(Acceptor::from(built.config)))
 }
 
-/// Serves HTTP on one stream, admitted by `permit`, behind TLS when `acceptor` is set.
+/// Serves HTTP on one stream, admitted by `permit` from `budget`, behind TLS when `acceptor` is
+/// set.
 pub(crate) async fn serve_stream<IO>(
     shared: Arc<Shared>,
     stream: IO,
     permit: ConnectionPermit,
     acceptor: Option<Acceptor>,
+    budget: &Budget,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    #[cfg(not(feature = "tls"))]
+    let _ = budget;
     let stream = WriteDeadline::new(stream, permit);
     let handler = shared.clone();
     match acceptor {
@@ -77,9 +114,14 @@ where
         }
         #[cfg(feature = "tls")]
         Some(acceptor) => {
-            let timeout = crate::server::ANONYMOUS_TLS_HANDSHAKE_TIMEOUT;
-            let Some(tls) =
-                crate::server::http::tls_handshake(&shared, &acceptor, stream, timeout).await
+            let Some(tls) = crate::server::http::tls_handshake(
+                &shared,
+                budget.tls_handshakes.as_deref(),
+                &acceptor,
+                stream,
+                crate::server::ANONYMOUS_TLS_HANDSHAKE_TIMEOUT,
+            )
+            .await
             else {
                 return Ok(());
             };
@@ -133,8 +175,11 @@ mod tests {
         let (shared, _trigger) = shared(router, SecurityPolicy::new().trusted_proxies(trust_all));
         let (mut client, server) = tokio::io::duplex(8 * 1024);
         let shared = Arc::new(shared);
-        let permit = shared.connections.acquire();
-        let connection = tokio::spawn(serve_stream(shared.clone(), server, permit.await, None));
+        let budget = Budget::new(&shared, false);
+        let permit = budget.connections.acquire().await;
+        let connection = tokio::spawn(async move {
+            serve_stream(shared.clone(), server, permit, None, &budget).await
+        });
 
         let forwarded = std::net::Ipv4Addr::from(rand::random::<u32>());
         let request = format!(

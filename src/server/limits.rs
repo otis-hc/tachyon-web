@@ -30,7 +30,9 @@ pub struct Limits {
     /// Default: 1,024.
     pub max_active_requests: usize,
     /// TLS-over-TCP handshakes in flight; excess connections are dropped before any asymmetric
-    /// crypto. HTTP/3's QUIC handshakes are bounded by the QUIC stack instead. Default: 1,024.
+    /// crypto. On HTTP/3, the QUIC handshakes in flight per endpoint from addresses not yet
+    /// validated; past it, new clients are sent a stateless Retry to prove theirs first
+    /// (RFC 9000 §8.1). Default: 1,024.
     pub max_tls_handshakes: usize,
     /// HTTP/3 streams per QUIC connection. H3 bodies are buffered, so one connection can pin
     /// about `max_h3_streams × max_body_size`. Default: 32.
@@ -38,6 +40,10 @@ pub struct Limits {
     /// Percentage of `max_connections` the port-80 redirect listener may hold, so cheap
     /// plaintext connections cannot starve TLS. Never less than one connection. Default: 15.
     pub redirect_share: u8,
+    /// Percentage of `max_connections`, and of `max_tls_handshakes`, the Tor and I2P transports
+    /// may hold together when the server also serves clearnet: their peers cannot be told apart
+    /// or blocked, so they must not be able to starve it. Never less than one. Default: 50.
+    pub anonymous_share: u8,
 }
 
 impl Default for Limits {
@@ -49,6 +55,7 @@ impl Default for Limits {
             max_tls_handshakes: 1_024,
             max_h3_streams: 32,
             redirect_share: 15,
+            anonymous_share: 50,
         }
     }
 }
@@ -96,6 +103,13 @@ impl Limits {
         self
     }
 
+    /// Sets [`anonymous_share`](Self::anonymous_share), clamped to 100.
+    #[must_use]
+    pub const fn anonymous_share(mut self, percent: u8) -> Self {
+        self.anonymous_share = if percent > 100 { 100 } else { percent };
+        self
+    }
+
     /// Every count raised to at least one and capped at what a semaphore (and a `u32`
     /// `acquire_many` drain) can hold, so `usize::MAX` means "as many as possible", not a panic.
     pub(crate) fn sanitized(self) -> Self {
@@ -107,19 +121,38 @@ impl Limits {
             max_tls_handshakes: self.max_tls_handshakes.clamp(1, max),
             max_h3_streams: self.max_h3_streams.clamp(1, max),
             redirect_share: self.redirect_share.min(100),
+            anonymous_share: self.anonymous_share.min(100),
             ..self
         }
     }
 
-    /// The redirect listener's slice of the pool, in connections: rounded down, floored at one.
+    /// The redirect listener's slice of the pool, in connections.
     #[cfg(feature = "tls")]
     pub(crate) fn redirect_connections(self) -> usize {
-        self.max_connections
-            .saturating_mul(usize::from(self.redirect_share))
-            .checked_div(100)
-            .unwrap_or(0)
-            .max(1)
+        percent_of(self.max_connections, self.redirect_share)
     }
+
+    /// The Tor and I2P transports' slice of the pool, in connections.
+    #[cfg(any(feature = "tor", feature = "i2p"))]
+    pub(crate) fn anonymous_connections(self) -> usize {
+        percent_of(self.max_connections, self.anonymous_share)
+    }
+
+    /// The Tor and I2P transports' slice of the TLS handshake budget.
+    #[cfg(all(feature = "tls", any(feature = "tor", feature = "i2p")))]
+    pub(crate) fn anonymous_handshakes(self) -> usize {
+        percent_of(self.max_tls_handshakes, self.anonymous_share)
+    }
+}
+
+/// `percent` of `total`: rounded down, floored at one.
+#[cfg(any(feature = "tls", feature = "tor", feature = "i2p"))]
+fn percent_of(total: usize, percent: u8) -> usize {
+    total
+        .saturating_mul(usize::from(percent))
+        .checked_div(100)
+        .unwrap_or(0)
+        .max(1)
 }
 
 #[cfg(test)]
@@ -127,13 +160,14 @@ mod tests {
     use super::Limits;
 
     #[test]
-    fn counts_are_clamped_and_the_redirect_share_keeps_one_connection() {
+    fn counts_are_clamped_and_shares_keep_one_connection() {
         let limits = Limits::default()
             .max_connections(0)
             .max_active_requests(0)
             .max_tls_handshakes(0)
             .max_h3_streams(0)
             .redirect_share(0)
+            .anonymous_share(0)
             .sanitized();
         assert_eq!(limits.max_connections, 1);
         assert_eq!(limits.max_active_requests, 1);
@@ -141,14 +175,20 @@ mod tests {
         assert_eq!(limits.max_h3_streams, 1);
         #[cfg(feature = "tls")]
         assert_eq!(limits.redirect_connections(), 1);
+        #[cfg(any(feature = "tor", feature = "i2p"))]
+        assert_eq!(limits.anonymous_connections(), 1);
 
         let connections = rand::random_range(100..100_000);
         let limits = Limits::default()
             .max_connections(connections)
-            .redirect_share(200);
+            .redirect_share(200)
+            .anonymous_share(200);
         assert_eq!(limits.redirect_share, 100);
+        assert_eq!(limits.anonymous_share, 100);
         #[cfg(feature = "tls")]
         assert_eq!(limits.sanitized().redirect_connections(), connections);
+        #[cfg(any(feature = "tor", feature = "i2p"))]
+        assert_eq!(limits.sanitized().anonymous_connections(), connections);
 
         let limits = Limits::default()
             .max_connections(rand::random_range(usize::MAX / 2..=usize::MAX))

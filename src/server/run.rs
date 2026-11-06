@@ -255,6 +255,9 @@ struct Startup {
     bound: Vec<Bound>,
     #[cfg(feature = "tls")]
     redirect: Option<TcpListener>,
+    /// One per certificate, however many HTTPS endpoints serve it.
+    #[cfg(feature = "acme")]
+    managers: crate::tls::acme::Managers,
     #[cfg(any(feature = "tor", feature = "i2p"))]
     anonymous: Vec<Transport>,
     /// Every clearnet name the server is configured with: TLS domains, then certificate names,
@@ -268,6 +271,8 @@ impl Startup {
             bound: Vec::new(),
             #[cfg(feature = "tls")]
             redirect: None,
+            #[cfg(feature = "acme")]
+            managers: crate::tls::acme::Managers::default(),
             #[cfg(any(feature = "tor", feature = "i2p"))]
             anonymous: Vec::new(),
             names: Vec::new(),
@@ -307,6 +312,8 @@ impl Startup {
                         &endpoint.url(),
                         super::alpn(),
                     )?;
+                    #[cfg(feature = "acme")]
+                    let built = startup.managers.adopt(built)?;
                     startup.names.extend(tls.domains.iter().cloned());
                     for info in built.store.infos() {
                         startup.names.extend(info.names.iter().cloned());
@@ -371,6 +378,8 @@ impl Startup {
     ) -> Result<(), Error> {
         #[cfg(feature = "tls")]
         let mut https_port = None;
+        #[cfg(any(feature = "tor", feature = "i2p"))]
+        let clearnet = !self.bound.is_empty();
         for listener in self.bound {
             match listener {
                 Bound::Http(listener) => {
@@ -383,6 +392,11 @@ impl Startup {
                     spawn_https(shared, tasks, *https);
                 }
             }
+        }
+        #[cfg(feature = "acme")]
+        for manager in self.managers.into_inner() {
+            shared.info.add_renewal(manager.status());
+            tasks.spawn(forever(manager.run()));
         }
         #[cfg(feature = "tls")]
         if let (Some(listener), Some(port)) = (self.redirect, https_port) {
@@ -402,15 +416,19 @@ impl Startup {
             )));
         }
         #[cfg(any(feature = "tor", feature = "i2p"))]
+        let budget = super::anonymous::Budget::new(shared, clearnet);
+        #[cfg(any(feature = "tor", feature = "i2p"))]
         for transport in self.anonymous {
             match transport {
                 #[cfg(feature = "tor")]
                 Transport::Onion(config) => {
-                    tasks.spawn(super::tor::serve::serve(shared.clone(), config));
+                    let serve = super::tor::serve::serve(shared.clone(), config, budget.clone());
+                    tasks.spawn(serve);
                 }
                 #[cfg(feature = "i2p")]
                 Transport::I2p(config) => {
-                    tasks.spawn(super::i2p::serve::serve(shared.clone(), config));
+                    let serve = super::i2p::serve::serve(shared.clone(), config, budget.clone());
+                    tasks.spawn(serve);
                 }
                 _ => {}
             }
@@ -430,11 +448,6 @@ fn spawn_https(shared: &Arc<Shared>, tasks: &mut JoinSet<Result<(), Error>>, htt
     #[cfg(not(feature = "http3"))]
     let h3_port = None;
     shared.info.add_certificates(https.built.store);
-    #[cfg(feature = "acme")]
-    for manager in https.built.acme {
-        shared.info.add_renewal(manager.status());
-        tasks.spawn(forever(manager.run()));
-    }
     shared.info.publish(https.endpoint);
     tasks.spawn(forever(super::http::serve_tls(
         shared.clone(),
