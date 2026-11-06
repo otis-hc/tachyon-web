@@ -22,7 +22,9 @@ pub struct Limits {
     /// `DefaultBodyLimit`, so `Json`, `Bytes` and friends accept the same size. A route's own
     /// `DefaultBodyLimit` still overrides it downward. Default: 2 MiB.
     pub max_body_size: usize,
-    /// Concurrent connections across every transport. Default: 4,096.
+    /// Concurrent connections across every transport, upgraded ones included until the app
+    /// drops them. Idle connections are closed: HTTP/1.1 after 30 seconds
+    /// without a request, HTTP/2 and HTTP/3 after a minute. Default: 4,096.
     pub max_connections: usize,
     /// Handlers running at once; excess requests get an immediate `503` rather than a queue.
     /// Default: 1,024.

@@ -16,7 +16,7 @@ use tor_rtcompat::PreferredRuntime;
 
 use super::OnionConfig;
 use super::config::parse_nickname;
-use crate::server::accept::ConnectionLimit;
+use crate::server::accept::ConnectionPermit;
 use crate::server::anonymous::{Acceptor, serve_stream};
 use crate::server::conn::{Either, race, when};
 use crate::server::shared::Shared;
@@ -81,6 +81,7 @@ pub(crate) async fn serve(shared: Arc<Shared>, config: OnionConfig) -> Result<()
     // connections still draining. The task is aborted once they have closed.
     let mut draining = false;
     let mut status_open = true;
+    let connections = shared.connections.clone();
     loop {
         let shutdown = when(!draining, shared.shutdown.requested());
         let status = when(status_open, status_events.next());
@@ -103,12 +104,13 @@ pub(crate) async fn serve(shared: Arc<Shared>, config: OnionConfig) -> Result<()
             }
             Either::Right(Either::Right(request)) => {
                 let Some(request) = request else { break };
-                let permit = shared.connections.acquire().await;
+                let permit = connections.acquire().await;
                 let shared = shared.clone();
                 let acceptor = acceptor.clone();
                 let host = host.clone();
-                ConnectionLimit::serve(permit, async move {
-                    if let Err(e) = handle_stream(shared, request, acceptor, redirect, host).await {
+                connections.spawn(async move {
+                    let served = handle_stream(shared, request, permit, acceptor, redirect, host);
+                    if let Err(e) = served.await {
                         crate::telemetry_debug!("[tor] connection error: {e}");
                     }
                 });
@@ -202,6 +204,7 @@ const fn route_onion_request(port: u16, tls: bool, redirect_http: bool) -> Onion
 async fn handle_stream(
     shared: Arc<Shared>,
     request: StreamRequest,
+    permit: ConnectionPermit,
     acceptor: Option<Acceptor>,
     redirect_http: bool,
     host: Arc<str>,
@@ -218,17 +221,25 @@ async fn handle_stream(
             Ok(())
         }
         OnionAction::ServePlaintext => {
-            serve_stream(shared, accept_onion_stream(request).await?, None).await
+            serve_stream(shared, accept_onion_stream(request).await?, permit, None).await
         }
         #[cfg(feature = "tls")]
         OnionAction::ServeTls => {
-            serve_stream(shared, accept_onion_stream(request).await?, acceptor).await
+            serve_stream(
+                shared,
+                accept_onion_stream(request).await?,
+                permit,
+                acceptor,
+            )
+            .await
         }
         #[cfg(feature = "tls")]
         OnionAction::Redirect => {
             use crate::server::shared::Origin;
-            let stream =
-                crate::server::stall::WriteDeadline::new(accept_onion_stream(request).await?);
+            let stream = crate::server::stall::WriteDeadline::new(
+                accept_onion_stream(request).await?,
+                permit,
+            );
             let handler = shared.clone();
             let svc = hyper::service::service_fn(move |req: hyper::Request<_>| {
                 let mut response = crate::server::redirect::https_redirect(&req, &host, "");

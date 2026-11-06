@@ -39,6 +39,71 @@ async fn idle_listeners_do_not_hoard_connection_permits() {
     assert!(String::from_utf8_lossy(&response).contains("200 OK"));
 }
 
+/// An upgraded connection — a WebSocket — is still a connection. hyper ends the HTTP connection
+/// once it hands the stream to the app, so a permit released then let `max_connections` bound
+/// no WebSocket at all.
+#[cfg(feature = "http1")]
+#[tokio::test]
+async fn an_upgraded_connection_keeps_its_permit() {
+    use axum::extract::ws::WebSocketUpgrade;
+    use axum::routing::get;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("address");
+    let router = Router::new().route("/", get(|| async { "ok" })).route(
+        "/ws",
+        get(|ws: WebSocketUpgrade| async move {
+            ws.on_upgrade(|mut socket| async move { while socket.recv().await.is_some() {} })
+        }),
+    );
+    let server = Server::new(router)
+        .limits(Limits::default().max_connections(1))
+        .http(listener);
+    let task = tokio::spawn(server.serve().into_future());
+
+    let mut websocket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    websocket
+        .write_all(
+            b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+              Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .expect("upgrade request");
+    let mut head = [0; 12];
+    websocket
+        .read_exact(&mut head)
+        .await
+        .expect("upgrade response");
+    assert_eq!(&head, b"HTTP/1.1 101");
+
+    let get = || async {
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await?;
+        Ok::<_, std::io::Error>(response)
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), get())
+            .await
+            .is_err(),
+        "the WebSocket's permit was released while it is still open"
+    );
+    drop(websocket);
+    let response = tokio::time::timeout(Duration::from_secs(2), get())
+        .await
+        .expect("a closed WebSocket gives its permit back")
+        .expect("request succeeds");
+    assert!(String::from_utf8_lossy(&response).contains("200 OK"));
+    task.abort();
+}
+
 /// Contradictions are reported before anything is bound, not silently ignored.
 #[tokio::test]
 async fn contradictory_configurations_fail_before_binding() {
@@ -92,6 +157,17 @@ async fn contradictory_configurations_fail_before_binding() {
                     "127.0.0.1:0",
                     Tls::new().self_signed(KeyAlgorithm::EcdsaP384)
                 )
+                .serve()
+                .await
+        ));
+    }
+    #[cfg(feature = "tor")]
+    {
+        let nickname = format!("a{:x}", rand::random::<u64>());
+        assert!(config_error(
+            Server::new(Router::new())
+                .onion(tor::OnionConfig::new(nickname.clone()))
+                .onion(tor::OnionConfig::new(nickname))
                 .serve()
                 .await
         ));

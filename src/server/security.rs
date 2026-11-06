@@ -245,14 +245,10 @@ impl SecurityPolicy {
         if content_length(req.headers()).is_err() {
             return Some(empty_response(StatusCode::BAD_REQUEST));
         }
-        // RFC 9112 §3.2: more than one `Host` MUST be rejected.
-        if req
-            .headers()
-            .get_all(hyper::header::HOST)
-            .iter()
-            .nth(1)
-            .is_some()
-        {
+        // RFC 9112 §3.2: an HTTP/1.1 request without `Host`, or any with two, MUST be refused.
+        let mut hosts = req.headers().get_all(hyper::header::HOST).iter();
+        let missing = hosts.next().is_none() && req.version() == hyper::Version::HTTP_11;
+        if missing || hosts.next().is_some() {
             return Some(empty_response(StatusCode::BAD_REQUEST));
         }
         if req.headers().get(hyper::header::HOST).is_some_and(|value| {
@@ -548,7 +544,7 @@ mod tests {
         let policy = SecurityPolicy::new();
         let length = rand::random::<u32>().to_string();
         let status = |headers: &[(&str, &str)]| {
-            let mut builder = Request::builder().uri("/");
+            let mut builder = Request::builder().uri("/").header("host", "example.com");
             for (name, value) in headers {
                 builder = builder.header(*name, *value);
             }
@@ -582,6 +578,7 @@ mod tests {
         let mut tunnel = Request::builder()
             .method(hyper::Method::CONNECT)
             .uri("example.com:443")
+            .header("host", "example.com:443")
             .header("x-forwarded-for", "198.51.100.7")
             .body(Body::empty())
             .expect("valid request");
@@ -616,6 +613,7 @@ mod tests {
         let request = || {
             Request::builder()
                 .uri("/")
+                .header("host", "example.com")
                 .header("x-forwarded-for", "198.51.100.7")
                 .header("x-forwarded-client-cert", "spoofed-client-identity")
                 .body(Body::empty())
@@ -675,7 +673,7 @@ mod tests {
     }
 
     /// Handlers read `Host`, so the request target vouching for the authority is not enough:
-    /// every spelling present must pass, and a second `Host` is malformed outright.
+    /// every spelling present must pass, and a second `Host`, or none on HTTP/1.1, is malformed.
     #[test]
     fn every_authority_a_handler_could_read_must_be_allowed() {
         let policy = SecurityPolicy::new();
@@ -714,6 +712,11 @@ mod tests {
         assert_eq!(
             inspect("http://user@example.com/", &[]),
             Some(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            inspect("http://example.com/", &[]),
+            Some(StatusCode::BAD_REQUEST),
+            "RFC 9112 §3.2: HTTP/1.1 without Host"
         );
 
         let hosts = ["a.example".to_string(), "b.example".to_string()];
@@ -771,6 +774,7 @@ mod tests {
         let peer = Some("203.0.113.1:1".parse().expect("valid peer"));
 
         let mut tunnel = Request::builder()
+            .version(hyper::Version::HTTP_2)
             .method(hyper::Method::CONNECT)
             .uri("example.com:443")
             .body(Body::empty())
@@ -784,6 +788,7 @@ mod tests {
         );
 
         let mut websocket = Request::builder()
+            .version(hyper::Version::HTTP_2)
             .method(hyper::Method::CONNECT)
             .uri("https://example.com/ws")
             .extension(hyper::ext::Protocol::from_static("websocket"))
@@ -802,12 +807,13 @@ mod tests {
         let peer = Some("203.0.113.1:1".parse().expect("valid peer"));
 
         let mut via_authority = Request::builder()
-            .uri("http://[::1]:8443/")
+            .version(hyper::Version::HTTP_2)
+            .uri("https://[::1]:8443/")
             .body(Body::empty())
             .expect("valid request");
         assert!(
             policy
-                .inspect(&mut via_authority, peer, false, Some(&hosts))
+                .inspect(&mut via_authority, peer, true, Some(&hosts))
                 .is_none()
         );
 
@@ -823,12 +829,13 @@ mod tests {
         );
 
         let mut wrong = Request::builder()
-            .uri("http://[::2]:8443/")
+            .version(hyper::Version::HTTP_2)
+            .uri("https://[::2]:8443/")
             .body(Body::empty())
             .expect("valid request");
         assert_eq!(
             policy
-                .inspect(&mut wrong, peer, false, Some(&hosts))
+                .inspect(&mut wrong, peer, true, Some(&hosts))
                 .expect("rejected")
                 .status(),
             StatusCode::MISDIRECTED_REQUEST

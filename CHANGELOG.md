@@ -110,6 +110,34 @@ compatible. While the crate is `0.0.x`, every release may break.
 - **Breaking:** the `cnsa` feature. Nearest equivalent: `glomar` with a `TlsPolicy` of
   `KeyExchange::Secp384r1MlKem1024`, `Cipher::Aes256Gcm` and `KeyAlgorithm::MlDsa87` certificates.
 
+### Fixed
+
+- Graceful shutdown no longer waits on idle HTTP/3 clients. After `GOAWAY`, `h3` only ends a
+  connection once the client closes it too, so one idle client held `serve()` open until QUIC's
+  idle timeout, or for good if it kept sending PINGs. A draining connection now closes with
+  `H3_NO_ERROR` once its requests are done, after a few round trips for the last response to be
+  acknowledged.
+- An HTTP/1.1 request without `Host` is answered `400`, as RFC 9112 §3.2 requires; it reached
+  the app whenever no host allow-list was in force.
+- Two onion services with the same nickname on the same Tor state, or two eepsites with the
+  same nickname on the same router, are a configuration error. Arti refused the second only
+  after bootstrapping, which stopped the whole server.
+
+### Security
+
+- WebSockets count against `Limits::max_connections`. hyper ends an HTTP/1.1 connection once it
+  upgrades, and its permit went with it, so upgraded connections were unlimited. The permit now
+  lives in the stream until the app drops it; the shutdown drain still does not wait for them.
+- Idle connections are closed after a minute without a request. HTTP/2 and HTTP/3 had no idle
+  bound: a peer answering keep-alive PINGs held its permit forever. Nor had the protocol sniff
+  before the first request, so a client that finished the TLS handshake and then sent nothing
+  held one too, on HTTPS, h2c, `.onion` and `.b32.i2p`.
+- HTTP/3 request headers are capped at 16 KiB, as HTTP/2's are, and answered `431` past that;
+  `h3`'s default was no limit.
+- Each transport negotiates only the protocols it carries: TLS over TCP no longer offers `h3`,
+  and HTTP/3's QUIC endpoint offers `h3` alone instead of also `h2`, `http/1.1` and, with
+  TLS-ALPN-01, `acme-tls/1` (RFC 9001 §8.1).
+
 ## [0.0.3] - 2026-09-28
 
 A rewrite around real Axum: Tachyon is now the transport layer only, and the app is written

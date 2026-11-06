@@ -45,7 +45,7 @@ macro_rules! tune_http2 {
             .max_concurrent_streams(200)
             // With RFC 9113 §6.5.2's 32-byte-per-field overhead this also caps a header block at
             // ~512 fields (the HPACK half of CVE-2026-49975).
-            .max_header_list_size(16 * 1024)
+            .max_header_list_size($crate::server::MAX_HEADER_LIST_SIZE)
             // Per stream: bounds what a peer holding its window shut can pin (the other half of
             // CVE-2026-49975) — 12.5 MiB per connection here vs. ~78 MiB at hyper's default.
             .max_send_buf_size(64 * 1024)

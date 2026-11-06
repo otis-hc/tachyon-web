@@ -4,7 +4,6 @@
 use crate::server::REQUEST_TIMEOUT;
 #[cfg(feature = "tls")]
 use crate::server::TLS_HANDSHAKE_TIMEOUT;
-use crate::server::accept::ConnectionLimit;
 use crate::server::conn::{Either, Shutdown, race, serve_connection};
 use crate::server::shared::{Origin, Shared};
 use crate::server::stall::WriteDeadline;
@@ -205,17 +204,17 @@ async fn accept_tuned(
 /// stack isn't reachable on this port at all. Accepts until shutdown.
 pub(crate) async fn serve_plain(shared: Arc<Shared>, listener: TcpListener) {
     let http2 = shared.security.allows_h2c();
+    let connections = shared.connections.clone();
     loop {
         let Some((stream, peer)) = accept_next(&listener, "http", &shared.shutdown).await else {
             return;
         };
-        let permit = shared.connections.acquire().await;
+        let io = WriteDeadline::new(stream, connections.acquire().await);
         let shared = shared.clone();
-        ConnectionLimit::serve(permit, async move {
+        connections.spawn(async move {
             let origin = Origin::plain(Some(peer));
             let handler = shared.clone();
             let svc = service_fn(move |req| hyper_handler(handler.clone(), req, origin));
-            let io = WriteDeadline::new(stream);
             if let Err(e) = serve_connection(io, svc, http2, &shared.shutdown).await {
                 crate::telemetry_debug!("[http] connection error: {e}");
             }
@@ -233,15 +232,15 @@ pub(crate) async fn serve_tls(
     h3_port: Option<u16>,
 ) {
     let acceptor = TlsAcceptor::from(config);
+    let connections = shared.connections.clone();
     loop {
         let Some((stream, peer)) = accept_next(&listener, "https", &shared.shutdown).await else {
             return;
         };
-        let permit = shared.connections.acquire().await;
+        let io = WriteDeadline::new(stream, connections.acquire().await);
         let shared = shared.clone();
         let acceptor = acceptor.clone();
-        ConnectionLimit::serve(permit, async move {
-            let io = WriteDeadline::new(stream);
+        connections.spawn(async move {
             let Some(tls) = tls_handshake(&shared, &acceptor, io, TLS_HANDSHAKE_TIMEOUT).await
             else {
                 return;

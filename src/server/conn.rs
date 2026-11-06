@@ -9,6 +9,9 @@ use axum::body::Body;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Notify;
+
+use crate::server::IDLE_TIMEOUT;
 
 /// A signal every connection watches: once it fires, each finishes its in-flight requests,
 /// refuses new ones (HTTP/1.1 closes after the current response, HTTP/2 sends `GOAWAY`), and
@@ -56,13 +59,21 @@ pub(crate) async fn when<F: Future>(enabled: bool, future: F) -> F::Output {
     }
 }
 
-/// Drives a hyper connection future, switching it to graceful shutdown when `shutdown` fires.
+/// Returns once `activity` has gone [`IDLE_TIMEOUT`] without a notification.
+async fn idle(activity: &Notify) {
+    while tokio::time::timeout(IDLE_TIMEOUT, activity.notified())
+        .await
+        .is_ok()
+    {}
+}
+
+/// Drives a hyper connection future, switching it to graceful shutdown when `stop` fires.
 /// A macro because the connection types share `graceful_shutdown` by name, not by trait.
 macro_rules! serve_gracefully {
-    ($shutdown:expr, $conn:expr) => {{
+    ($stop:expr, $conn:expr) => {{
         let conn = $conn;
         tokio::pin!(conn);
-        match race($shutdown.requested(), conn.as_mut()).await {
+        match race($stop, conn.as_mut()).await {
             Either::Left(()) => {
                 conn.as_mut().graceful_shutdown();
                 conn.await
@@ -98,6 +109,19 @@ where
     Svc::Future: Send,
 {
     let io = TokioIo::new(io);
+    // Bounds what no protocol timer covers: HTTP/2 between requests, and the protocol sniff
+    // before the first one, during which a silent peer held its permit forever.
+    let activity = std::sync::Arc::new(Notify::new());
+    let stop = {
+        let activity = activity.clone();
+        async move {
+            let _ = race(shutdown.requested(), idle(&activity)).await;
+        }
+    };
+    let svc = hyper::service::service_fn(move |req| {
+        activity.notify_one();
+        svc.call(req)
+    });
 
     // Exactly one of these three runs; `lib.rs` refuses a build with neither feature.
     // `auto`'s own `http1_only` is ignored by `serve_connection_with_upgrades`, so HTTP/1.1
@@ -108,7 +132,7 @@ where
             hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
         tune_http1!(builder.http1());
         tune_http2!(builder.http2());
-        return serve_gracefully!(shutdown, builder.serve_connection_with_upgrades(io, svc));
+        return serve_gracefully!(stop, builder.serve_connection_with_upgrades(io, svc));
     }
 
     #[cfg(feature = "http1")]
@@ -117,7 +141,7 @@ where
         let _ = http2;
         let mut builder = hyper::server::conn::http1::Builder::new();
         tune_http1!(builder);
-        serve_gracefully!(shutdown, builder.serve_connection(io, svc).with_upgrades())?;
+        serve_gracefully!(stop, builder.serve_connection(io, svc).with_upgrades())?;
     }
 
     #[cfg(all(feature = "http2", not(feature = "http1")))]
@@ -126,7 +150,7 @@ where
         let mut builder =
             hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
         tune_http2!(builder);
-        serve_gracefully!(shutdown, builder.serve_connection(io, svc))?;
+        serve_gracefully!(stop, builder.serve_connection(io, svc))?;
     }
 
     Ok(())
@@ -252,5 +276,39 @@ mod tests {
             "got {settings:?}"
         );
         assert_eq!(get(MAX_CONCURRENT_STREAMS), Some(200), "got {settings:?}");
+    }
+
+    /// A peer that answers keep-alive PINGs but starts no request is still idle: HTTP/2 has no
+    /// header timeout to end it, so without an idle bound it held its permit forever.
+    #[cfg(feature = "http2")]
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_http2_connection_is_closed() {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let svc = service_fn(|_req: Request<hyper::body::Incoming>| async {
+            Ok::<_, std::io::Error>(Response::new(Body::empty()))
+        });
+        let (_trigger, shutdown) = Shutdown::new();
+        let server =
+            tokio::spawn(async move { serve_connection(server_io, svc, true, &shutdown).await });
+
+        let (mut sender, connection) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            TokioIo::new(client_io),
+        )
+        .await
+        .expect("h2 handshake");
+        drop(tokio::spawn(connection));
+        let request = Request::get("http://localhost/")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .expect("request");
+        let response = sender.send_request(request).await.expect("response");
+        assert_eq!(response.status(), hyper::StatusCode::OK);
+
+        let bound = crate::server::IDLE_TIMEOUT.saturating_mul(4);
+        // The client hangs up once GOAWAY leaves it nothing to wait for, so how it ended varies.
+        let _ended = tokio::time::timeout(bound, server)
+            .await
+            .expect("an idle HTTP/2 connection outlived the idle timeout")
+            .expect("server task join");
     }
 }

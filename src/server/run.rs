@@ -47,7 +47,9 @@ impl Serve {
     /// closed.
     ///
     /// A handler that never finishes — an endless stream — holds that wait open; bound it with
-    /// your own timeout. Dropping the server future instead stops accepting immediately: TCP
+    /// your own timeout. An upgraded connection (an HTTP/1.1 WebSocket) belongs to the app once
+    /// upgraded, and is not waited for. Dropping the server future instead stops accepting
+    /// immediately: TCP
     /// connections still finish their requests in the background, while HTTP/3, onion and I2P
     /// connections close with the endpoint they run on.
     pub fn with_graceful_shutdown(
@@ -106,42 +108,73 @@ impl Server {
             }
         }
         #[cfg(feature = "tls")]
+        self.validate_tls()?;
+        #[cfg(any(feature = "tor", feature = "i2p"))]
+        self.validate_anonymous()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "tls")]
+    fn validate_tls(&self) -> Result<(), Error> {
+        let https = self
+            .transports
+            .iter()
+            .filter_map(|t| match t {
+                Transport::Https(_, tls) => Some(tls),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let redirects = self
+            .transports
+            .iter()
+            .filter(|t| matches!(t, Transport::Redirect(_)))
+            .count();
+        if redirects > 1 {
+            return Err(Error::config("at most one redirect listener"));
+        }
+        if redirects == 1 && https.is_empty() {
+            return Err(Error::config("a redirect listener needs an HTTPS endpoint"));
+        }
+        for tls in &https {
+            crate::tls::certs::validate(tls, false)?;
+        }
+        #[cfg(feature = "acme")]
+        if redirects == 0
+            && https.iter().any(|tls| {
+                tls.sources.iter().any(|s| {
+                    matches!(s, crate::tls::Source::Acme(acme)
+                        if acme.uses(crate::tls::AcmeChallenge::Http01))
+                })
+            })
         {
-            let https = self
+            return Err(Error::config(
+                "ACME answers HTTP-01 on the redirect listener: add .redirect(\"0.0.0.0:80\"), \
+                 or validate on port 443 with AcmeChallenge::TlsAlpn01",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "tor", feature = "i2p"))]
+    fn validate_anonymous(&self) -> Result<(), Error> {
+        #[cfg(feature = "tor")]
+        {
+            let onions = self
                 .transports
                 .iter()
-                .filter_map(|t| match t {
-                    Transport::Https(_, tls) => Some(tls),
-                    _ => None,
+                .filter_map(|t| {
+                    if let Transport::Onion(c) = t {
+                        Some(c)
+                    } else {
+                        None
+                    }
                 })
                 .collect::<Vec<_>>();
-            let redirects = self
-                .transports
-                .iter()
-                .filter(|t| matches!(t, Transport::Redirect(_)))
-                .count();
-            if redirects > 1 {
-                return Err(Error::config("at most one redirect listener"));
-            }
-            if redirects == 1 && https.is_empty() {
-                return Err(Error::config("a redirect listener needs an HTTPS endpoint"));
-            }
-            for tls in &https {
-                crate::tls::certs::validate(tls, false)?;
-            }
-            #[cfg(feature = "acme")]
-            if redirects == 0
-                && https.iter().any(|tls| {
-                    tls.sources.iter().any(|s| {
-                        matches!(s, crate::tls::Source::Acme(acme)
-                            if acme.uses(crate::tls::AcmeChallenge::Http01))
-                    })
-                })
-            {
-                return Err(Error::config(
-                    "ACME answers HTTP-01 on the redirect listener: add .redirect(\"0.0.0.0:80\"), \
-                     or validate on port 443 with AcmeChallenge::TlsAlpn01",
-                ));
+            let mut rest = onions.as_slice();
+            while let Some((config, later)) = rest.split_first() {
+                config.validate()?;
+                config.validate_beside(later.iter().copied())?;
+                rest = later;
             }
         }
         #[cfg(feature = "i2p")]
@@ -149,9 +182,12 @@ impl Server {
             let eepsites = self
                 .transports
                 .iter()
-                .filter_map(|t| match t {
-                    Transport::I2p(config) => Some(config),
-                    _ => None,
+                .filter_map(|t| {
+                    if let Transport::I2p(c) = t {
+                        Some(c)
+                    } else {
+                        None
+                    }
                 })
                 .collect::<Vec<_>>();
             if eepsites.len() > 1 && eepsites.iter().any(|config| config.starts_router()) {
@@ -160,14 +196,11 @@ impl Server {
                      same I2pConfig::router",
                 ));
             }
-        }
-        for transport in &self.transports {
-            match transport {
-                #[cfg(feature = "tor")]
-                Transport::Onion(config) => config.validate()?,
-                #[cfg(feature = "i2p")]
-                Transport::I2p(config) => config.validate()?,
-                _ => {}
+            let mut rest = eepsites.as_slice();
+            while let Some((config, later)) = rest.split_first() {
+                config.validate()?;
+                config.validate_beside(later.iter().copied())?;
+                rest = later;
             }
         }
         Ok(())
@@ -272,7 +305,7 @@ impl Startup {
                         &shared.tls_policy,
                         &tls.domains,
                         &endpoint.url(),
-                        super::alpn(endpoint.http3),
+                        super::alpn(),
                     )?;
                     startup.names.extend(tls.domains.iter().cloned());
                     for info in built.store.infos() {
@@ -280,7 +313,7 @@ impl Startup {
                     }
                     #[cfg(feature = "http3")]
                     let quic = super::h3::build_quic_server(
-                        built.config.clone(),
+                        &built.config,
                         addr,
                         shared.limits.max_h3_streams,
                     )

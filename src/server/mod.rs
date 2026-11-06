@@ -33,6 +33,14 @@ use crate::ServerInfo;
 
 /// Read timeout for request heads and bodies, on every transport.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an HTTP/2 or HTTP/3 connection may go without starting a request before it is
+/// closed gracefully. A peer answering keep-alive PINGs otherwise held its permit forever;
+/// HTTP/1.1 is bounded tighter, by [`REQUEST_TIMEOUT`] for its next request head.
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The largest request header block, as RFC 9113 §6.5.2 and RFC 9114 §4.2.2 size it (each
+/// field's name and value plus 32), on HTTP/2 and HTTP/3. HTTP/1.1's read buffer caps it at
+/// 8 KiB.
+pub(crate) const MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
 /// Handshake timeout for TLS connections.
 #[cfg(feature = "tls")]
 pub(crate) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -222,18 +230,16 @@ impl Server {
     }
 }
 
-/// The ALPN list a TLS endpoint offers, in preference order: only protocols this build serves.
+/// The ALPN list a TLS-over-TCP endpoint offers, in preference order: only protocols this
+/// build serves. HTTP/3's QUIC endpoint offers `h3` alone.
 #[cfg(feature = "tls")]
-pub(crate) fn alpn(h3: bool) -> Vec<Vec<u8>> {
-    let mut protocols = Vec::with_capacity(3);
-    if h3 {
-        protocols.push(b"h3".to_vec());
-    }
-    #[cfg(feature = "http2")]
-    protocols.push(b"h2".to_vec());
-    #[cfg(feature = "http1")]
-    protocols.push(b"http/1.1".to_vec());
-    protocols
+pub(crate) fn alpn() -> Vec<Vec<u8>> {
+    vec![
+        #[cfg(feature = "http2")]
+        b"h2".to_vec(),
+        #[cfg(feature = "http1")]
+        b"http/1.1".to_vec(),
+    ]
 }
 
 /// Fails unless the `fips` build's AWS-LC backend is actually running in FIPS mode.

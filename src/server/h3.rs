@@ -8,25 +8,31 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::server::accept::ConnectionLimit;
 use crate::server::conn::{Either, race};
 use crate::server::http::body_time_earned;
 use crate::server::shared::{Origin, Shared};
-use crate::server::{REQUEST_TIMEOUT, RESPONSE_WRITE_TIMEOUT};
+use crate::server::{IDLE_TIMEOUT, MAX_HEADER_LIST_SIZE, REQUEST_TIMEOUT, RESPONSE_WRITE_TIMEOUT};
 use crate::tls::backend::quic;
 
 type RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
 /// Aggressive, to reject slow clients quickly: each handshake holds a connection permit.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// RFC 9114 §8.1.
+const H3_NO_ERROR: VarInt = VarInt::from_u32(0x100);
 
-/// Builds the QUIC endpoint HTTP/3 is served over, from a rustls config and a bind address.
+/// Builds the QUIC endpoint HTTP/3 is served over, from the TCP listener's rustls config and a
+/// bind address.
 pub(crate) fn build_quic_server(
-    config: Arc<rustls::ServerConfig>,
+    tcp: &rustls::ServerConfig,
     addr: SocketAddr,
     max_concurrent_streams: usize,
 ) -> Result<quinn::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
-    let crypto = quic::ServerCrypto::new(config)?;
+    // Same certificates, policy and session cache, but RFC 9001 §8.1: QUIC negotiates `h3` or
+    // nothing, never a TCP protocol.
+    let mut tls = tcp.clone();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quic::ServerCrypto::new(Arc::new(tls))?;
 
     // 1 MB flow-control windows match H/2 settings and saturate LAN pipes.
     let window = VarInt::from_u32(1_048_576);
@@ -88,6 +94,7 @@ async fn send_head_only(stream: &mut RequestStream, response: Response<()>) {
 /// but keeps the endpoint open: the connections still draining live on it.
 pub(crate) async fn serve_h3(shared: Arc<Shared>, endpoint: quinn::Endpoint) {
     let port = endpoint.local_addr().ok().map(|addr| addr.port());
+    let connections = shared.connections.clone();
     loop {
         let incoming = match race(shared.shutdown.requested(), endpoint.accept()).await {
             Either::Left(()) => break,
@@ -96,9 +103,10 @@ pub(crate) async fn serve_h3(shared: Arc<Shared>, endpoint: quinn::Endpoint) {
         let Some(incoming) = incoming else {
             return;
         };
-        let permit = shared.connections.acquire().await;
+        let permit = connections.acquire().await;
         let shared = shared.clone();
-        ConnectionLimit::serve(permit, async move {
+        connections.spawn(async move {
+            let _permit = permit;
             let Ok(connecting) = incoming.accept() else {
                 return;
             };
@@ -119,11 +127,14 @@ impl Shared {
             h3_port: port,
         };
 
+        // h3 defaults to no header limit at all; past this it answers `431`.
+        let mut builder = h3::server::builder();
+        let _ = builder.max_field_section_size(u64::from(MAX_HEADER_LIST_SIZE));
         // Bounded because this holds a connection permit: a peer could otherwise complete the
         // QUIC handshake, keep it alive with PINGs, and never open its HTTP/3 control stream.
         let setup = tokio::time::timeout(
             REQUEST_TIMEOUT,
-            h3::server::Connection::new(h3_quinn::Connection::new(conn)),
+            builder.build(h3_quinn::Connection::new(conn.clone())),
         );
         let Ok(Ok(mut h3_server)) = setup.await else {
             crate::telemetry_debug!("[h3] connection setup failed or timed out");
@@ -131,6 +142,7 @@ impl Shared {
         };
 
         let stream_semaphore = Arc::new(tokio::sync::Semaphore::new(self.limits.max_h3_streams));
+        let streams = u32::try_from(self.limits.max_h3_streams).unwrap_or(u32::MAX);
 
         let mut draining = false;
         loop {
@@ -138,13 +150,19 @@ impl Shared {
             // iteration rather than wait behind the stream semaphore — otherwise a peer holding
             // every stream open would stall the connection's control plane.
             let accepted = if draining {
-                h3_server.accept().await
+                // After our GOAWAY, h3's `accept` only ends once the *client* closes too, which
+                // an idle one never does: the drain is over when our own requests are.
+                match race(stream_semaphore.acquire_many(streams), h3_server.accept()).await {
+                    Either::Left(_) => break,
+                    Either::Right(accepted) => accepted,
+                }
             } else {
-                match race(self.shutdown.requested(), h3_server.accept()).await {
-                    Either::Left(()) => {
+                // A fresh idle timer per pass: each pass is one accepted request.
+                let stop = race(self.shutdown.requested(), tokio::time::sleep(IDLE_TIMEOUT));
+                match race(stop, h3_server.accept()).await {
+                    Either::Left(_) => {
                         draining = true;
-                        // GOAWAY: in-flight streams finish, new ones are refused, and `accept`
-                        // then returns `None`.
+                        // GOAWAY: in-flight streams finish, new ones are refused.
                         if h3_server.shutdown(0).await.is_err() {
                             break;
                         }
@@ -179,8 +197,18 @@ impl Shared {
         }
         // Requests run on their own tasks; hold the connection permit until they finish, or
         // the shutdown drain returns while responses are still being written.
-        let streams = u32::try_from(self.limits.max_h3_streams).unwrap_or(u32::MAX);
         let _ = stream_semaphore.acquire_many(streams).await;
+        // A finished stream may still be unacknowledged, and closing discards it: give the peer
+        // a few round trips to close first.
+        let linger = conn
+            .rtt()
+            .saturating_mul(3)
+            .clamp(Duration::from_millis(100), HANDSHAKE_TIMEOUT);
+        let _ = tokio::time::timeout(linger, async {
+            while let Ok(Some(_refused)) = h3_server.accept().await {}
+        })
+        .await;
+        conn.close(H3_NO_ERROR, b"");
     }
 
     async fn read_h3_body(
@@ -323,13 +351,17 @@ mod tests {
         body.to_vec()
     }
 
+    /// A running `serve_h3`; dropping it requests shutdown.
+    struct H3Server {
+        addr: std::net::SocketAddr,
+        cert_pem: String,
+        trigger: tokio::sync::watch::Sender<bool>,
+        shared: Arc<Shared>,
+    }
+
     /// Serves `app` over HTTP/3 on loopback (OS-assigned port) with a fresh self-signed
-    /// certificate. Returns the bound address and the certificate's PEM for the client.
-    fn start_h3_server(
-        app: Router<()>,
-        limits: Limits,
-        hosts: Option<Vec<String>>,
-    ) -> (std::net::SocketAddr, String) {
+    /// certificate.
+    fn start_h3_server(app: Router<()>, limits: Limits, hosts: Option<Vec<String>>) -> H3Server {
         let tls = crate::tls::Tls::new()
             .domains(["localhost"])
             .self_signed(crate::tls::KeyAlgorithm::EcdsaP256);
@@ -338,7 +370,7 @@ mod tests {
             &crate::tls::TlsPolicy::new(),
             &["localhost".to_string()],
             "https://localhost",
-            vec![b"h3".to_vec()],
+            crate::server::alpn(),
         )
         .expect("build tls");
         let cert_pem = built
@@ -348,7 +380,7 @@ mod tests {
             .map(|info| info.pem.clone())
             .expect("certificate");
         let quic_server = super::build_quic_server(
-            built.config,
+            &built.config,
             ([127, 0, 0, 1], 0).into(),
             limits.max_h3_streams,
         )
@@ -365,12 +397,13 @@ mod tests {
             crate::tls::TlsPolicy::new(),
         ));
         shared.set_hosts(hosts);
-        drop(tokio::spawn(async move {
-            let _trigger = trigger;
-            super::serve_h3(shared, quic_server).await;
-        }));
-
-        (addr, cert_pem)
+        drop(tokio::spawn(super::serve_h3(shared.clone(), quic_server)));
+        H3Server {
+            addr,
+            cert_pem,
+            trigger,
+            shared,
+        }
     }
 
     /// Connects a real HTTP/3 client (over loopback UDP) to `addr`, trusting `cert_pem`. The
@@ -442,9 +475,9 @@ mod tests {
         let app = Router::new()
             .route("/", get(hello))
             .route("/echo", post(echo));
-        let (addr, cert_pem) = start_h3_server(app, Limits::default(), None);
+        let server = start_h3_server(app, Limits::default(), None);
 
-        let (mut send_request, driver_task) = h3_connect(addr, &cert_pem).await;
+        let (mut send_request, driver_task) = h3_connect(server.addr, &server.cert_pem).await;
 
         // GET / — a finished stream with no DATA frames, so `read_h3_body`'s recv loop ends
         // on the first `Ok(None)`.
@@ -514,10 +547,9 @@ mod tests {
     async fn h3_content_length_mismatch_is_rejected_in_both_directions() {
         let app = Router::new().route("/echo", post(echo));
         // Generous body limit, so it's the declared length doing the rejecting, not `413`.
-        let (addr, cert_pem) =
-            start_h3_server(app, Limits::default().max_body_size(1024 * 1024), None);
+        let server = start_h3_server(app, Limits::default().max_body_size(1024 * 1024), None);
 
-        let (mut send_request, driver_task) = h3_connect(addr, &cert_pem).await;
+        let (mut send_request, driver_task) = h3_connect(server.addr, &server.cert_pem).await;
 
         for (declared, actual) in [(1usize, 4096usize), (4096, 16)] {
             let req = hyper::Request::builder()
@@ -553,9 +585,9 @@ mod tests {
     #[tokio::test]
     async fn h3_post_over_max_body_size_is_rejected() {
         let app = Router::new().route("/echo", post(echo));
-        let (addr, cert_pem) = start_h3_server(app, Limits::default().max_body_size(8), None);
+        let server = start_h3_server(app, Limits::default().max_body_size(8), None);
 
-        let (mut send_request, driver_task) = h3_connect(addr, &cert_pem).await;
+        let (mut send_request, driver_task) = h3_connect(server.addr, &server.cert_pem).await;
 
         let payload = vec![b'x'; 64];
         let req = hyper::Request::builder()
@@ -586,8 +618,8 @@ mod tests {
     async fn h3_policy_rejects_before_reading_the_body() {
         let app = Router::new().route("/echo", post(echo));
         let hosts = Some(vec!["example.invalid".to_string()]);
-        let (addr, cert_pem) = start_h3_server(app, Limits::default(), hosts);
-        let (mut send_request, driver_task) = h3_connect(addr, &cert_pem).await;
+        let server = start_h3_server(app, Limits::default(), hosts);
+        let (mut send_request, driver_task) = h3_connect(server.addr, &server.cert_pem).await;
 
         let req = hyper::Request::builder()
             .method("POST")
@@ -606,6 +638,75 @@ mod tests {
                 .expect("answered without waiting for the body")
                 .expect("recv response");
         assert_eq!(response.status(), hyper::StatusCode::MISDIRECTED_REQUEST);
+
+        drop(send_request);
+        driver_task.abort();
+    }
+
+    /// h3 sets no header limit by default; ours is advertised in SETTINGS, so a client that
+    /// has read them refuses an oversized request itself, and one that ignores them gets `431`.
+    #[tokio::test]
+    async fn h3_advertises_the_header_limit() {
+        let server = start_h3_server(
+            Router::new().route("/", get(hello)),
+            Limits::default(),
+            None,
+        );
+        let (mut send_request, driver_task) = h3_connect(server.addr, &server.cert_pem).await;
+        let get = |value: String| {
+            hyper::Request::get("https://localhost/")
+                .header("x-padding", value)
+                .body(())
+                .expect("build GET request")
+        };
+
+        let mut stream = send_request
+            .send_request(get(String::new()))
+            .await
+            .expect("send");
+        stream.finish().await.expect("finish GET");
+        assert_eq!(
+            stream.recv_response().await.expect("response").status(),
+            200
+        );
+
+        let limit = usize::try_from(crate::server::MAX_HEADER_LIST_SIZE).expect("fits");
+        let oversized = "x".repeat(rand::random_range(limit..limit * 2));
+        let refused = send_request.send_request(get(oversized)).await;
+        assert!(
+            matches!(refused, Err(h3::error::StreamError::HeaderTooBig { max_size, .. })
+                if max_size == u64::from(crate::server::MAX_HEADER_LIST_SIZE)),
+            "the server's header limit was not advertised"
+        );
+
+        drop(send_request);
+        driver_task.abort();
+    }
+
+    /// GOAWAY alone ends nothing: h3 keeps accepting until the *client* closes. An idle client
+    /// must not hold the shutdown drain, and its connection permit, open.
+    #[tokio::test]
+    async fn shutdown_closes_an_idle_h3_connection() {
+        let app = Router::new().route("/", get(hello));
+        let server = start_h3_server(app, Limits::default(), None);
+        let (mut send_request, driver_task) = h3_connect(server.addr, &server.cert_pem).await;
+
+        let req = hyper::Request::get("https://localhost/")
+            .body(())
+            .expect("build GET request");
+        let mut stream = send_request.send_request(req).await.expect("send GET");
+        stream.finish().await.expect("finish GET");
+        let response = stream.recv_response().await.expect("recv response");
+        assert_eq!(response.status(), hyper::StatusCode::OK);
+        assert_eq!(recv_all(&mut stream).await, b"hello from h3");
+
+        let _ = server.trigger.send(true);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server.shared.connections.drain(),
+        )
+        .await
+        .expect("an idle HTTP/3 client held the shutdown drain open");
 
         drop(send_request);
         driver_task.abort();

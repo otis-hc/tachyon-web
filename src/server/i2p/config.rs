@@ -85,6 +85,25 @@ impl I2pConfig {
         matches!(self.router, RouterSource::Own(_))
     }
 
+    /// Refuses an eepsite `others` already publish: the same keys on the same router.
+    pub(crate) fn validate_beside<'a>(
+        &self,
+        others: impl IntoIterator<Item = &'a Self>,
+    ) -> Result<(), Error> {
+        let same = |other: &Self| {
+            self.nickname == other.nickname
+                && matches!((&self.router, &other.router),
+                    (RouterSource::Shared(a), RouterSource::Shared(b)) if Arc::ptr_eq(a, b))
+        };
+        if others.into_iter().any(same) {
+            return Err(Error::config(format!(
+                "two eepsites are named {:?} on the same I2P router",
+                self.nickname
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Error> {
         validate_nickname(&self.nickname)?;
         #[cfg(feature = "tls")]

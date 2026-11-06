@@ -1,7 +1,8 @@
 //! The connection-concurrency limit shared by every transport.
 //!
-//! The permit is moved into the connection task and released when that task ends, so no
-//! transport has to release it by hand on each of its exit paths.
+//! A permit is moved into the stream it admits and released when that stream is dropped, so no
+//! transport has to release it by hand on each of its exit paths — and a stream hyper upgrades
+//! and hands to the app (a WebSocket) keeps counting after its HTTP connection has ended.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -37,6 +38,9 @@ pub(crate) struct ConnectionLimit {
     pool: Arc<Semaphore>,
     size: usize,
     share: Option<Arc<Semaphore>>,
+    /// One per connection task: what the shutdown drain waits for. Upgraded streams outlive
+    /// their task and are the app's to close, as with `axum::serve`.
+    tasks: Arc<Semaphore>,
 }
 
 /// The permits one connection holds for its lifetime.
@@ -53,13 +57,14 @@ impl ConnectionLimit {
             pool: Arc::new(Semaphore::new(max_conns)),
             size: max_conns,
             share: None,
+            tasks: Arc::new(Semaphore::new(max_conns)),
         }
     }
 
-    /// Waits until every connection has ended, by holding the whole pool.
+    /// Waits until every connection task has ended.
     pub(crate) async fn drain(&self) {
         let permits = u32::try_from(self.size).unwrap_or(u32::MAX);
-        let _ = self.pool.acquire_many(permits).await;
+        let _ = self.tasks.acquire_many(permits).await;
     }
 
     /// The same pool, additionally capped at `permits` connections for the one transport that
@@ -67,9 +72,8 @@ impl ConnectionLimit {
     #[cfg(feature = "tls")]
     pub(crate) fn with_share(&self, permits: usize) -> Self {
         Self {
-            pool: Arc::clone(&self.pool),
-            size: self.size,
             share: Some(Arc::new(Semaphore::new(permits))),
+            ..self.clone()
         }
     }
 
@@ -89,11 +93,16 @@ impl ConnectionLimit {
         }
     }
 
-    /// Serves one connection on its own task, holding `permit` until it finishes.
-    pub(crate) fn serve(permit: ConnectionPermit, conn: impl Future<Output = ()> + Send + 'static) {
+    /// Serves one connection on its own task, which the shutdown drain waits for. `conn` owns
+    /// the connection's [`ConnectionPermit`], and should hand it to its stream.
+    pub(crate) fn spawn(&self, conn: impl Future<Output = ()> + Send + 'static) {
+        // Fails only once the drain holds every task permit: the connection is dropped then.
+        let Ok(task) = Arc::clone(&self.tasks).try_acquire_owned() else {
+            return;
+        };
         drop(tokio::spawn(async move {
             conn.await;
-            drop(permit);
+            drop(task);
         }));
     }
 }

@@ -12,23 +12,32 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Sleep;
 
 use crate::server::RESPONSE_WRITE_TIMEOUT;
+use crate::server::accept::ConnectionPermit;
 
 pin_project_lite::pin_project! {
     /// Fails a write, flush or shutdown that makes no progress for [`RESPONSE_WRITE_TIMEOUT`].
     ///
     /// The timer is armed on the first `Pending` and cleared by any progress, so a draining
     /// client never trips it and an idle keep-alive connection never allocates one.
+    ///
+    /// Also owns the connection's permit, being the lowest layer of every stream: a stream hyper
+    /// upgrades and hands to the app keeps it until the app drops the stream.
     #[derive(Debug)]
     pub(super) struct WriteDeadline<IO> {
         #[pin]
         inner: IO,
         stall: Option<Pin<Box<Sleep>>>,
+        _permit: ConnectionPermit,
     }
 }
 
 impl<IO> WriteDeadline<IO> {
-    pub(super) const fn new(inner: IO) -> Self {
-        Self { inner, stall: None }
+    pub(super) const fn new(inner: IO, permit: ConnectionPermit) -> Self {
+        Self {
+            inner,
+            stall: None,
+            _permit: permit,
+        }
     }
 }
 
@@ -104,6 +113,7 @@ impl<IO: AsyncWrite> AsyncWrite for WriteDeadline<IO> {
 mod tests {
     use super::WriteDeadline;
     use crate::server::RESPONSE_WRITE_TIMEOUT;
+    use crate::server::accept::ConnectionLimit;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -112,7 +122,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_write_fails_only_after_the_peer_stops_reading() {
         let (mut peer, io) = tokio::io::duplex(64);
-        let mut io = WriteDeadline::new(io);
+        let mut io = WriteDeadline::new(io, ConnectionLimit::new(1).acquire().await);
 
         // Blocked for most of three deadlines, but never a whole one without progress.
         let slow_reader = async {

@@ -5,7 +5,6 @@ use std::sync::Arc;
 use super::I2pConfig;
 use super::I2pRouter;
 use super::config::RouterSource;
-use crate::server::accept::ConnectionLimit;
 use crate::server::anonymous::serve_stream;
 use crate::server::conn::{Either, race};
 use crate::server::shared::Shared;
@@ -42,6 +41,7 @@ pub(crate) async fn serve(shared: Arc<Shared>, config: I2pConfig) -> Result<(), 
         reachability: Reachability::Unconfirmed,
     });
 
+    let connections = shared.connections.clone();
     loop {
         let accepted = match race(shared.shutdown.requested(), service.accept()).await {
             Either::Left(()) => break,
@@ -49,11 +49,11 @@ pub(crate) async fn serve(shared: Arc<Shared>, config: I2pConfig) -> Result<(), 
         };
         // `accept` only fails once the router has shut down, for good.
         let stream = accepted.map_err(Error::transport)?;
-        let permit = shared.connections.acquire().await;
+        let permit = connections.acquire().await;
         let shared = shared.clone();
         let acceptor = acceptor.clone();
-        ConnectionLimit::serve(permit, async move {
-            if let Err(e) = serve_stream(shared, stream, acceptor).await {
+        connections.spawn(async move {
+            if let Err(e) = serve_stream(shared, stream, permit, acceptor).await {
                 crate::telemetry_debug!("[i2p] connection error: {e}");
             }
         });

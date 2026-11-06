@@ -842,7 +842,7 @@ mod tests {
             .domains([domain.clone()])
             .store(dir.path().join("tls"))
             .acme(Acme::lets_encrypt_staging().challenge(AcmeChallenge::TlsAlpn01));
-        let alpn = crate::server::alpn(false);
+        let alpn = crate::server::alpn();
         let built = crate::tls::certs::build(
             &tls,
             &TlsPolicy::new(),

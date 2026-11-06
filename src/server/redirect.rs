@@ -37,11 +37,11 @@ pub(crate) async fn serve_redirect(
         else {
             return;
         };
-        let permit = limit.acquire().await;
+        let io = WriteDeadline::new(stream, limit.acquire().await);
         let shared = shared.clone();
         let hosts = hosts.clone();
         let port_suffix = port_suffix.clone();
-        ConnectionLimit::serve(permit, async move {
+        limit.spawn(async move {
             let origin = Origin::plain(Some(peer));
             let handler = shared.clone();
             let service = service_fn(move |req: Request<hyper::body::Incoming>| {
@@ -50,7 +50,6 @@ pub(crate) async fn serve_redirect(
                 async move { Ok::<_, std::io::Error>(response) }
             });
             // HTTP/1.1 only: all ACME validators and redirect-following clients speak here.
-            let io = WriteDeadline::new(stream);
             let _ = serve_connection(io, service, false, &shared.shutdown).await;
         });
     }

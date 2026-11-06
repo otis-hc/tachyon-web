@@ -120,6 +120,29 @@ impl OnionConfig {
         self
     }
 
+    /// Refuses a service `others` already launch: arti runs a nickname once per state, and
+    /// would fail the second only after bootstrapping.
+    pub(crate) fn validate_beside<'a>(
+        &self,
+        others: impl IntoIterator<Item = &'a Self>,
+    ) -> Result<(), Error> {
+        let same = |other: &Self| {
+            self.nickname == other.nickname
+                && match (&self.client, &other.client) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => self.state_dir == other.state_dir,
+                    _ => false,
+                }
+        };
+        if others.into_iter().any(same) {
+            return Err(Error::config(format!(
+                "two onion services are named {:?} on the same Tor state",
+                self.nickname
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Error> {
         let _ = parse_nickname(&self.nickname)?;
         if self.client.is_some()

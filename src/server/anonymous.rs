@@ -6,6 +6,7 @@ use std::sync::Arc;
 use hyper::service::service_fn;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::server::accept::ConnectionPermit;
 use crate::server::conn::serve_connection;
 use crate::server::http::hyper_handler;
 use crate::server::shared::{Origin, Shared};
@@ -38,7 +39,7 @@ pub(crate) fn acceptor(
         &shared.tls_policy,
         &names,
         &format!("https://{host}"),
-        crate::server::alpn(false),
+        crate::server::alpn(),
     )?;
     if matches!(
         shared.security.host_rule(),
@@ -55,16 +56,17 @@ pub(crate) fn acceptor(
     Ok(Some(Acceptor::from(built.config)))
 }
 
-/// Serves HTTP on one stream, behind TLS when `acceptor` is set.
+/// Serves HTTP on one stream, admitted by `permit`, behind TLS when `acceptor` is set.
 pub(crate) async fn serve_stream<IO>(
     shared: Arc<Shared>,
     stream: IO,
+    permit: ConnectionPermit,
     acceptor: Option<Acceptor>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let stream = WriteDeadline::new(stream);
+    let stream = WriteDeadline::new(stream, permit);
     let handler = shared.clone();
     match acceptor {
         None => {
@@ -130,7 +132,9 @@ mod tests {
         let trust_all = ["0.0.0.0/0", "::/0"].map(|cidr| cidr.parse().expect("valid CIDR"));
         let (shared, _trigger) = shared(router, SecurityPolicy::new().trusted_proxies(trust_all));
         let (mut client, server) = tokio::io::duplex(8 * 1024);
-        let connection = tokio::spawn(serve_stream(Arc::new(shared), server, None));
+        let shared = Arc::new(shared);
+        let permit = shared.connections.acquire();
+        let connection = tokio::spawn(serve_stream(shared.clone(), server, permit.await, None));
 
         let forwarded = std::net::Ipv4Addr::from(rand::random::<u32>());
         let request = format!(
