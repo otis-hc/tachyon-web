@@ -254,6 +254,8 @@ pub(crate) async fn serve_tls(
                 peer: Some(peer),
                 secure: true,
                 h3_port,
+                #[cfg(feature = "ja4")]
+                ja4: tls.get_ref().0.ja4(),
             };
             let handler = shared.clone();
             let svc = service_fn(move |req| hyper_handler(handler.clone(), req, origin));
@@ -263,6 +265,13 @@ pub(crate) async fn serve_tls(
         });
     }
 }
+
+/// A served TLS stream. Under `ja4`, it reads through a [`Tap`](crate::tls::ja4::Tap) that
+/// fingerprints the `ClientHello`.
+#[cfg(feature = "ja4")]
+pub(crate) type TlsStream<IO> = tokio_rustls::server::TlsStream<crate::tls::ja4::Tap<IO>>;
+#[cfg(all(feature = "tls", not(feature = "ja4")))]
+pub(crate) type TlsStream<IO> = tokio_rustls::server::TlsStream<IO>;
 
 /// A TLS handshake bounded in concurrency and time: excess handshakes are shed before any
 /// asymmetric crypto runs, and a stalled one gives its connection permit back. Shared by every
@@ -274,7 +283,7 @@ pub(crate) async fn tls_handshake<IO>(
     acceptor: &TlsAcceptor,
     io: IO,
     timeout: std::time::Duration,
-) -> Option<tokio_rustls::server::TlsStream<IO>>
+) -> Option<TlsStream<IO>>
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -285,6 +294,8 @@ where
         crate::telemetry_debug!("[tls] handshake shed at concurrency limit");
         return None;
     };
+    #[cfg(feature = "ja4")]
+    let io = crate::tls::ja4::Tap::new(io);
     match tokio::time::timeout(timeout, acceptor.accept(io)).await {
         Ok(Ok(stream)) => Some(stream),
         Ok(Err(e)) => {
@@ -303,11 +314,12 @@ where
 /// Every entry point that hands a body to user code must go through here. Without it a peer
 /// can send complete headers declaring a body and then dribble it forever, pinning a
 /// connection permit for as long as it likes.
-fn body_with_deadline(
-    incoming: hyper::body::Incoming,
-    max_body_size: usize,
-) -> (Body, Option<Arc<AtomicU8>>) {
-    if HyperBody::is_end_stream(&incoming) {
+fn body_with_deadline<B>(incoming: B, max_body_size: usize) -> (Body, Option<Arc<AtomicU8>>)
+where
+    B: HyperBody<Data = Bytes> + Send + 'static,
+    B::Error: Into<axum::BoxError>,
+{
+    if incoming.is_end_stream() {
         (Body::empty(), None)
     } else {
         let status = Arc::new(AtomicU8::new(BODY_ACTIVE));
@@ -318,11 +330,17 @@ fn body_with_deadline(
     }
 }
 
-pub(crate) async fn hyper_handler(
+/// One request on any transport: the body limit and deadline, the security policy, then the
+/// app. HTTP/3 comes through here too, with its body streamed off the QUIC stream.
+pub(crate) async fn hyper_handler<B>(
     state: Arc<Shared>,
-    req: Request<hyper::body::Incoming>,
+    req: Request<B>,
     origin: Origin,
-) -> Result<Response<Body>, std::io::Error> {
+) -> Result<Response<Body>, std::io::Error>
+where
+    B: HyperBody<Data = Bytes> + Send + 'static,
+    B::Error: Into<axum::BoxError>,
+{
     let (parts, incoming_body) = req.into_parts();
     let is_http1 = matches!(
         parts.version,

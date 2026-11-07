@@ -23,6 +23,8 @@ pub(crate) struct Origin {
     pub(crate) secure: bool,
     /// The UDP port HTTP/3 is served on beside this TLS listener, advertised via `Alt-Svc`.
     pub(crate) h3_port: Option<u16>,
+    #[cfg(feature = "ja4")]
+    pub(crate) ja4: Option<crate::tls::Ja4>,
 }
 
 impl Origin {
@@ -31,15 +33,8 @@ impl Origin {
             peer,
             secure: false,
             h3_port: None,
-        }
-    }
-
-    #[cfg(all(feature = "tls", any(feature = "tor", feature = "i2p")))]
-    pub(crate) const fn tls(peer: Option<SocketAddr>) -> Self {
-        Self {
-            peer,
-            secure: true,
-            h3_port: None,
+            #[cfg(feature = "ja4")]
+            ja4: None,
         }
     }
 }
@@ -125,10 +120,7 @@ impl Shared {
     }
 
     /// The security policy's verdict on a request's head, finalized and ready to send.
-    ///
-    /// Split from [`route`](Self::route) so HTTP/3, which buffers bodies, can refuse a request
-    /// before reading one.
-    pub(crate) fn reject(&self, req: &mut Request<Body>, origin: Origin) -> Option<Response<Body>> {
+    fn reject(&self, req: &mut Request<Body>, origin: Origin) -> Option<Response<Body>> {
         let hosts = self.hosts();
         let mut response =
             self.security
@@ -138,7 +130,7 @@ impl Shared {
     }
 
     /// Routes a request that [`reject`](Self::reject) already let through.
-    pub(crate) async fn route(&self, mut req: Request<Body>, origin: Origin) -> Response<Body> {
+    async fn route(&self, mut req: Request<Body>, origin: Origin) -> Response<Body> {
         let Ok(_permit) = self.requests.clone().try_acquire_owned() else {
             let mut response = security::empty_response(hyper::StatusCode::SERVICE_UNAVAILABLE);
             self.finalize(&mut response, origin);
@@ -149,6 +141,10 @@ impl Shared {
             origin.peer.unwrap_or(NO_PEER_ADDR),
         ));
         let _ = extensions.insert(self.info.clone());
+        #[cfg(feature = "ja4")]
+        if let Some(ja4) = origin.ja4 {
+            let _ = extensions.insert(ja4);
+        }
         match self.router.clone().oneshot(req).await {
             Ok(mut response) => {
                 self.finalize(&mut response, origin);

@@ -34,6 +34,15 @@ pub(crate) fn initial_suite() -> Option<Suite> {
         .quic_suite()
 }
 
+/// The JA4 fingerprint of `conn`'s `ClientHello`.
+#[cfg(feature = "ja4")]
+pub(crate) fn ja4(conn: &quinn::Connection) -> Option<crate::tls::Ja4> {
+    conn.handshake_data()?
+        .downcast::<session::HandshakeData>()
+        .ok()?
+        .ja4
+}
+
 /// The server half of QUIC's handshake, for `quinn::ServerConfig::new`.
 pub(crate) struct ServerCrypto {
     tls: Arc<rustls::ServerConfig>,

@@ -312,3 +312,45 @@ async fn https_responses_advertise_http3() {
     );
     task.abort();
 }
+
+/// Every request carries its connection's JA4: HTTPS ones the `ClientHello`'s, plaintext ones none.
+#[cfg(feature = "ja4")]
+#[tokio::test]
+async fn requests_carry_their_connections_ja4() {
+    use tachyon_web::tls::Ja4;
+
+    let https = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let https_addr = https.local_addr().unwrap();
+    let http = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let http_addr = http.local_addr().unwrap();
+    let app = Router::new().route(
+        "/",
+        get(|ja4: Option<Ja4>| async move { ja4.map(|ja4| ja4.to_string()).unwrap_or_default() }),
+    );
+    let tls = Tls::new()
+        .domains(["127.0.0.1"])
+        .self_signed(KeyAlgorithm::EcdsaP256);
+    let (_, task) = start(Server::new(app).https(https, tls).http(http)).await;
+
+    let client = tls_client();
+    let get = |url: String| {
+        let client = client.clone();
+        async move {
+            client
+                .get(url)
+                .send()
+                .await
+                .expect("request")
+                .text()
+                .await
+                .expect("body")
+        }
+    };
+    let ja4 = get(format!("https://{https_addr}/")).await;
+    // TCP, TLS 1.3, no SNI for an IP literal, ALPN `h2` first.
+    assert!(ja4.starts_with("t13i"), "{ja4}");
+    assert_eq!(ja4.get(8..11), Some("h2_"), "{ja4}");
+    assert_eq!(ja4.len(), 36, "{ja4}");
+    assert_eq!(get(format!("http://{http_addr}/")).await, "");
+    task.abort();
+}

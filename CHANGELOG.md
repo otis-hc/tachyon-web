@@ -12,6 +12,11 @@ compatible. While the crate is `0.0.x`, every release may break.
 
 ### Added
 
+- `ja4` feature: the JA4 TLS client fingerprint of every connection, as `tls::Ja4`, in each
+  request's extensions and as an extractor (`Ja4`, or `Option<Ja4>`). Taken from the
+  `ClientHello` on HTTPS, HTTP/3 (`q` prefix) and TLS over Tor and I2P, and computed by the
+  [`ja4`](https://crates.io/crates/ja4) crate on the build's crypto provider; plaintext
+  connections have none.
 - ACME renewal information (ARI, RFC 9773): renewal happens at a random instant in the CA's
   suggested window, re-polled as its `Retry-After` asks, and renewal orders name the certificate
   they replace, which exempts them from Let's Encrypt's rate limits. Without ARI, renewal falls
@@ -106,6 +111,12 @@ compatible. While the crate is `0.0.x`, every release may break.
   connection. A failed validation is reported with the CA's reason for each identifier.
 - `tokio`'s `macros` feature is no longer enabled, so the default build compiles no
   `syn`/`tokio-macros`.
+- HTTP/3 request errors are answered as on HTTP/1.1 and HTTP/2, now that bodies stream: a
+  body read too slowly, or one disagreeing with its `Content-Length`, fails the handler's body
+  extractor (`400`), instead of `408`/`400` before the handler ran. A body the handler leaves
+  unread is stopped with `H3_NO_ERROR` (RFC 9114 §4.1), not quinn's code 0.
+- Untrusted forwarding headers are stripped in one pass over the request's own headers instead
+  of 26 map lookups, cutting the security policy's per-request cost from ~1.1 µs to ~0.27 µs.
 
 ### Removed
 
@@ -143,6 +154,9 @@ compatible. While the crate is `0.0.x`, every release may break.
   each other's TLS-ALPN-01 challenge. Two such endpoints with different `Acme` settings are a
   configuration error. `ServerInfo::certificates` lists a shared certificate once, naming
   every endpoint serving it.
+- An HTTP/1.1 or HTTP/2 connection is idle only with no request in flight, as an HTTP/3 one
+  already was. A download or event stream outliving the one-minute idle timeout drew a `GOAWAY`
+  (or a close after the response), costing the client a new connection for its next request.
 
 ### Security
 
@@ -169,6 +183,13 @@ compatible. While the crate is `0.0.x`, every release may break.
 - Beside a clearnet transport, Tor and I2P peers hold at most `Limits::anonymous_share` of the
   connections and TLS handshakes. They share the server's budgets and can be neither told apart
   nor blocked, so ~70 stalled onion TLS handshakes a second shed every clearnet HTTPS one.
+- HTTP/3 request bodies stream to the handler, as on HTTP/1.1 and HTTP/2, instead of being
+  buffered whole before routing. Any route, even one ignoring the body, let a peer make the
+  server hold `max_h3_streams × max_body_size` per connection (64 MiB at the defaults) for as
+  long as the body deadline allowed; QUIC flow control now bounds it to about 1 MiB.
+- An HTTP/3 request is cancelled when its connection closes, as hyper cancels one on HTTP/1.1
+  and HTTP/2. A handler still waiting, such as a long poll, held its connection permit (and the
+  shutdown drain) after the client had gone, until it next produced something.
 
 ## [0.0.3] - 2026-09-28
 

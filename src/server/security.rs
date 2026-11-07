@@ -6,34 +6,42 @@ use std::sync::Arc;
 use axum::body::Body;
 use hyper::{Request, Response, StatusCode};
 
-const FORWARDED_HEADERS: [&str; 26] = [
-    "forwarded",
-    "cf-connecting-ip",
-    "client-ip",
-    "cloudfront-viewer-address",
-    "do-connecting-ip",
-    "fastly-client-ip",
-    "fly-client-ip",
-    "proxy-client-ip",
-    "true-client-ip",
-    "wl-proxy-client-ip",
-    "x-client-ip",
-    "x-cluster-client-ip",
-    "x-envoy-external-address",
-    "x-real-ip",
-    "x-forwarded-client-cert",
-    "x-forwarded-for",
-    "x-forwarded-host",
-    "x-forwarded-port",
-    "x-forwarded-prefix",
-    "x-forwarded-proto",
-    "x-forwarded-server",
-    "x-original-forwarded-for",
-    "x-original-host",
-    "x-original-proto",
-    "x-original-url",
-    "x-rewrite-url",
-];
+/// A header a proxy sets to describe the client, which only a trusted proxy may supply.
+///
+/// Matched against the request's own names, so the common request, carrying none, costs one
+/// pass over its headers rather than a map lookup for each of these.
+fn is_forwarding_header(name: &hyper::header::HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "forwarded"
+            | "cf-connecting-ip"
+            | "client-ip"
+            | "cloudfront-viewer-address"
+            | "do-connecting-ip"
+            | "fastly-client-ip"
+            | "fly-client-ip"
+            | "proxy-client-ip"
+            | "true-client-ip"
+            | "wl-proxy-client-ip"
+            | "x-client-ip"
+            | "x-cluster-client-ip"
+            | "x-envoy-external-address"
+            | "x-real-ip"
+            | "x-forwarded-client-cert"
+            | "x-forwarded-for"
+            | "x-forwarded-host"
+            | "x-forwarded-port"
+            | "x-forwarded-prefix"
+            | "x-forwarded-proto"
+            | "x-forwarded-server"
+            | "x-original-forwarded-for"
+            | "x-original-host"
+            | "x-original-proto"
+            | "x-original-url"
+            | "x-rewrite-url"
+    )
+}
+
 const STRIP_UNTRUSTED_FORWARDING: u8 = 1;
 const REJECT_CONNECT: u8 = 2;
 const ALLOW_H2C: u8 = 4;
@@ -286,8 +294,14 @@ impl SecurityPolicy {
                 .any(|network| network.contains(peer.ip()))
         });
         if self.flags & STRIP_UNTRUSTED_FORWARDING != 0 && !trusted {
-            for header in FORWARDED_HEADERS {
-                req.headers_mut().remove(header);
+            let spoofed: Vec<_> = req
+                .headers()
+                .keys()
+                .filter(|name| is_forwarding_header(name))
+                .cloned()
+                .collect();
+            for name in spoofed {
+                req.headers_mut().remove(name);
             }
         }
         None

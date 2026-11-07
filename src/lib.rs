@@ -73,6 +73,7 @@
 //! | `acme` | | in-process ACME (Let's Encrypt, or any RFC 8555 CA) issuance and renewal |
 //! | `tor` | | Tor v3 onion services via `arti-client` |
 //! | `i2p` | | I2P eepsites via the embedded pure-Rust `tachyon-i2p` router. Needs a provider |
+//! | `ja4` | | the JA4 fingerprint of every TLS connection's `ClientHello`, on each of its requests (`tls::Ja4`) |
 //!
 //! Each provider enables `tls`, and `tls` (and `i2p`) needs exactly one: the build's crypto,
 //! and so its compliance profile, is one library end to end; `http3` runs `quinn` on it too.

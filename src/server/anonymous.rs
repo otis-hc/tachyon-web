@@ -125,7 +125,14 @@ where
             else {
                 return Ok(());
             };
-            let svc = service_fn(move |req| hyper_handler(handler.clone(), req, Origin::tls(None)));
+            let origin = Origin {
+                peer: None,
+                secure: true,
+                h3_port: None,
+                #[cfg(feature = "ja4")]
+                ja4: tls.get_ref().0.ja4(),
+            };
+            let svc = service_fn(move |req| hyper_handler(handler.clone(), req, origin));
             serve_connection(tls, svc, true, &shared.shutdown).await
         }
         #[cfg(not(feature = "tls"))]

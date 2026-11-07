@@ -204,6 +204,7 @@ Axum's own features (`json`, `ws`, `macros`, …) belong on your `axum` dependen
 | `acme` | | in-process ACME (Let's Encrypt, or any RFC 8555 CA) issuance and ARI-driven renewal, for DNS names and IP addresses |
 | `tor` | | Tor v3 onion services via `arti-client` |
 | `i2p` | | I2P eepsites via the embedded pure-Rust `tachyon-i2p` router. Needs a provider — see [Tor and I2P](#tor-and-i2p) |
+| `ja4` | | the JA4 fingerprint of every TLS connection's `ClientHello`, on each of its requests (`tls::Ja4`) |
 
 At least one of `http1`/`http2` must stay enabled; disabling both is a `compile_error!`.
 

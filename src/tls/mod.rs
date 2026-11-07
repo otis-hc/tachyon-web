@@ -41,6 +41,8 @@ pub(crate) mod acme;
 pub(crate) mod backend;
 pub(crate) mod certs;
 pub(crate) mod der;
+#[cfg(feature = "ja4")]
+pub(crate) mod ja4;
 mod policy;
 mod store;
 mod x509;
@@ -48,6 +50,8 @@ mod x509;
 #[cfg(feature = "acme")]
 pub use acme::{Acme, AcmeChallenge, AcmeKey, AcmeProfile, RenewalStatus};
 pub use certs::{CertificateInfo, Issuer};
+#[cfg(feature = "ja4")]
+pub use ja4::Ja4;
 pub use policy::{Cipher, KeyExchange, TlsPolicy};
 
 use std::path::PathBuf;

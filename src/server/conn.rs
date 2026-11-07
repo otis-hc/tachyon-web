@@ -8,6 +8,8 @@ use crate::server::tuning::tune_http2;
 use axum::body::Body;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 
@@ -59,12 +61,73 @@ pub(crate) async fn when<F: Future>(enabled: bool, future: F) -> F::Output {
     }
 }
 
-/// Returns once `activity` has gone [`IDLE_TIMEOUT`] without a notification.
-async fn idle(activity: &Notify) {
-    while tokio::time::timeout(IDLE_TIMEOUT, activity.notified())
-        .await
-        .is_ok()
-    {}
+/// One connection's requests in flight, response bodies included, signalled at every start
+/// and end.
+#[derive(Debug, Default)]
+struct Activity {
+    in_flight: AtomicUsize,
+    changed: Notify,
+}
+
+/// Counts one request in flight until dropped, along with its response body.
+struct InFlight(Arc<Activity>);
+
+impl InFlight {
+    fn new(activity: &Arc<Activity>) -> Self {
+        activity.in_flight.fetch_add(1, Ordering::Relaxed);
+        activity.changed.notify_one();
+        Self(activity.clone())
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.0.changed.notify_one();
+    }
+}
+
+pin_project_lite::pin_project! {
+    /// A response body that keeps its request [`InFlight`] while it streams.
+    struct Tracked {
+        #[pin]
+        body: Body,
+        _in_flight: InFlight,
+    }
+}
+
+impl hyper::body::Body for Tracked {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        self.project().body.poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// Returns once the connection has had no request in flight for [`IDLE_TIMEOUT`]. A long
+/// download or event stream is not idle: a `GOAWAY` beside it only costs the client a new
+/// connection.
+async fn idle(activity: &Activity) {
+    loop {
+        let quiet = tokio::time::timeout(IDLE_TIMEOUT, activity.changed.notified())
+            .await
+            .is_err();
+        if quiet && activity.in_flight.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+    }
 }
 
 /// Drives a hyper connection future, switching it to graceful shutdown when `stop` fires.
@@ -111,7 +174,7 @@ where
     let io = TokioIo::new(io);
     // Bounds what no protocol timer covers: HTTP/2 between requests, and the protocol sniff
     // before the first one, during which a silent peer held its permit forever.
-    let activity = std::sync::Arc::new(Notify::new());
+    let activity = Arc::new(Activity::default());
     let stop = {
         let activity = activity.clone();
         async move {
@@ -119,8 +182,17 @@ where
         }
     };
     let svc = hyper::service::service_fn(move |req| {
-        activity.notify_one();
-        svc.call(req)
+        let in_flight = InFlight::new(&activity);
+        let response = svc.call(req);
+        async move {
+            let response = response.await?;
+            Ok::<_, std::io::Error>(response.map(|body| {
+                Body::new(Tracked {
+                    body,
+                    _in_flight: in_flight,
+                })
+            }))
+        }
     });
 
     // Exactly one of these three runs; `lib.rs` refuses a build with neither feature.
@@ -279,13 +351,27 @@ mod tests {
     }
 
     /// A peer that answers keep-alive PINGs but starts no request is still idle: HTTP/2 has no
-    /// header timeout to end it, so without an idle bound it held its permit forever.
+    /// header timeout to end it, so without an idle bound it held its permit forever. A
+    /// response still streaming is not idle, however long it runs.
     #[cfg(feature = "http2")]
     #[tokio::test(start_paused = true)]
-    async fn an_idle_http2_connection_is_closed() {
+    async fn an_http2_connection_is_idle_only_with_no_response_in_flight() {
+        type Chunk = Result<hyper::body::Frame<bytes::Bytes>, std::io::Error>;
+
         let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-        let svc = service_fn(|_req: Request<hyper::body::Incoming>| async {
-            Ok::<_, std::io::Error>(Response::new(Body::empty()))
+        let (chunks, rx) = tokio::sync::mpsc::channel::<Chunk>(1);
+        let streaming = std::sync::Mutex::new(Some(rx));
+        let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+            let body = streaming
+                .lock()
+                .unwrap()
+                .take()
+                .map_or_else(Body::empty, |rx| {
+                    Body::new(http_body_util::StreamBody::new(
+                        tokio_stream::wrappers::ReceiverStream::new(rx),
+                    ))
+                });
+            async move { Ok::<_, std::io::Error>(Response::new(body)) }
         });
         let (_trigger, shutdown) = Shutdown::new();
         let server =
@@ -298,12 +384,24 @@ mod tests {
         .await
         .expect("h2 handshake");
         drop(tokio::spawn(connection));
-        let request = Request::get("http://localhost/")
-            .body(http_body_util::Empty::<bytes::Bytes>::new())
-            .expect("request");
-        let response = sender.send_request(request).await.expect("response");
+        let get = || {
+            Request::get("http://localhost/")
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .expect("request")
+        };
+
+        let _streaming = sender
+            .send_request(get())
+            .await
+            .expect("streaming response");
+        tokio::time::sleep(crate::server::IDLE_TIMEOUT.saturating_mul(2)).await;
+        let response = sender
+            .send_request(get())
+            .await
+            .expect("a streaming response let its connection go idle");
         assert_eq!(response.status(), hyper::StatusCode::OK);
 
+        drop(chunks);
         let bound = crate::server::IDLE_TIMEOUT.saturating_mul(4);
         // The client hangs up once GOAWAY leaves it nothing to wait for, so how it ended varies.
         let _ended = tokio::time::timeout(bound, server)

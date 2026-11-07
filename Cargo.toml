@@ -58,8 +58,11 @@ tor-config = { version = "0.48", default-features = false, optional = true }
 safelog = { version = "0.10", default-features = false, optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 
+# JA4 fingerprints, hashed by the build's provider (see the `ja4` feature).
+ja4 = { version = "0.3", default-features = false, optional = true }
+
 # Optional native .i2p eepsite support.
-tachyon-i2p = { version = "0.1", optional = true, default-features = false }
+tachyon-i2p = { version = "0.2", optional = true, default-features = false }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["tokio", "json", "query", "ws"] }
@@ -89,10 +92,10 @@ http3 = ["tls", "dep:quinn", "dep:quinn-proto", "dep:h3", "dep:h3-quinn"]
 tracing = ["dep:tracing", "tachyon-i2p?/tracing"]
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:webpki"]
 # Crypto providers: `tls` needs exactly one. `fips` is `aws-lc-rs` in FIPS mode.
-aws-lc-rs = ["tls", "dep:aws-lc-rs", "rustls?/aws_lc_rs", "tachyon-i2p?/aws-lc-rs"]
-fips = ["aws-lc-rs", "aws-lc-rs?/fips", "rustls?/fips", "tachyon-i2p?/fips"]
-ring = ["tls", "dep:ring", "rustls?/ring", "tachyon-i2p?/glomar"]
-glomar = ["tls", "dep:glomar", "dep:glomar-rustls", "tachyon-i2p?/glomar"]
+aws-lc-rs = ["tls", "dep:aws-lc-rs", "rustls?/aws_lc_rs", "tachyon-i2p?/aws-lc-rs", "ja4?/aws-lc-rs"]
+fips = ["aws-lc-rs", "aws-lc-rs?/fips", "rustls?/fips", "tachyon-i2p?/fips", "ja4?/fips"]
+ring = ["tls", "dep:ring", "rustls?/ring", "tachyon-i2p?/glomar", "ja4?/ring"]
+glomar = ["tls", "dep:glomar", "dep:glomar-rustls", "tachyon-i2p?/glomar", "ja4?/glomar"]
 tls12-legacy = ["tls", "rustls?/tls12", "tokio-rustls?/tls12"]
 acme = ["tls", "dep:serde_json", "dep:webpki-roots", "hyper/client", "hyper/http1"]
 tor = [
@@ -100,6 +103,8 @@ tor = [
     "dep:futures-util", "dep:safelog", "dep:tor-rtcompat", "dep:tor-guardmgr", "dep:tor-config",
 ]
 i2p = ["dep:tachyon-i2p"]
+# JA4 TLS client fingerprints on every request.
+ja4 = ["tls", "dep:ja4"]
 
 [lints.rust]
 warnings = "deny"
@@ -158,5 +163,5 @@ required-features = ["tor", "i2p", "tls"]
 
 [package.metadata.docs.rs]
 # The providers are mutually exclusive, so `--all-features` cannot build.
-features = ["http1", "http2", "tracing", "aws-lc-rs", "tls12-legacy", "http3", "acme", "tor", "i2p"]
+features = ["http1", "http2", "tracing", "aws-lc-rs", "tls12-legacy", "http3", "acme", "tor", "i2p", "ja4"]
 rustdoc-args = ["--cfg", "docsrs"]

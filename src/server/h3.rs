@@ -2,20 +2,23 @@
 
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt as _;
-use hyper::{Request, Response, StatusCode};
+use hyper::Response;
+use hyper::body::{Frame, SizeHint};
 use quinn::VarInt;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
 use crate::server::conn::{Either, race};
-use crate::server::http::body_time_earned;
 use crate::server::shared::{Origin, Shared};
 use crate::server::{IDLE_TIMEOUT, MAX_HEADER_LIST_SIZE, REQUEST_TIMEOUT, RESPONSE_WRITE_TIMEOUT};
 use crate::tls::backend::quic;
 
-type RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+type SendStream = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+type RecvStream = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
 
 /// Aggressive, to reject slow clients quickly: each handshake holds a connection permit.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -87,7 +90,7 @@ async fn write_within<T, E>(
 
 /// Sends a response head with a `Date` (RFC 9110 §6.6.1), as hyper adds on HTTP/1.1 and HTTP/2
 /// and `h3` does not. One the app set is kept.
-async fn send_head(stream: &mut RequestStream, mut response: Response<()>) -> Result<(), ()> {
+async fn send_head(stream: &mut SendStream, mut response: Response<()>) -> Result<(), ()> {
     let now = crate::tls::der::format_http_date(std::time::SystemTime::now());
     if let Ok(date) = hyper::header::HeaderValue::try_from(now) {
         let _ = response
@@ -98,13 +101,96 @@ async fn send_head(stream: &mut RequestStream, mut response: Response<()>) -> Re
     write_within(stream.send_response(response)).await
 }
 
-/// Sends a bodyless response and finishes the stream.
-///
-/// Bounded like every other write: these are the cheapest responses for a peer to provoke, and
-/// a peer holding its flow-control window shut would otherwise pin a stream permit each.
-async fn send_head_only(stream: &mut RequestStream, response: Response<()>) {
-    let _ = send_head(stream, response).await;
-    let _ = write_within(stream.finish()).await;
+/// A request body read straight off its QUIC stream, so QUIC flow control bounds what a peer
+/// can make the server hold, not `max_h3_streams × max_body_size` of buffers. A body that
+/// disagrees with its `Content-Length` fails, as RFC 9114 §4.1.2 makes it malformed.
+struct H3Body {
+    recv: RecvStream,
+    /// What `Content-Length` still promises.
+    remaining: Option<u64>,
+    data_done: bool,
+    finished: bool,
+}
+
+impl H3Body {
+    const fn new(recv: RecvStream, content_length: Option<u64>) -> Self {
+        Self {
+            recv,
+            remaining: content_length,
+            data_done: false,
+            finished: false,
+        }
+    }
+
+    fn fail(
+        &mut self,
+        reason: impl Into<axum::BoxError>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::BoxError>>> {
+        self.finished = true;
+        self.recv.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
+        Poll::Ready(Some(Err(reason.into())))
+    }
+}
+
+impl hyper::body::Body for H3Body {
+    type Data = Bytes;
+    type Error = axum::BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.finished {
+            return Poll::Ready(None);
+        }
+        if !this.data_done {
+            match ready!(this.recv.poll_recv_data(cx)) {
+                Ok(Some(mut chunk)) => {
+                    let data = chunk.copy_to_bytes(chunk.remaining());
+                    let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                    if let Some(remaining) = &mut this.remaining {
+                        let Some(left) = remaining.checked_sub(len) else {
+                            return this.fail("request body exceeds its Content-Length");
+                        };
+                        *remaining = left;
+                    }
+                    return Poll::Ready(Some(Ok(Frame::data(data))));
+                }
+                Ok(None) if this.remaining.is_some_and(|left| left > 0) => {
+                    return this.fail("request body is shorter than its Content-Length");
+                }
+                Ok(None) => this.data_done = true,
+                Err(e) => return this.fail(e),
+            }
+        }
+        let trailers = ready!(this.recv.poll_recv_trailers(cx));
+        this.finished = true;
+        match trailers {
+            Ok(Some(trailers)) => Poll::Ready(Some(Ok(Frame::trailers(trailers)))),
+            Ok(None) => Poll::Ready(None),
+            Err(e) => Poll::Ready(Some(Err(e.into()))),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.finished
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.remaining
+            .map_or_else(SizeHint::default, SizeHint::with_exact)
+    }
+}
+
+impl Drop for H3Body {
+    /// RFC 9114 §4.1: a server done with a request it has not read asks the client to stop
+    /// sending with `H3_NO_ERROR`; quinn's own drop would send code 0.
+    fn drop(&mut self) {
+        if !self.finished {
+            self.recv.stop_sending(h3::error::Code::H3_NO_ERROR);
+        }
+    }
 }
 
 /// Serves HTTP/3 on `endpoint` until the future is dropped. Stops accepting on shutdown,
@@ -156,6 +242,8 @@ impl Shared {
             peer: Some(conn.remote_address()),
             secure: true,
             h3_port: port,
+            #[cfg(feature = "ja4")]
+            ja4: crate::tls::backend::quic::ja4(&conn),
         };
 
         // h3 defaults to no header limit at all; past this it answers `431`.
@@ -219,8 +307,13 @@ impl Shared {
                 Ok(Some(resolver)) => {
                     if let Ok(stream_permit) = stream_semaphore.clone().try_acquire_owned() {
                         let state = self.clone();
+                        let conn = conn.clone();
                         tokio::spawn(async move {
-                            state.handle_h3_request(resolver, origin).await;
+                            // hyper drops a request whose connection died; without this, a
+                            // handler sitting on a long poll held the stream permit, and so the
+                            // connection's, until it next produced something.
+                            let _ = race(conn.closed(), state.handle_h3_request(resolver, origin))
+                                .await;
                             drop(stream_permit);
                         });
                     } else {
@@ -255,120 +348,49 @@ impl Shared {
         conn.close(H3_NO_ERROR, b"");
     }
 
-    async fn read_h3_body(
-        &self,
-        parts: &hyper::http::request::Parts,
-        stream: &mut RequestStream,
-    ) -> Result<Bytes, StatusCode> {
-        let content_length = crate::server::security::content_length(&parts.headers)
-            .map_err(|()| StatusCode::BAD_REQUEST)?;
-
-        if content_length.is_some_and(|len| {
-            usize::try_from(len).map_or(true, |len| len > self.limits.max_body_size)
-        }) {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-        }
-
-        let content_length = content_length.and_then(|len| usize::try_from(len).ok());
-        let limit = content_length.unwrap_or(self.limits.max_body_size);
-        let over_limit = if content_length.is_some() {
-            StatusCode::BAD_REQUEST
-        } else {
-            StatusCode::PAYLOAD_TOO_LARGE
-        };
-
-        let mut body_vec = Vec::with_capacity(content_length.unwrap_or(0).min(256 * 1024));
-
-        // Same rule as the HTTP/1.1 and HTTP/2 body: a grace period plus time earned per byte.
-        let mut deadline = tokio::time::Instant::now()
-            .checked_add(REQUEST_TIMEOUT)
-            .ok_or(StatusCode::REQUEST_TIMEOUT)?;
-        loop {
-            let Ok(received) = tokio::time::timeout_at(deadline, stream.recv_data()).await else {
-                return Err(StatusCode::REQUEST_TIMEOUT);
-            };
-            match received {
-                Ok(Some(mut chunk)) => {
-                    while chunk.has_remaining() {
-                        let data = chunk.chunk();
-                        if body_vec.len().saturating_add(data.len()) > limit {
-                            return Err(over_limit);
-                        }
-                        body_vec.extend_from_slice(data);
-                        let len = data.len();
-                        chunk.advance(len);
-                        deadline = deadline
-                            .checked_add(body_time_earned(len))
-                            .unwrap_or(deadline);
-                    }
-                }
-                Ok(None) => break,
-                Err(_) => return Err(StatusCode::BAD_REQUEST),
-            }
-        }
-        if content_length.is_some_and(|declared| body_vec.len() != declared) {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        Ok(Bytes::from(body_vec))
-    }
-
     async fn handle_h3_request(
         self: Arc<Self>,
         resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
         origin: Origin,
     ) {
-        let resolve_res = tokio::time::timeout(REQUEST_TIMEOUT, resolver.resolve_request()).await;
-
-        let Ok(Ok((req, mut stream))) = resolve_res else {
+        let request = tokio::time::timeout(REQUEST_TIMEOUT, resolver.resolve_request()).await;
+        let Ok(Ok((req, stream))) = request else {
             return;
         };
-
-        // Judged on its head before its body is buffered: a request the policy refuses must not
-        // cost up to `max_body_size` of memory first.
-        let mut req = req.map(|()| axum::body::Body::empty());
-        if let Some(response) = self.reject(&mut req, origin) {
-            send_head_only(&mut stream, response.map(|_| ())).await;
+        let (mut stream, recv) = stream.split();
+        // A malformed length is refused by the policy before the body is read.
+        let content_length = crate::server::security::content_length(req.headers())
+            .ok()
+            .flatten();
+        let req = req.map(|()| H3Body::new(recv, content_length));
+        let Ok(response) = crate::server::http::hyper_handler(self, req, origin).await else {
             return;
-        }
-        let (parts, _) = req.into_parts();
-
-        let body_bytes = match self.read_h3_body(&parts, &mut stream).await {
-            Ok(bytes) => bytes,
-            Err(status) => {
-                let mut response = crate::server::security::empty_response(status);
-                self.finalize(&mut response, origin);
-                send_head_only(&mut stream, response.map(|_| ())).await;
-                return;
-            }
         };
-
-        let req = Request::from_parts(parts, axum::body::Body::from(body_bytes));
-        let full_resp = self.route(req, origin).await;
-
-        let (resp_parts, body) = full_resp.into_parts();
-        let resp = Response::from_parts(resp_parts, ());
+        let (parts, mut body) = response.into_parts();
 
         // Each write is bounded, but `body.frame()` deliberately is not: that await is the
         // handler producing data, which an SSE or long-poll route is entitled to sit on
         // indefinitely. Only the *write* is something a peer can stall, by holding its
         // flow-control window shut, and only that needs a deadline.
-        if send_head(&mut stream, resp).await.is_err() {
+        if send_head(&mut stream, Response::from_parts(parts, ()))
+            .await
+            .is_err()
+        {
             return;
         }
-        let mut body = body;
         while let Some(frame) = body.frame().await {
             let Ok(frame) = frame else {
                 stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
                 return;
             };
-            let send_res = if let Some(data) = frame.data_ref() {
-                write_within(stream.send_data(data.clone())).await
-            } else if let Some(trailers) = frame.trailers_ref() {
-                write_within(stream.send_trailers(trailers.clone())).await
-            } else {
-                Ok(())
+            let sent = match frame.into_data() {
+                Ok(data) => write_within(stream.send_data(data)).await,
+                Err(frame) => match frame.into_trailers() {
+                    Ok(trailers) => write_within(stream.send_trailers(trailers)).await,
+                    Err(_) => Ok(()),
+                },
             };
-            if send_res.is_err() {
+            if sent.is_err() {
                 return;
             }
         }
@@ -589,6 +611,35 @@ mod tests {
         driver_task.abort();
     }
 
+    /// Handlers on HTTP/3 see the QUIC `ClientHello`'s fingerprint, read off the CRYPTO frames.
+    #[cfg(feature = "ja4")]
+    #[tokio::test]
+    async fn h3_requests_carry_the_quic_ja4() {
+        let app = Router::new().route(
+            "/",
+            get(|ja4: crate::tls::Ja4| async move { ja4.to_string() }),
+        );
+        let server = start_h3_server(app, Limits::default(), None);
+        let (mut send_request, driver_task) = h3_connect(server.addr, &server.cert_pem).await;
+
+        let req = hyper::Request::get("https://localhost/")
+            .body(())
+            .expect("request");
+        let mut stream = send_request.send_request(req).await.expect("send");
+        stream.finish().await.expect("finish");
+        assert_eq!(
+            stream.recv_response().await.expect("response").status(),
+            hyper::StatusCode::OK
+        );
+        let ja4 = String::from_utf8(recv_all(&mut stream).await).expect("ASCII");
+        // QUIC, TLS 1.3, SNI `localhost`, ALPN `h3`.
+        assert!(ja4.starts_with("q13d"), "{ja4}");
+        assert_eq!(ja4.get(8..11), Some("h3_"), "{ja4}");
+
+        drop(send_request);
+        driver_task.abort();
+    }
+
     /// Past its budget of unproven sources, `serve_h3` answers with a Retry. The token is sealed
     /// and opened by this crate's own `TokenKey`, so a broken one would lock every client out
     /// exactly when the server is busiest.
@@ -698,36 +749,77 @@ mod tests {
         driver_task.abort();
     }
 
-    /// A refused request is answered from its head alone. The body is declared but never sent,
-    /// so a server that buffered it first would sit out the body deadline and answer `408`.
+    /// A request that needs no body is answered from its head alone, whether the policy refuses
+    /// it or its handler ignores the body. The body is declared but never sent, so a server that
+    /// buffered it first would sit out the body deadline instead.
     #[tokio::test]
-    async fn h3_policy_rejects_before_reading_the_body() {
-        let app = Router::new().route("/echo", post(echo));
-        let hosts = Some(vec!["example.invalid".to_string()]);
-        let server = start_h3_server(app, Limits::default(), hosts);
+    async fn h3_requests_are_answered_without_waiting_for_their_body() {
+        let app = Router::new().route("/", post(hello));
+        let refusing = Some(vec!["example.invalid".to_string()]);
+        for (hosts, status) in [
+            (refusing, hyper::StatusCode::MISDIRECTED_REQUEST),
+            (None, hyper::StatusCode::OK),
+        ] {
+            let server = start_h3_server(app.clone(), Limits::default(), hosts);
+            let (mut send_request, driver_task) = h3_connect(server.addr, &server.cert_pem).await;
+
+            let req = hyper::Request::post("https://localhost/")
+                .header(
+                    hyper::header::CONTENT_LENGTH,
+                    rand::random_range(1..1 << 20),
+                )
+                .body(())
+                .expect("build POST request");
+            let mut stream = send_request
+                .send_request(req)
+                .await
+                .expect("send POST request");
+
+            let response =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.recv_response())
+                    .await
+                    .expect("answered without waiting for the body")
+                    .expect("recv response");
+            assert_eq!(response.status(), status);
+            assert!(response.headers().contains_key(hyper::header::DATE));
+
+            drop(send_request);
+            driver_task.abort();
+        }
+    }
+
+    /// A handler still waiting when its client goes away is dropped, as hyper drops one on
+    /// HTTP/1.1 and HTTP/2, instead of holding the connection's permit until it returns.
+    #[tokio::test]
+    async fn a_closed_connection_cancels_its_pending_requests() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let handler = started.clone();
+        let app = Router::new().route(
+            "/",
+            get(move || async move {
+                handler.notify_one();
+                std::future::pending::<()>().await;
+            }),
+        );
+        let server = start_h3_server(app, Limits::default(), None);
         let (mut send_request, driver_task) = h3_connect(server.addr, &server.cert_pem).await;
 
-        let req = hyper::Request::builder()
-            .method("POST")
-            .uri("https://localhost/echo")
-            .header(hyper::header::CONTENT_LENGTH, 4096)
+        let req = hyper::Request::get("https://localhost/")
             .body(())
-            .expect("build POST request");
-        let mut stream = send_request
-            .send_request(req)
-            .await
-            .expect("send POST request");
-
-        let response =
-            tokio::time::timeout(std::time::Duration::from_secs(5), stream.recv_response())
-                .await
-                .expect("answered without waiting for the body")
-                .expect("recv response");
-        assert_eq!(response.status(), hyper::StatusCode::MISDIRECTED_REQUEST);
-        assert!(response.headers().contains_key(hyper::header::DATE));
-
-        drop(send_request);
+            .expect("build GET request");
+        let mut stream = send_request.send_request(req).await.expect("send GET");
+        stream.finish().await.expect("finish GET");
+        started.notified().await;
+        drop((stream, send_request));
         driver_task.abort();
+
+        let _ = server.trigger.send(true);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server.shared.connections.drain(),
+        )
+        .await
+        .expect("a request on a closed connection held the shutdown drain open");
     }
 
     /// h3 sets no header limit by default; ours is advertised in SETTINGS, so a client that

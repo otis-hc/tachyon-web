@@ -19,6 +19,14 @@ pub(super) struct Session {
     initial: Suite,
     next_secrets: Option<Secrets>,
     got_handshake_data: bool,
+    #[cfg(feature = "ja4")]
+    hello: crate::tls::ja4::Capture,
+}
+
+/// What `quinn::Connection::handshake_data` holds once the `ClientHello` is read.
+pub(super) struct HandshakeData {
+    #[cfg(feature = "ja4")]
+    pub(super) ja4: Option<crate::tls::Ja4>,
 }
 
 impl Session {
@@ -36,6 +44,8 @@ impl Session {
             initial,
             next_secrets: None,
             got_handshake_data: false,
+            #[cfg(feature = "ja4")]
+            hello: crate::tls::ja4::Capture::new(crate::tls::ja4::Transport::Quic),
         }
     }
 }
@@ -67,13 +77,14 @@ impl crypto::Session for Session {
         initial_keys(&self.initial, dst_cid, side)
     }
 
-    /// The negotiated ALPN protocol, as `Option<Vec<u8>>`.
     fn handshake_data(&self) -> Option<Box<dyn Any>> {
         if !self.got_handshake_data {
             return None;
         }
-        let alpn = self.tls.as_ref()?.alpn_protocol().map(<[u8]>::to_vec);
-        Some(Box::new(alpn))
+        Some(Box::new(HandshakeData {
+            #[cfg(feature = "ja4")]
+            ja4: self.hello.ja4(),
+        }))
     }
 
     /// No client certificates are requested.
@@ -98,6 +109,8 @@ impl crypto::Session for Session {
     }
 
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+        #[cfg(feature = "ja4")]
+        self.hello.feed(buf);
         let tls = self
             .tls
             .as_mut()

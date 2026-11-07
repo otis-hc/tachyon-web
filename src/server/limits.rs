@@ -34,8 +34,8 @@ pub struct Limits {
     /// validated; past it, new clients are sent a stateless Retry to prove theirs first
     /// (RFC 9000 §8.1). Default: 1,024.
     pub max_tls_handshakes: usize,
-    /// HTTP/3 streams per QUIC connection. H3 bodies are buffered, so one connection can pin
-    /// about `max_h3_streams × max_body_size`. Default: 32.
+    /// HTTP/3 requests in flight per QUIC connection, advertised as its stream limit so
+    /// clients wait rather than get refused. Default: 32.
     pub max_h3_streams: usize,
     /// Percentage of `max_connections` the port-80 redirect listener may hold, so cheap
     /// plaintext connections cannot starve TLS. Never less than one connection. Default: 15.
