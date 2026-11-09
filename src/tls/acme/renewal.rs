@@ -107,7 +107,7 @@ pub(super) fn fallback(cert: &CertificateInfo, max_lifetime: Option<Duration>) -
 }
 
 /// The latest renewal time any schedule may set, so a CA's window can delay renewal but never
-/// let a certificate run out: 30 days early on a 90-day certificate, 26 hours on a 160-hour one.
+/// let a certificate run out: 15 days early on a 90-day certificate, 26 hours on a 160-hour one.
 pub(super) fn deadline(cert: &CertificateInfo, max_lifetime: Option<Duration>) -> SystemTime {
     through_lifetime(cert, max_lifetime, 5, 6)
 }

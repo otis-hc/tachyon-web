@@ -2,8 +2,8 @@
 
 [![Crates.io](https://img.shields.io/crates/v/tachyon-web.svg)](https://crates.io/crates/tachyon-web)
 [![Docs.rs](https://img.shields.io/docsrs/tachyon-web)](https://docs.rs/tachyon-web)
-[![License](https://img.shields.io/badge/license-0BSD-8da0cb.svg)](#license)
-[![Rust](https://img.shields.io/badge/rust-1.92%2B-orange.svg)](#minimum-supported-rust-version)
+[![License](https://img.shields.io/badge/license-0BSD%20OR%20Apache--2.0-8da0cb.svg)](#license)
+[![Rust](https://img.shields.io/badge/rust-1.94%2B-orange.svg)](#minimum-supported-rust-version)
 
 Tachyon-Web serves an [Axum](https://github.com/tokio-rs/axum) app. Write the app against your
 own `axum` 0.8 dependency exactly as you already would — `Router`, extractors, middleware and Tower
@@ -23,13 +23,6 @@ this crate serves over Tor or I2P is architecturally hard to pin to a physical o
 in this project claims to outrun anyone; it claims to be difficult to catch.
 
 ## Quick start
-
-```toml
-[dependencies]
-axum = "0.8"
-tachyon-web = "0.0.3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
-```
 
 ```rust,no_run
 use axum::{Router, response::Html, routing::get};
@@ -193,7 +186,7 @@ Axum's own features (`json`, `ws`, `macros`, …) belong on your `axum` dependen
 |---|---|---|
 | `http1` | on | HTTP/1.1 |
 | `http2` | on | HTTP/2 over TLS, and h2c when `SecurityPolicy::allow_h2c` is set |
-| `tracing` | on | transport-layer `tracing` events; nothing is emitted without a subscriber |
+| `tracing` | | transport-layer `tracing` events; nothing is emitted without a subscriber |
 | `tls` | | TLS 1.3 via `rustls`, and self-signed certificates. Needs one crypto provider, below |
 | `aws-lc-rs` | | provider: AWS-LC — post-quantum key exchange, ECDSA and ML-DSA certificates |
 | `fips` | | provider: AWS-LC's FIPS 140-3 Level 1 module in approved mode, and the restricted TLS policy |
@@ -232,6 +225,10 @@ integrity tag included. The one exception is `i2p`: `tachyon-i2p` runs I2P on AW
 `aws-lc-rs`/`fips` and on glomar under `ring`/`glomar`, and always links glomar for what AWS-LC
 lacks (Elligator2, SipHash, raw ChaCha20, Red25519 blinding). Under `fips`, the I2P transport
 is therefore not FIPS-approved; TLS on the eepsite is.
+
+## Minimum supported Rust version
+
+Rust 1.94. Raising it is not a breaking change, and is noted in the changelog.
 
 ## License
 

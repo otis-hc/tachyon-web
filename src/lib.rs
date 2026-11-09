@@ -62,7 +62,7 @@
 //! |---|---|---|
 //! | `http1` | on | HTTP/1.1 |
 //! | `http2` | on | HTTP/2 (over TLS, and h2c when allowed) |
-//! | `tracing` | on | `tracing` events from the transport layer; nothing is emitted without a subscriber |
+//! | `tracing` | | `tracing` events from the transport layer; nothing is emitted without a subscriber |
 //! | `tls` | | TLS 1.3 via `rustls`, and self-signed certificate generation. Needs a provider |
 //! | `aws-lc-rs` | | provider: AWS-LC, with post-quantum key exchange and ML-DSA certificates |
 //! | `fips` | | provider: AWS-LC's FIPS 140-3 module in approved mode, and the restricted TLS policy |

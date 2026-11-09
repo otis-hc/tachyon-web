@@ -6,9 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
-compatible. While the crate is `0.0.x`, every release may break.
+compatible.
 
-## Unreleased
+## [0.1.0] - 2026-11-09
 
 ### Added
 
@@ -38,7 +38,6 @@ compatible. While the crate is `0.0.x`, every release may break.
 - An ACME account the CA reports unknown or no longer valid (`accountDoesNotExist`, or
   `unauthorized` confirmed by fetching the account) is replaced: a new account is registered
   and cached, and the order retried once without `replaces`.
-
 - Re-export `I2pRouter`, `RouterConfig`, `Encryption` and `Reseed` from `tachyon_web::i2p`, so
   configuring an eepsite needs no direct `tachyon-i2p` dependency.
 - `I2pConfig::router_config`, for the router's tunnels, encryption types, lease set type and
@@ -111,6 +110,11 @@ compatible. While the crate is `0.0.x`, every release may break.
   connection. A failed validation is reported with the CA's reason for each identifier.
 - `tokio`'s `macros` feature is no longer enabled, so the default build compiles no
   `syn`/`tokio-macros`.
+- **Breaking:** `tracing` is no longer a default feature, for the same reason; enable it to
+  keep the transport layer's events.
+- The minimum supported Rust version is 1.94, up from 1.92.
+- Licensed under `0BSD OR Apache-2.0`, instead of `0BSD` alone.
+- The published crate includes the examples and this changelog.
 - HTTP/3 request errors are answered as on HTTP/1.1 and HTTP/2, now that bodies stream: a
   body read too slowly, or one disagreeing with its `Content-Length`, fails the handler's body
   extractor (`400`), instead of `408`/`400` before the handler ran. A body the handler leaves
@@ -227,4 +231,5 @@ against your own `axum` 0.8 dependency.
 - `tls12-legacy` feature to additionally offer TLS 1.2.
 - `cnsa` feature for the CNSA 2.0 profile; it excludes `acme`, `tls12-legacy`, `tor` and `i2p`.
 
+[0.1.0]: https://crates.io/crates/tachyon-web/0.1.0
 [0.0.3]: https://crates.io/crates/tachyon-web/0.0.3
