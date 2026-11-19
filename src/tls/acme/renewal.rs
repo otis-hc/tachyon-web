@@ -20,15 +20,28 @@ const RETRY_AFTER_MAX: Duration = Duration::from_hours(7 * 24);
 /// The renewal state of one ACME certificate, as read from
 /// [`ServerInfo::renewals`](crate::ServerInfo::renewals).
 ///
+/// Renewal starts well ahead of expiry and retries on its own, so a single failure is no
+/// emergency; one still failing close to expiry is. A health check for an external monitor:
+///
 /// ```rust,no_run
+/// use std::time::{Duration, SystemTime};
+///
+/// use axum::http::StatusCode;
 /// use tachyon_web::ServerInfo;
 ///
-/// async fn health(info: ServerInfo) -> String {
-///     info.renewals()
-///         .iter()
-///         .filter_map(|r| Some(format!("{:?}: {}", r.names, r.last_error.as_ref()?)))
-///         .collect::<Vec<_>>()
-///         .join("\n")
+/// async fn health(info: ServerInfo) -> (StatusCode, String) {
+///     let horizon = SystemTime::now() + Duration::from_hours(72);
+///     let failing: Vec<String> = info
+///         .renewals()
+///         .into_iter()
+///         .filter(|r| r.last_error.is_some() && r.not_after.is_none_or(|t| t < horizon))
+///         .map(|r| format!("{:?}: {}", r.names, r.last_error.unwrap_or_default()))
+///         .collect();
+///     if failing.is_empty() {
+///         (StatusCode::OK, "ok".into())
+///     } else {
+///         (StatusCode::SERVICE_UNAVAILABLE, failing.join("\n"))
+///     }
 /// }
 /// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,6 +55,8 @@ pub struct RenewalStatus {
     /// `accounturi` of a CAA record (RFC 8657) that lets only this account issue for the
     /// names, and is logged in that form.
     pub account: Option<String>,
+    /// When the certificate being served expires; `None` until one is loaded or issued.
+    pub not_after: Option<SystemTime>,
     /// When the next order is due: the scheduled renewal, or the retry after a failure.
     /// `None` while an order is under way.
     pub next_attempt: Option<SystemTime>,
@@ -55,6 +70,7 @@ impl RenewalStatus {
             directory,
             names,
             account: None,
+            not_after: None,
             next_attempt: None,
             last_error: None,
         }
@@ -92,12 +108,20 @@ impl Pacing {
     }
 
     /// Records a failed attempt, and returns how long to wait before the next: the backoff,
-    /// or the CA's `Retry-After` when that is longer.
-    pub(super) fn failed(&mut self, retry_after: Option<Duration>) -> Duration {
+    /// or the CA's `Retry-After` when that is longer — but never more than half the `remaining`
+    /// life of the certificate being served, so no wait can outlast it.
+    pub(super) fn failed(
+        &mut self,
+        retry_after: Option<Duration>,
+        remaining: Option<Duration>,
+    ) -> Duration {
         let backoff = self.backoff;
         self.backoff = backoff.saturating_mul(2).min(BACKOFF_MAX);
         self.just_issued = false;
-        retry_after.map_or(backoff, |after| after.min(RETRY_AFTER_MAX).max(backoff))
+        let wait = retry_after.map_or(backoff, |after| after.min(RETRY_AFTER_MAX).max(backoff));
+        remaining
+            .and_then(|remaining| remaining.checked_div(2))
+            .map_or(wait, |half| wait.min(half.max(BACKOFF_INITIAL)))
     }
 }
 
@@ -207,7 +231,7 @@ mod tests {
             assert!(pacing.may_order());
             pacing.issued();
             assert!(!pacing.may_order());
-            waits.push(pacing.failed(None));
+            waits.push(pacing.failed(None, None));
         }
         assert!(waits.is_sorted());
         assert_eq!(waits.first(), Some(&BACKOFF_INITIAL));
@@ -216,13 +240,26 @@ mod tests {
         pacing.issued();
         pacing.settled();
         assert!(pacing.may_order());
-        assert_eq!(pacing.failed(None), BACKOFF_INITIAL);
+        assert_eq!(pacing.failed(None, None), BACKOFF_INITIAL);
 
         // A rate-limited CA's `Retry-After` stretches the wait, within reason, never shortens it.
         let after = hours(rand::random_range(7..24 * 7));
-        assert_eq!(pacing.failed(Some(after)), after);
-        assert_eq!(pacing.failed(Some(Duration::ZERO)), BACKOFF_INITIAL * 4);
-        assert_eq!(pacing.failed(Some(Duration::MAX)), RETRY_AFTER_MAX);
+        assert_eq!(pacing.failed(Some(after), None), after);
+        assert_eq!(
+            pacing.failed(Some(Duration::ZERO), None),
+            BACKOFF_INITIAL * 4
+        );
+        assert_eq!(pacing.failed(Some(Duration::MAX), None), RETRY_AFTER_MAX);
+
+        // ...unless the served certificate would expire first: then half of what is left, and
+        // retries quicken toward expiry rather than sleep through it.
+        let left = hours(rand::random_range(1..48));
+        assert_eq!(pacing.failed(Some(Duration::MAX), Some(left)), left / 2);
+        assert_eq!(
+            pacing.failed(None, Some(Duration::ZERO)),
+            BACKOFF_INITIAL,
+            "never a busy loop"
+        );
     }
 
     /// A pick lands inside the window, and survives a re-poll of a window that still holds it.

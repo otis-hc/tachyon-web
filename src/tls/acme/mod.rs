@@ -9,11 +9,14 @@
 //! new certificate into the running listener, backing off exponentially on failure — and at
 //! least as long as a rate-limited CA's `Retry-After` — to stay clear of CA rate limits.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use rustls::sign::CertifiedKey;
+use zeroize::Zeroizing;
 
 mod challenge;
 mod client;
@@ -23,7 +26,7 @@ mod renewal;
 pub(crate) use challenge::{ACME_TLS_ALPN, http01 as http01_challenge, tls_alpn01};
 pub use renewal::RenewalStatus;
 
-use challenge::Served;
+use challenge::{Claim, Served};
 use client::{Account, Challenge, Client, Credentials, Order, ari_recheck};
 
 use super::certs::{Built, Issuer, Slot, certify, generate, names_id};
@@ -36,6 +39,12 @@ const LETS_ENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org
 /// The longest lifetime a Let's Encrypt certificate is renewed for: longer ones are renewed as
 /// if they were this long, matching the CA/Browser Forum's coming 47-day cap.
 const LETS_ENCRYPT_MAX_LIFETIME: Duration = Duration::from_hours(45 * 24);
+
+/// Accounts registered but refused by their store, by the file they belong in, so the next
+/// order reuses them rather than meeting the CA's new-account rate limit. Its lock also
+/// serializes loading and registering, so endpoints starting together share one account.
+static UNSAVED_ACCOUNTS: tokio::sync::Mutex<BTreeMap<PathBuf, Zeroizing<String>>> =
+    tokio::sync::Mutex::const_new(BTreeMap::new());
 
 /// A certificate issued and renewed by an ACME CA — Let's Encrypt by default. Added to an
 /// endpoint with [`Tls::acme`](super::Tls::acme).
@@ -71,6 +80,7 @@ const LETS_ENCRYPT_MAX_LIFETIME: Duration = Duration::from_hours(45 * 24);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Acme {
     directory: String,
+    domains: Vec<String>,
     contact: Option<String>,
     key: AcmeKey,
     profile: AcmeProfile,
@@ -181,11 +191,43 @@ impl Acme {
     pub fn directory(url: impl Into<String>) -> Self {
         Self {
             directory: url.into(),
+            domains: Vec::new(),
             contact: None,
             key: AcmeKey::EcdsaP256,
             profile: AcmeProfile::CaDefault,
             challenge: AcmeChallenge::Http01,
             max_lifetime: None,
+        }
+    }
+
+    /// The names this certificate covers, in place of the endpoint's
+    /// [`Tls::domains`](super::Tls::domains), so one endpoint can serve CA certificates for
+    /// different names — a 45-day one for the domain beside a 6-day one for the IP address:
+    ///
+    /// ```rust,no_run
+    /// use tachyon_web::tls::{Acme, AcmeProfile, Tls};
+    ///
+    /// let tls = Tls::new()
+    ///     .store("/var/lib/tachyon/tls")
+    ///     .acme(Acme::lets_encrypt().domains(["example.com", "www.example.com"]))
+    ///     .acme(
+    ///         Acme::lets_encrypt()
+    ///             .profile(AcmeProfile::ShortLived)
+    ///             .domains(["203.0.113.7"]),
+    ///     );
+    /// ```
+    #[must_use]
+    pub fn domains(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.domains = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The names to order: this certificate's own, or else `endpoint`'s.
+    pub(crate) fn names<'a>(&'a self, endpoint: &'a [String]) -> &'a [String] {
+        if self.domains.is_empty() {
+            endpoint
+        } else {
+            &self.domains
         }
     }
 
@@ -389,6 +431,7 @@ impl Manager {
         for slot in &self.slots {
             slot.set_shared(key.clone(), info.clone());
         }
+        self.report(|status| status.not_after = Some(info.not_after));
     }
 
     /// The certificate being served, or `None` before one is loaded.
@@ -428,14 +471,11 @@ impl Manager {
     /// window is still activated, so a failing renewal doesn't take the listener down with it.
     pub(crate) fn load_cached(&self) {
         let stem = self.cert_stem();
-        let loaded = (|| {
-            let cert = self.store.read(&format!("{stem}.crt"))?;
-            let key = self.store.read(&format!("{stem}.key"))?;
-            let (Some(cert), Some(key)) = (cert, key) else {
-                return Ok(None);
-            };
-            self.certify(&cert, &key).map(Some)
-        })();
+        let loaded = self
+            .store
+            .read_certified(&stem)
+            .map_err(Error::from)
+            .and_then(|pem| pem.map(|pem| self.certify(&pem, &pem)).transpose());
         match loaded {
             Ok(Some((key, info))) if info.not_after > SystemTime::now() => {
                 if same_names(&info.names, &self.domains) {
@@ -497,7 +537,7 @@ impl Manager {
                 if !wait.is_zero() {
                     pacing.settled();
                     self.report(|status| status.next_attempt = Some(due));
-                    tokio::time::sleep(wait.min(recheck)).await;
+                    sleep_wall(wait.min(recheck)).await;
                     continue;
                 }
             }
@@ -521,13 +561,15 @@ impl Manager {
                     self.report(|status| status.last_error = None);
                 }
                 Err(e) => {
-                    let wait = pacing.failed(e.retry_after);
+                    let remaining = served
+                        .and_then(|served| served.not_after.duration_since(SystemTime::now()).ok());
+                    let wait = pacing.failed(e.retry_after, remaining);
                     error!("[acme] provisioning failed: {e}. Retrying in {wait:?}");
                     self.report(|status| {
                         status.last_error = Some(e.to_string());
                         status.next_attempt = SystemTime::now().checked_add(wait);
                     });
-                    tokio::time::sleep(wait).await;
+                    sleep_wall(wait).await;
                 }
             }
         }
@@ -582,8 +624,9 @@ impl Manager {
 
     /// Orders, validates and downloads a certificate, caches it, and activates it.
     async fn provision(&self, replaces: Option<&str>) -> Result<(), Failure> {
+        let _claim = Claim::acquire(&self.domains).await;
         info!("[acme] ordering a certificate for {:?}", self.domains);
-        let mut account = self.account().await?;
+        let mut account = self.account(None).await?;
         let profile = self.acme.profile.name();
         let order = match account.new_order(&self.domains, profile, replaces).await {
             Ok(order) => order,
@@ -593,7 +636,8 @@ impl Manager {
                      registering a new one",
                     account.url()
                 );
-                account = self.register(account.into_client()).await?;
+                let dead = account.url().to_owned();
+                account = self.account(Some(&dead)).await?;
                 // A predecessor issued to the dead account is not this account's to replace.
                 account.new_order(&self.domains, profile, None).await?
             }
@@ -607,17 +651,15 @@ impl Manager {
         let csr = x509::certificate_request(&self.domains, &*signer, alg)?;
         let chain_pem = account.certificate(&order, &csr).await?;
         let (key, info) = self.certify(chain_pem.as_bytes(), key_pem.as_bytes())?;
+        // `load_cached` would refuse it on the next start; refuse it before serving it.
+        if !same_names(&info.names, &self.domains) {
+            return Err(acme_error(format!(
+                "the CA issued a certificate for {:?}, not {:?}",
+                info.names, self.domains
+            )));
+        }
         let stem = self.cert_stem();
-        // Key first: a failed cert write then leaves the old cert beside a new key, which
-        // `certify` rejects on the next load instead of serving a mismatched pair.
-        if let Err(e) = self
-            .store
-            .write(&format!("{stem}.key"), key_pem.as_bytes())
-            .and_then(|()| {
-                self.store
-                    .write(&format!("{stem}.crt"), chain_pem.as_bytes())
-            })
-        {
+        if let Err(e) = self.store.write_certified(&stem, &chain_pem, &key_pem) {
             error!("[acme] failed to cache {stem}: {e}");
         }
         self.activate(&Arc::new(key), &Arc::new(info));
@@ -682,30 +724,38 @@ impl Manager {
         )
     }
 
-    /// Loads the cached account for this CA, or registers and caches a new one.
-    async fn account(&self) -> Result<Account, Failure> {
+    /// Loads the cached account for this CA, or registers and caches a new one if there is
+    /// none or the cached one is `dead`.
+    async fn account(&self, dead: Option<&str>) -> Result<Account, Failure> {
         let file = self.account_file();
+        let path = self.store.path(&file);
         // Connecting only fetches the CA directory, so a failure here is the network, not the
         // account: registering anew would overwrite good credentials and burn the CA's
         // new-account rate limit on every outage.
         let client = Client::connect(&self.acme.directory, self.client_tls()?).await?;
-        match self.store.read(&file) {
+        let mut unsaved = UNSAVED_ACCOUNTS.lock().await;
+        let cached = unsaved.get(&path).map_or_else(
+            || self.store.read(&file),
+            |json| Ok(Some(Zeroizing::new(json.as_bytes().to_vec()))),
+        );
+        match cached {
             Ok(Some(json)) => match Credentials::parse(&json) {
-                Ok(credentials) => {
+                Ok(credentials) if Some(credentials.url()) != dead => {
+                    if unsaved.contains_key(&path) && self.store.write(&file, &json).is_ok() {
+                        drop(unsaved.remove(&path));
+                    }
+                    drop(unsaved);
                     let account = Account::restore(client, credentials);
                     self.announce(&account);
                     return Ok(account);
                 }
+                Ok(_) => {}
                 Err(e) => warn!("[acme] cached account unparsable, registering anew: {e}"),
             },
             Ok(None) => {}
             Err(e) => warn!("[acme] cached account unreadable, registering anew: {e}"),
         }
-        self.register(client).await
-    }
 
-    /// Registers a new account and caches it, replacing any cached one.
-    async fn register(&self, client: Client) -> Result<Account, Failure> {
         info!("[acme] registering a new account");
         let contact: Vec<String> = self
             .acme
@@ -714,10 +764,14 @@ impl Manager {
             .map(|email| format!("mailto:{email}"))
             .collect();
         let (account, credentials) = Account::register(client, &contact).await?;
-        // A failed write only costs a re-registration on the next start.
-        if let Err(e) = self.store.write(&self.account_file(), &credentials) {
-            warn!("[acme] failed to cache account: {e}");
+        match self.store.write(&file, credentials.as_bytes()) {
+            Ok(()) => drop(unsaved.remove(&path)),
+            Err(e) => {
+                warn!("[acme] failed to cache account, keeping it in memory: {e}");
+                drop(unsaved.insert(path, credentials));
+            }
         }
+        drop(unsaved);
         self.announce(&account);
         Ok(account)
     }
@@ -739,6 +793,22 @@ impl Manager {
                 self.domains
             );
         }
+    }
+}
+
+/// Sleeps `wait` by the wall clock, which certificates expire by: a monotonic sleep stalls
+/// while the host is suspended and misses clock corrections.
+async fn sleep_wall(wait: Duration) {
+    const STEP: Duration = Duration::from_hours(1);
+    let Some(until) = SystemTime::now().checked_add(wait) else {
+        return tokio::time::sleep(wait).await;
+    };
+    while let Some(left) = until
+        .duration_since(SystemTime::now())
+        .ok()
+        .filter(|left| !left.is_zero())
+    {
+        tokio::time::sleep(left.min(STEP)).await;
     }
 }
 
@@ -770,13 +840,10 @@ mod tests {
     }
 
     fn write_cached(manager: &Manager, cert: &str, key: &str) {
-        let stem = manager.cert_stem();
-        for (ext, pem) in [("crt", cert), ("key", key)] {
-            manager
-                .store
-                .write(&format!("{stem}.{ext}"), pem.as_bytes())
-                .expect("write cache entry");
-        }
+        manager
+            .store
+            .write_certified(&manager.cert_stem(), cert, key)
+            .expect("write cache entry");
     }
 
     fn cert_for(domains: &[String], valid_for: Duration) -> (String, String) {
@@ -872,8 +939,8 @@ mod tests {
     }
 
     /// HTTP-01 cannot prove a wildcard, and Let's Encrypt issues for IP addresses only under
-    /// `shortlived`. Nor can ACME issue without a store to keep the account in, or for an
-    /// address only an anonymity network can reach.
+    /// `shortlived`. Nor can ACME issue without names, its own or the endpoint's, without a
+    /// store to keep the account in, or for an address only an anonymity network can reach.
     #[test]
     fn acme_refuses_configurations_it_cannot_order() {
         let tls = |name: String, profile| {
@@ -889,7 +956,18 @@ mod tests {
         assert!(!validate(format!("*.{domain}"), AcmeProfile::ShortLived));
         let ip = std::net::Ipv6Addr::from(rand::random::<u128>()).to_string();
         assert!(!validate(ip.clone(), AcmeProfile::TlsServer));
-        assert!(validate(ip, AcmeProfile::ShortLived));
+        assert!(validate(ip.clone(), AcmeProfile::ShortLived));
+        let beside_domain = |acme: Acme| {
+            let tls = crate::tls::Tls::new()
+                .store("unused")
+                .acme(Acme::lets_encrypt().domains([domain.clone()]))
+                .acme(acme);
+            crate::tls::certs::validate(&tls, false).is_ok()
+        };
+        let shortlived = Acme::lets_encrypt().profile(AcmeProfile::ShortLived);
+        assert!(beside_domain(shortlived.clone().domains([ip.clone()])));
+        assert!(!beside_domain(shortlived));
+        assert!(!beside_domain(Acme::lets_encrypt().domains([ip])));
 
         let storeless = crate::tls::Tls::new()
             .domains(random_domains())
@@ -897,6 +975,64 @@ mod tests {
         assert!(crate::tls::certs::validate(&storeless, false).is_err());
         let onion = tls(domain, AcmeProfile::TlsServer);
         assert!(crate::tls::certs::validate(&onion, true).is_err());
+    }
+
+    /// Each ACME certificate on an endpoint orders its own names. A client naming the domain
+    /// gets the domain's certificate; one dialing the address sends no SNI, and gets the
+    /// address's, though the domain's comes first.
+    #[tokio::test]
+    async fn a_client_dialing_an_address_gets_its_certificate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let domain = random_domains();
+        let ip = vec![std::net::Ipv4Addr::from(rand::random::<u32>()).to_string()];
+        let tls = crate::tls::Tls::new()
+            .store(dir.path().join("tls"))
+            .acme(Acme::lets_encrypt().domains(domain.clone()))
+            .acme(
+                Acme::lets_encrypt()
+                    .profile(AcmeProfile::ShortLived)
+                    .domains(ip.clone()),
+            );
+        crate::tls::certs::validate(&tls, false).expect("valid");
+        let built =
+            crate::tls::certs::build(&tls, &TlsPolicy::new(), &[], "", Vec::new()).expect("build");
+        let mut leaves = Vec::new();
+        for (manager, names) in built.acme.iter().zip([&domain, &ip]) {
+            assert_eq!(&manager.domains, names);
+            let (cert, key) = cert_for(names, Duration::from_hours(6 * 24));
+            write_cached(manager, &cert, &key);
+            manager.load_cached();
+            leaves.push(manager.served().expect("loaded").chain.first().cloned());
+        }
+
+        let served_to = |name: rustls::pki_types::ServerName<'static>| {
+            let config = built.config.clone();
+            async move {
+                let (client_io, server_io) = tokio::io::duplex(1 << 16);
+                let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                let server = tokio::spawn(async move { acceptor.accept(server_io).await.is_ok() });
+                let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("TLS 1.3")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(Validator))
+                .with_no_client_auth();
+                let client = tokio_rustls::TlsConnector::from(Arc::new(client))
+                    .connect(name, client_io)
+                    .await
+                    .expect("handshake");
+                let _ = server.await;
+                client.get_ref().1.peer_certificates()?.first().cloned()
+            }
+        };
+        let by_name = rustls::pki_types::ServerName::try_from(domain.concat()).expect("name");
+        let by_address = rustls::pki_types::ServerName::try_from(ip.concat()).expect("address");
+        assert_eq!(
+            leaves,
+            vec![served_to(by_name).await, served_to(by_address).await]
+        );
     }
 
     /// Accepts any certificate: a TLS-ALPN-01 validator checks the challenge certificate's
@@ -1035,20 +1171,9 @@ mod tests {
         assert!(handshake().await.is_none());
     }
 
-    /// The whole flow against a local Pebble, which really validates each challenge and rejects
-    /// 5% of nonces: a 6-day certificate for a DNS name and an IP address over HTTP-01, its
-    /// renewal window, a renewal that replaces it on the cached account, a renewal over
-    /// TLS-ALPN-01 after the account was deactivated, and a restart that reloads it. From
-    /// Pebble's tree:
-    ///
-    /// ```text
-    /// pebble-challtestsrv -defaultIPv6 "" -defaultIPv4 127.0.0.1 &
-    /// pebble -config test/config/pebble-config.json -dnsserver 127.0.0.1:8053 &
-    /// PEBBLE_ROOT=test/certs/pebble.minica.pem cargo test -F acme,<provider> -- --ignored pebble
-    /// ```
-    #[tokio::test]
-    #[ignore = "needs a local Pebble"]
-    async fn issues_against_pebble() {
+    /// Answers Pebble's validations: HTTP-01 on 5002 as the redirect listener does, TLS-ALPN-01
+    /// on 5001 as an ACME endpoint does, both from the process-wide challenge registry.
+    async fn serve_pebble_validators() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:5002")
             .await
             .expect("Pebble's HTTP-01 port");
@@ -1064,12 +1189,11 @@ mod tests {
                 );
             }
         });
-        let tls_alpn = Acme::directory("").challenge(AcmeChallenge::TlsAlpn01);
         let validator_dir = tempfile::tempdir().expect("temp dir");
         let tls = crate::tls::Tls::new()
             .domains(random_domains())
             .store(validator_dir.path().join("tls"))
-            .acme(tls_alpn.clone());
+            .acme(Acme::directory("").challenge(AcmeChallenge::TlsAlpn01));
         let acceptor = tokio_rustls::TlsAcceptor::from(
             crate::tls::certs::build(&tls, &TlsPolicy::new(), &[], "", Vec::new())
                 .expect("build")
@@ -1080,31 +1204,35 @@ mod tests {
             .expect("Pebble's TLS-ALPN-01 port");
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let _ = acceptor.accept(stream).await;
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move { acceptor.accept(stream).await });
             }
         });
+    }
 
+    /// A manager ordering `domains` from Pebble into `dir`, under its 6-day profile.
+    fn pebble(
+        dir: &std::path::Path,
+        domains: Vec<String>,
+        challenge: AcmeChallenge,
+        key: AcmeKey,
+    ) -> Manager {
         let root = std::fs::read(std::env::var("PEBBLE_ROOT").expect("PEBBLE_ROOT")).expect("root");
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(pem::certs(&root).expect("PEM").remove(0))
             .expect("root");
-        let roots = Arc::new(roots);
-        let dir = tempfile::tempdir().expect("temp dir");
-        let mut domains = random_domains();
-        domains.push("127.0.0.1".to_owned());
-        let pebble = |challenge| {
-            let mut manager = manager(dir.path(), domains.clone());
-            manager.acme = Acme::directory("https://localhost:14000/dir")
-                .profile(AcmeProfile::ShortLived)
-                .challenge(challenge);
-            manager.roots = roots.clone();
-            manager
-        };
-        let manager = pebble(AcmeChallenge::Http01);
+        let mut manager = manager(dir, domains);
+        manager.acme = Acme::directory("https://localhost:14000/dir")
+            .profile(AcmeProfile::ShortLived)
+            .challenge(challenge)
+            .key(key);
+        manager.roots = Arc::new(roots);
+        manager
+    }
 
-        manager.provision(None).await.expect("first issuance");
-        let account = std::fs::read_dir(dir.path().join("tls"))
+    fn account_file(dir: &std::path::Path) -> std::path::PathBuf {
+        std::fs::read_dir(dir.join("tls"))
             .expect("store")
             .filter_map(Result::ok)
             .find(|entry| {
@@ -1114,12 +1242,43 @@ mod tests {
                     .starts_with("acme-account-")
             })
             .expect("account cached")
-            .path();
+            .path()
+    }
+
+    /// The whole flow against a local Pebble, which really validates each challenge and rejects
+    /// 5% of nonces: a 6-day certificate for a DNS name and an IP address over HTTP-01, its
+    /// renewal window, a renewal that replaces it on the cached account, a renewal over
+    /// TLS-ALPN-01 after the account was deactivated, and a restart that reloads it. From
+    /// Pebble's tree, one test at a time as they share Pebble's validation ports:
+    ///
+    /// ```text
+    /// pebble-challtestsrv -defaultIPv6 "" -defaultIPv4 127.0.0.1 \
+    ///     -http01 "" -https01 "" -tlsalpn01 "" -doh "" &   # these tests answer 5001 and 5002
+    /// pebble -config test/config/pebble-config.json -dnsserver 127.0.0.1:8053 &
+    /// PEBBLE_ROOT=$PWD/test/certs/pebble.minica.pem \
+    ///     cargo test -F acme,<provider> -- --ignored --test-threads=1 pebble
+    /// ```
+    #[tokio::test]
+    #[ignore = "needs a local Pebble"]
+    async fn issues_against_pebble() {
+        serve_pebble_validators().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut domains = random_domains();
+        domains.push("127.0.0.1".to_owned());
+        let pebble = |challenge| pebble(dir.path(), domains.clone(), challenge, AcmeKey::EcdsaP256);
+        let manager = pebble(AcmeChallenge::Http01);
+
+        manager.provision(None).await.expect("first issuance");
+        let account = account_file(dir.path());
         let credentials = std::fs::read(&account).expect("credentials");
         let first = manager.served().expect("activated");
         let lifetime = first.not_after.duration_since(first.not_before).unwrap();
         assert!(lifetime <= Duration::from_hours(7 * 24), "{lifetime:?}");
         assert!(same_names(&first.names, &domains), "{:?}", first.names);
+        assert_eq!(
+            manager.status().read().unwrap().not_after,
+            Some(first.not_after)
+        );
 
         let window = manager
             .renewal_info(&first)
@@ -1133,10 +1292,16 @@ mod tests {
         assert_eq!(std::fs::read(&account).expect("credentials"), credentials);
         let renewed = manager.served().expect("activated");
         assert_ne!(renewed.sha256, first.sha256);
+        let old_account = manager.status().read().unwrap().account.clone();
 
         let manager = pebble(AcmeChallenge::TlsAlpn01);
-        let old_account = manager.status().read().unwrap().account.clone();
-        manager.account().await.unwrap().deactivate().await.unwrap();
+        manager
+            .account(None)
+            .await
+            .unwrap()
+            .deactivate()
+            .await
+            .unwrap();
         let replaces = der::ari_cert_id(renewed.chain.first().unwrap()).unwrap();
         manager
             .provision(Some(&replaces))
@@ -1149,5 +1314,91 @@ mod tests {
         let restarted = pebble(AcmeChallenge::Http01);
         restarted.load_cached();
         assert_eq!(restarted.served().expect("reloaded").sha256, renewed.sha256);
+    }
+
+    /// A first start ordering many certificates into one store at once, then renewing them all
+    /// at once: names shared in a cycle, over TLS-ALPN-01 (one challenge certificate per name
+    /// at a time) and HTTP-01, two certificates for the very same names under different keys,
+    /// and an IP address in two of them. Each must issue, all on one account, renew, and reload.
+    #[tokio::test]
+    #[ignore = "needs a local Pebble"]
+    async fn issues_many_overlapping_certificates_at_once_against_pebble() {
+        use AcmeChallenge::{Http01, TlsAlpn01};
+        use AcmeKey::{EcdsaP256, EcdsaP384};
+
+        serve_pebble_validators().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let names: Vec<String> = (0..4).map(|_| random_domains().remove(0)).collect();
+        let ip = "127.0.0.1".to_owned();
+        let pair = |a: &String, b: &String| vec![a.clone(), b.clone()];
+        let mut orders: Vec<_> = names
+            .iter()
+            .zip(names.iter().cycle().skip(1))
+            .map(|(a, b)| (pair(a, b), TlsAlpn01, EcdsaP256))
+            .collect();
+        let (first, third) = (names.first().unwrap(), names.get(2).unwrap());
+        orders.extend([
+            (orders.first().unwrap().0.clone(), TlsAlpn01, EcdsaP384),
+            (pair(first, &ip), Http01, EcdsaP256),
+            (pair(&ip, third), TlsAlpn01, EcdsaP384),
+        ]);
+        let managers: Vec<Manager> = orders
+            .into_iter()
+            .map(|(domains, challenge, key)| pebble(dir.path(), domains, challenge, key))
+            .collect();
+
+        let all = |replace: bool| {
+            futures::future::join_all(managers.iter().map(move |manager| async move {
+                let replaces = manager
+                    .served()
+                    .filter(|_| replace)
+                    .and_then(|served| der::ari_cert_id(served.chain.first()?).ok());
+                let result = manager.provision(replaces.as_deref()).await;
+                result.map_err(|e| format!("{:?}: {e}", manager.domains))
+            }))
+        };
+        let deadline = Duration::from_mins(10);
+        let issued = tokio::time::timeout(deadline, all(false))
+            .await
+            .expect("no deadlock");
+        let failed: Vec<String> = issued.into_iter().filter_map(Result::err).collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+        let accounts: std::collections::HashSet<_> = managers
+            .iter()
+            .map(|manager| manager.status().read().unwrap().account.clone())
+            .collect();
+        assert_eq!(
+            accounts.len(),
+            1,
+            "one CA and store, one account: {accounts:?}"
+        );
+
+        let before: Vec<_> = managers
+            .iter()
+            .map(|m| m.served().unwrap().sha256)
+            .collect();
+        let renewed = tokio::time::timeout(deadline, all(true))
+            .await
+            .expect("no deadlock");
+        let failed: Vec<String> = renewed.into_iter().filter_map(Result::err).collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+        for (manager, before) in managers.iter().zip(before) {
+            let served = manager.served().unwrap();
+            assert_ne!(served.sha256, before);
+            assert!(
+                same_names(&served.names, &manager.domains),
+                "{:?}",
+                served.names
+            );
+
+            let restarted = pebble(
+                dir.path(),
+                manager.domains.clone(),
+                Http01,
+                manager.acme.key,
+            );
+            restarted.load_cached();
+            assert_eq!(restarted.served().expect("reloaded").sha256, served.sha256);
+        }
     }
 }

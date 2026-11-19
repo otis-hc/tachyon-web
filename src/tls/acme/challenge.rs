@@ -4,11 +4,12 @@
 //! Module-private writes: anything that can register here publishes arbitrary bytes on every
 //! port-80 listener, or a certificate on every ACME endpoint, in the process.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use rustls::sign::CertifiedKey;
+use tokio::sync::Notify;
 
 use crate::telemetry_error as error;
 
@@ -58,6 +59,58 @@ pub(super) fn sni_name(identifier: &str) -> String {
             format!("{}.ip6.arpa", nibbles.join("."))
         }
         Err(_) => identifier.to_ascii_lowercase(),
+    }
+}
+
+/// Names an order in this process holds, in [`sni_name`] form.
+static CLAIMED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static RELEASED: Notify = Notify::const_new();
+
+/// One order's exclusive hold on its names, from ordering to the certificate. A TLS-ALPN-01
+/// validator can only be shown one challenge certificate per name, and a CA may hand two
+/// orders for the same names one shared order or authorization, which neither may withdraw
+/// from under the other.
+pub(super) struct Claim(Vec<String>);
+
+impl Claim {
+    /// Waits until no other order holds any of `identifiers`, then takes them all at once, so
+    /// orders overlapping in different names queue rather than deadlock.
+    pub(super) async fn acquire(identifiers: &[String]) -> Self {
+        let names: Vec<String> = identifiers
+            .iter()
+            .map(String::as_str)
+            .map(sni_name)
+            .collect();
+        loop {
+            let mut released = std::pin::pin!(RELEASED.notified());
+            // Registered before the check, so a release in between still wakes this.
+            let _ = released.as_mut().enable();
+            if Self::take(&names) {
+                return Self(names);
+            }
+            released.await;
+        }
+    }
+
+    /// Takes all of `names` if none is held.
+    fn take(names: &[String]) -> bool {
+        let mut claimed = CLAIMED.lock().unwrap_or_else(PoisonError::into_inner);
+        let free = !names.iter().any(|name| claimed.contains(name));
+        if free {
+            claimed.extend(names.iter().cloned());
+        }
+        free
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut claimed = CLAIMED.lock().unwrap_or_else(PoisonError::into_inner);
+        for name in &self.0 {
+            let _ = claimed.remove(name);
+        }
+        drop(claimed);
+        RELEASED.notify_waiters();
     }
 }
 
@@ -143,5 +196,34 @@ mod tests {
         drop(served);
         let moved = crate::server::redirect::redirect_or_challenge(&request(), &hosts, "");
         assert_eq!(moved.status(), hyper::StatusCode::PERMANENT_REDIRECT);
+    }
+
+    /// Orders sharing a name take turns; orders sharing none run together. Three orders
+    /// overlapping in a cycle, each waiting on the next, still all get through.
+    #[tokio::test]
+    async fn orders_sharing_a_name_take_turns() {
+        let names: Vec<String> = (0..3)
+            .map(|_| format!("{:x}.example", rand::random::<u64>()))
+            .collect();
+        let cycle: Vec<Vec<String>> = names
+            .iter()
+            .zip(names.iter().cycle().skip(1))
+            .map(|(a, b)| vec![a.clone(), b.clone()])
+            .collect();
+        let first = cycle.first().expect("an order");
+
+        let held = Claim::acquire(first).await;
+        let unrelated = vec![format!("{:x}.example", rand::random::<u64>())];
+        drop(Claim::acquire(&unrelated).await);
+        let orders = cycle
+            .iter()
+            .map(|names| async move { drop(Claim::acquire(names).await) });
+        let mut waiting = std::pin::pin!(futures::future::join_all(orders));
+        let pending = tokio::time::timeout(std::time::Duration::from_millis(50), waiting.as_mut());
+        assert!(pending.await.is_err(), "every order shares a held name");
+
+        drop(held);
+        let all = tokio::time::timeout(std::time::Duration::from_secs(5), waiting);
+        all.await.expect("each in turn");
     }
 }

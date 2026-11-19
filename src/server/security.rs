@@ -9,11 +9,19 @@ use hyper::{Request, Response, StatusCode};
 /// A header a proxy sets to describe the client, which only a trusted proxy may supply.
 ///
 /// Matched against the request's own names, so the common request, carrying none, costs one
-/// pass over its headers rather than a map lookup for each of these.
+/// pass over its headers rather than a map lookup for each of these. Underscore spellings
+/// count too: CGI-style backends read `X_Forwarded_For` as `X-Forwarded-For`.
 fn is_forwarding_header(name: &hyper::header::HeaderName) -> bool {
+    let name = name.as_str();
+    is_forwarding_name(name) || (name.contains('_') && is_forwarding_name(&name.replace('_', "-")))
+}
+
+fn is_forwarding_name(name: &str) -> bool {
     matches!(
-        name.as_str(),
+        name,
         "forwarded"
+            | "forwarded-for"
+            | "front-end-https"
             | "cf-connecting-ip"
             | "client-ip"
             | "cloudfront-viewer-address"
@@ -27,18 +35,24 @@ fn is_forwarding_header(name: &hyper::header::HeaderName) -> bool {
             | "x-cluster-client-ip"
             | "x-envoy-external-address"
             | "x-real-ip"
+            | "x-forwarded"
             | "x-forwarded-client-cert"
             | "x-forwarded-for"
             | "x-forwarded-host"
             | "x-forwarded-port"
             | "x-forwarded-prefix"
             | "x-forwarded-proto"
+            | "x-forwarded-scheme"
             | "x-forwarded-server"
+            | "x-forwarded-ssl"
+            | "x-forwarded-uri"
             | "x-original-forwarded-for"
             | "x-original-host"
             | "x-original-proto"
+            | "x-original-uri"
             | "x-original-url"
             | "x-rewrite-url"
+            | "x-url-scheme"
     )
 }
 
@@ -410,9 +424,16 @@ fn canonicalize_singleton(
     name: hyper::header::HeaderName,
     default: hyper::header::HeaderValue,
 ) {
-    let value = headers.get(&name).cloned().unwrap_or(default);
-    headers.remove(&name);
-    let _ = headers.insert(name, value);
+    match headers.entry(name) {
+        hyper::header::Entry::Vacant(entry) => {
+            let _ = entry.insert(default);
+        }
+        // `insert` drops every value but the one it is given.
+        hyper::header::Entry::Occupied(mut entry) => {
+            let first = entry.get().clone();
+            let _ = entry.insert(first);
+        }
+    }
 }
 
 impl Default for SecurityPolicy {
@@ -654,6 +675,7 @@ mod tests {
             .uri("/")
             .header("host", "example.com:443")
             .header("x-forwarded-for", "127.0.0.1")
+            .header("x_forwarded_proto", "https")
             .body(Body::empty())
             .expect("valid request");
         assert!(
@@ -667,6 +689,7 @@ mod tests {
                 .is_none()
         );
         assert!(!request.headers().contains_key("x-forwarded-for"));
+        assert!(!request.headers().contains_key("x_forwarded_proto"));
 
         request.headers_mut().insert(
             hyper::header::HOST,

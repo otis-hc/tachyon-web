@@ -295,8 +295,7 @@ impl Startup {
                     let endpoint = Endpoint {
                         network: Network::Clearnet,
                         host: tls
-                            .domains
-                            .iter()
+                            .names()
                             .find(|name| !name.starts_with("*."))
                             .cloned()
                             .unwrap_or_else(|| addr.ip().to_string()),
@@ -314,7 +313,7 @@ impl Startup {
                     )?;
                     #[cfg(feature = "acme")]
                     let built = startup.managers.adopt(built)?;
-                    startup.names.extend(tls.domains.iter().cloned());
+                    startup.names.extend(tls.names().cloned());
                     for info in built.store.infos() {
                         startup.names.extend(info.names.iter().cloned());
                     }

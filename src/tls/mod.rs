@@ -32,6 +32,40 @@
 //! # }
 //! ```
 //!
+//! # Certificates for IP addresses
+//!
+//! A client connecting by IP address sends no SNI, which cannot carry one, so a handshake
+//! without SNI gets a certificate for an IP address first, if the client can verify one. The
+//! handshake says nothing of *which* address was dialed: put certificates for an IPv4 and an
+//! IPv6 address on separate endpoints, each bound to its address. A certificate both endpoints
+//! order, like the domain's below, is still ordered and renewed once.
+//!
+//! ```rust,no_run
+//! # #[cfg(feature = "acme")] {
+//! use tachyon_web::Server;
+//! use tachyon_web::tls::{Acme, AcmeProfile, Tls};
+//!
+//! let tls = |ip: &str| {
+//!     Tls::new()
+//!         .store("/var/lib/tachyon/tls")
+//!         // 45 days, for clients that name the domain.
+//!         .acme(Acme::lets_encrypt().domains(["example.com"]))
+//!         // 6 days, for clients that dial the address.
+//!         .acme(
+//!             Acme::lets_encrypt()
+//!                 .profile(AcmeProfile::ShortLived)
+//!                 .domains([ip]),
+//!         )
+//! };
+//! let server = Server::new(axum::Router::new())
+//!     // Behind a cloud's 1:1 NAT, bind the private address instead; the certificate still
+//!     // names the public one.
+//!     .https("203.0.113.7:443", tls("203.0.113.7"))
+//!     .https("[2001:db8::7]:443", tls("2001:db8::7"))
+//!     .redirect("[::]:80");
+//! # }
+//! ```
+//!
 //! With a [`store`](Tls::store), self-signed keys persist across restarts, so a pin (or a
 //! TEE attestation binding its SHA-256) stays valid. Every certificate served, with its
 //! fingerprints and where it is used, is readable from [`ServerInfo`](crate::ServerInfo).
@@ -154,7 +188,7 @@ pub(crate) enum Source {
     SelfSigned(KeyAlgorithm),
     Pem {
         cert: Vec<u8>,
-        key: Vec<u8>,
+        key: zeroize::Zeroizing<Vec<u8>>,
     },
     PemFiles {
         cert: PathBuf,
@@ -193,8 +227,9 @@ impl Tls {
     }
 
     /// The DNS names (or IP literals) this endpoint serves. They become the SANs of generated
-    /// certificates, the identifiers of ACME orders, and the default host allow-list. A leading
-    /// `*.` is a wildcard for self-signed certificates only.
+    /// certificates, the identifiers of ACME orders that name none of their own
+    /// (`Acme::domains`), and, with those, the default host allow-list. A leading `*.` is a
+    /// wildcard for self-signed certificates only.
     #[must_use]
     pub fn domains(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.domains = names.into_iter().map(Into::into).collect();
@@ -226,7 +261,7 @@ impl Tls {
     pub fn pem(mut self, cert_chain: impl Into<Vec<u8>>, key: impl Into<Vec<u8>>) -> Self {
         self.sources.push(Source::Pem {
             cert: cert_chain.into(),
-            key: key.into(),
+            key: zeroize::Zeroizing::new(key.into()),
         });
         self
     }
@@ -242,15 +277,27 @@ impl Tls {
     }
 
     /// Adds a certificate issued and renewed in-process by an ACME CA. Needs a
-    /// [`store`](Self::store), [`domains`](Self::domains) (DNS names, or IP addresses under
-    /// [`AcmeProfile::ShortLived`]), and either a [`Server::redirect`](crate::Server::redirect)
-    /// listener on port 80 to answer HTTP-01, or this endpoint on port 443 to answer
-    /// [`AcmeChallenge::TlsAlpn01`].
+    /// [`store`](Self::store); names from [`Acme::domains`], or else [`domains`](Self::domains)
+    /// (DNS names, or IP addresses under [`AcmeProfile::ShortLived`]); and either a
+    /// [`Server::redirect`](crate::Server::redirect) listener on port 80 to answer HTTP-01, or
+    /// this endpoint on port 443 to answer [`AcmeChallenge::TlsAlpn01`].
     #[cfg(feature = "acme")]
     #[must_use]
     pub fn acme(mut self, acme: Acme) -> Self {
         self.sources.push(Source::Acme(acme));
         self
+    }
+
+    /// Every name this endpoint serves: its own, then those of certificates naming their own.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &String> {
+        #[cfg(feature = "acme")]
+        let own = self.sources.iter().flat_map(|source| match source {
+            Source::Acme(acme) => acme.names(&[]),
+            _ => &[],
+        });
+        #[cfg(not(feature = "acme"))]
+        let own = std::iter::empty();
+        self.domains.iter().chain(own)
     }
 }
 

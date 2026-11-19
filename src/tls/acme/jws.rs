@@ -19,11 +19,11 @@ pub(super) struct AccountKey {
 
 impl AccountKey {
     /// A fresh key and its PKCS#8 encoding, for the account cache.
-    pub(super) fn generate() -> Result<(Self, Vec<u8>), Failure> {
+    pub(super) fn generate() -> Result<(Self, zeroize::Zeroizing<Vec<u8>>), Failure> {
         let pkcs8 =
             EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
                 .map_err(|_| acme_error("account key generation failed"))?;
-        let pkcs8 = pkcs8.as_ref().to_vec();
+        let pkcs8 = zeroize::Zeroizing::new(pkcs8.as_ref().to_vec());
         Ok((Self::from_pkcs8(&pkcs8)?, pkcs8))
     }
 

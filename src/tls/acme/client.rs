@@ -5,7 +5,7 @@
 //! Every exchange is bounded by a timeout, a response cap and a polling deadline, so a stalled
 //! or hostile CA costs one failed attempt, never a hung renewal loop.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,14 +20,18 @@ use serde_json::{Map, Value, json};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use super::jws::AccountKey;
 use super::{AcmeChallenge, Failure, acme_error};
+use crate::telemetry_warn as warn;
 use crate::tls::der::{base64url, base64url_decode, parse_http_date, parse_rfc3339};
 
 const AGENT: &str = concat!("tachyon-web/", env!("CARGO_PKG_VERSION"));
 const REPLAY_NONCE: HeaderName = HeaderName::from_static("replay-nonce");
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// RFC 8305 §5: the head start one address gets before the next is tried alongside it.
+const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 const MAX_RESPONSE: usize = 1 << 20;
 const POLL_DEADLINE: Duration = Duration::from_mins(2);
 const POLL_DELAY_MAX: Duration = Duration::from_secs(10);
@@ -237,7 +241,7 @@ impl Client {
             .map_err(acme_error)?;
         let failed = |e: &dyn std::fmt::Display| acme_error(format!("{url}: {e}"));
         let exchange = async {
-            let tcp = TcpStream::connect((host, authority.port_u16().unwrap_or(443)))
+            let tcp = connect_tcp(host, authority.port_u16().unwrap_or(443))
                 .await
                 .map_err(|e| failed(&e))?;
             let tls = self
@@ -321,6 +325,54 @@ impl Client {
     }
 }
 
+/// Connects to `host` by racing its addresses (RFC 8305), so a blackholed IPv6 route cannot
+/// hold a working IPv4 one past the request timeout, as trying them one by one would.
+async fn connect_tcp(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    // §4: alternate the families, the resolver's preferred one first.
+    let lead_v6 = resolved.first().is_some_and(SocketAddr::is_ipv6);
+    let (lead, other): (Vec<_>, Vec<_>) = resolved
+        .into_iter()
+        .partition(|addr| addr.is_ipv6() == lead_v6);
+    let mut other = other.into_iter();
+    let mut ordered = Vec::new();
+    for addr in lead {
+        ordered.push(addr);
+        ordered.extend(other.next());
+    }
+    ordered.extend(other);
+
+    let mut addrs = ordered.into_iter();
+    let mut attempts = JoinSet::new();
+    let mut last_error = None;
+    loop {
+        let started = addrs
+            .next()
+            .map(|addr| attempts.spawn(TcpStream::connect(addr)));
+        let finished = if started.is_some() {
+            // A failure ends the head start early; otherwise the next address joins the race.
+            match tokio::time::timeout(CONNECTION_ATTEMPT_DELAY, attempts.join_next()).await {
+                Ok(finished) => finished,
+                Err(_) => continue,
+            }
+        } else {
+            attempts.join_next().await
+        };
+        match finished {
+            Some(Ok(Ok(stream))) => return Ok(stream),
+            Some(Ok(Err(e))) => last_error = Some(e),
+            Some(Err(e)) => last_error = Some(std::io::Error::other(e)),
+            None => break,
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{host} has no address"),
+        )
+    }))
+}
+
 /// An account's cached key and URL, in the JSON `instant-acme` wrote, so accounts carry over.
 pub(super) struct Credentials {
     kid: String,
@@ -328,11 +380,19 @@ pub(super) struct Credentials {
 }
 
 impl Credentials {
+    /// The account URL these credentials sign as.
+    pub(super) fn url(&self) -> &str {
+        &self.kid
+    }
+
     pub(super) fn parse(json: &[u8]) -> Result<Self, Failure> {
-        let value: Value =
+        let mut value: Value =
             serde_json::from_slice(json).map_err(|e| acme_error(format!("credentials: {e}")))?;
-        let pkcs8 = base64url_decode(text(&value, "key_pkcs8")?)
-            .ok_or_else(|| acme_error("credentials: key_pkcs8 is not base64url"))?;
+        let pkcs8 = base64url_decode(text(&value, "key_pkcs8")?).map(Zeroizing::new);
+        if let Some(Value::String(key)) = value.get_mut("key_pkcs8") {
+            key.zeroize();
+        }
+        let pkcs8 = pkcs8.ok_or_else(|| acme_error("credentials: key_pkcs8 is not base64url"))?;
         Ok(Self {
             kid: text(&value, "id")?.to_owned(),
             key: AccountKey::from_pkcs8(&pkcs8)?,
@@ -380,10 +440,6 @@ impl Account {
         self.client.caa_identity.as_deref()
     }
 
-    pub(super) fn into_client(self) -> Client {
-        self.client
-    }
-
     /// Whether the CA still holds this account as `valid` (§7.1.2): not deactivated, revoked,
     /// or unknown to it.
     pub(super) async fn is_valid(&mut self) -> Result<bool, Failure> {
@@ -407,7 +463,7 @@ impl Account {
     pub(super) async fn register(
         mut client: Client,
         contact: &[String],
-    ) -> Result<(Self, Vec<u8>), Failure> {
+    ) -> Result<(Self, Zeroizing<String>), Failure> {
         let (key, pkcs8) = AccountKey::generate()?;
         let url = client.new_account.clone();
         let payload = json!({"termsOfServiceAgreed": true, "contact": contact});
@@ -415,11 +471,17 @@ impl Account {
             .post(&key, None, &url, Some(&payload))
             .await?
             .location()?;
-        let credentials = json!({"id": kid, "key_pkcs8": base64url(&pkcs8)});
-        Ok((
-            Self { client, key, kid },
-            credentials.to_string().into_bytes(),
-        ))
+        // Written by hand into one sized buffer: `json!` and its serializer leave copies of the
+        // key behind.
+        let key_pkcs8 = Zeroizing::new(base64url(&pkcs8));
+        let id = Value::String(kid.clone()).to_string();
+        let mut credentials = Zeroizing::new(String::with_capacity(
+            id.len().saturating_add(key_pkcs8.len()).saturating_add(24),
+        ));
+        for part in [r#"{"id":"#, &id, r#","key_pkcs8":""#, &key_pkcs8, r#""}"#] {
+            credentials.push_str(part);
+        }
+        Ok((Self { client, key, kid }, credentials))
     }
 
     async fn post(&mut self, url: &str, payload: Option<&Value>) -> Result<Response, Failure> {
@@ -472,12 +534,20 @@ impl Account {
         }
         let url = self.client.new_order.clone();
         let mut response = self.post_any(&url, Some(&payload.clone().into())).await?;
-        // A predecessor already replaced by an earlier, abandoned order: order afresh.
-        if response.status == StatusCode::CONFLICT
-            && response.problem_type().as_deref()
-                == Some("urn:ietf:params:acme:error:alreadyReplaced")
+        // The CA may refuse `replaces` itself: the predecessor already replaced by an abandoned
+        // order, or ordered by an account since replaced (Boulder answers `unauthorized`). Either
+        // would refuse every renewal until the certificate expired, so order afresh. A rate
+        // limit is not about `replaces`, and ordering without it only meets stricter ones.
+        if response.status.is_client_error()
+            && response.status != StatusCode::TOO_MANY_REQUESTS
             && payload.remove("replaces").is_some()
         {
+            // CA-supplied text: `Debug` escapes it for the log.
+            warn!(
+                "[acme] the CA refused the order as a renewal ({} {:?}); ordering afresh",
+                response.status,
+                response.problem_type().unwrap_or_default()
+            );
             response = self.post_any(&url, Some(&payload.into())).await?;
         }
         let response = response.success()?;
@@ -632,5 +702,31 @@ mod tests {
         let credentials = Credentials::parse(cached).unwrap();
         assert_eq!(credentials.kid, "https://ca.example/acct/1");
         assert!(Credentials::parse(br#"{"id":"x","key_pkcs8":"AAAA"}"#).is_err());
+    }
+
+    /// `localhost` names both families; a listener on just one is still reached, and a port
+    /// nothing listens on fails rather than hangs.
+    #[tokio::test]
+    async fn connects_over_whichever_family_answers() {
+        let v6 = rand::random::<bool>();
+        let ip: IpAddr = if v6 {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        };
+        let resolved = tokio::net::lookup_host(("localhost", 0)).await.unwrap();
+        let (true, Ok(listener)) = (
+            resolved.into_iter().any(|addr| addr.ip() == ip),
+            tokio::net::TcpListener::bind((ip, 0)).await,
+        ) else {
+            return; // This host's `localhost` lacks that family.
+        };
+        let port = listener.local_addr().unwrap().port();
+        let stream = connect_tcp("localhost", port).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap().ip(), ip);
+
+        drop(listener);
+        let closed = tokio::time::timeout(REQUEST_TIMEOUT, connect_tcp("localhost", port));
+        assert!(closed.await.unwrap().is_err());
     }
 }

@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/tachyon-web.svg)](https://crates.io/crates/tachyon-web)
 [![Docs.rs](https://img.shields.io/docsrs/tachyon-web)](https://docs.rs/tachyon-web)
 [![License](https://img.shields.io/badge/license-0BSD%20OR%20Apache--2.0-8da0cb.svg)](#license)
-[![Rust](https://img.shields.io/badge/rust-1.94%2B-orange.svg)](#minimum-supported-rust-version)
+[![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](#minimum-supported-rust-version)
 
 Tachyon-Web serves an [Axum](https://github.com/tokio-rs/axum) app. Write the app against your
 own `axum` 0.8 dependency exactly as you already would — `Router`, extractors, middleware and Tower
@@ -127,12 +127,56 @@ let tls = Tls::new()
     .acme(Acme::lets_encrypt().profile(AcmeProfile::ShortLived));
 ```
 
+`Acme::domains` gives one certificate its own names, so an endpoint can carry several, each with
+its own key and profile. A client dialing an IP address sends no SNI and gets the certificate
+for an address; the handshake doesn't say which one, so an IPv4 and an IPv6 certificate go on
+separate endpoints, each bound to its address. A certificate both endpoints order is ordered
+and renewed once.
+
+```rust,no_run
+use tachyon_web::Server;
+use tachyon_web::tls::{Acme, AcmeProfile, Tls};
+
+let tls = |ip: &str| {
+    Tls::new()
+        .store("/var/lib/tachyon/tls")
+        .acme(Acme::lets_encrypt().domains(["example.com"])) // 45 days, P-256
+        .acme(Acme::lets_encrypt().profile(AcmeProfile::ShortLived).domains([ip])) // 6 days
+};
+let server = Server::new(axum::Router::new())
+    // Behind a cloud's 1:1 NAT, bind the private address instead; the certificate still
+    // names the public one.
+    .https("203.0.113.7:443", tls("203.0.113.7"))
+    .https("[2001:db8::7]:443", tls("2001:db8::7"))
+    .redirect("[::]:80");
+```
+
 Names are validated over HTTP-01 on the `.redirect` listener by default.
 `Acme::challenge(AcmeChallenge::TlsAlpn01)` validates on port 443 instead
 ([RFC 8737](https://www.rfc-editor.org/rfc/rfc8737)), with no port-80 listener. An account the CA
 no longer knows, or has deactivated, is replaced by a new one. The account URL is logged as the
 CAA record that lets only it issue for your names ([RFC 8657](https://www.rfc-editor.org/rfc/rfc8657)),
-and `ServerInfo::renewals` reports it with each certificate's next renewal and last error.
+and `ServerInfo::renewals` reports it with each certificate's expiry, next renewal and last error.
+
+### ACME in production
+
+Renewal retries on its own, never waiting past half of what is left of the certificate being
+served. What it cannot fix is the deployment:
+
+- **Get one issuance through `Acme::lets_encrypt_staging()` first.** Production's rate limits
+  can lock a misconfigured server out for a week.
+- **Every A *and* AAAA record must reach this server.** Let's Encrypt validates over IPv6
+  whenever a name has an AAAA record. Bind `[::]` (on Linux this also accepts IPv4 unless
+  `net.ipv6.bindv6only=1`), or remove the AAAA record.
+- **Don't filter the validation port by source IP.** Validation comes from several unpublished
+  vantage points.
+- **Keep `Tls::store` on persistent, backed-up storage.** It holds the account and the
+  certificates. Losing it means re-registering and re-issuing, outside the renewal exemption
+  from rate limits. Give each running process its own: orders and account registration are
+  coordinated within a process, not across processes sharing a directory.
+- **Monitor `ServerInfo::renewals`.** Alert when an entry has a `last_error` and its `not_after`
+  is near; the `RenewalStatus` docs show a health check. Without the `tracing` feature and a
+  subscriber, ACME logs nothing.
 
 TLS lets a client say which *algorithms* it verifies, not which *trust anchor* it wants — so a
 browser that verifies P-521 would get a pinned P-521 certificate placed before the CA-issued one,
@@ -228,7 +272,7 @@ is therefore not FIPS-approved; TLS on the eepsite is.
 
 ## Minimum supported Rust version
 
-Rust 1.94. Raising it is not a breaking change, and is noted in the changelog.
+Rust 1.95. Raising it is not a breaking change, and is noted in the changelog.
 
 ## License
 

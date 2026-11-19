@@ -12,7 +12,9 @@
 //! # What this needs before it will work
 //!
 //! - **Every name in `DOMAINS` must already resolve to this machine.** The CA validates by
-//!   fetching a URL from the public internet; nothing else substitutes for working DNS.
+//!   fetching a URL from the public internet; nothing else substitutes for working DNS. With
+//!   an AAAA record, Let's Encrypt validates over IPv6, so bind `[::]` (dual-stack on Linux by
+//!   default) rather than `0.0.0.0`, as below.
 //! - **Port 80 must be reachable from the internet**, not just open locally. That is where the
 //!   HTTP-01 challenge is answered. Port 443 must be reachable for anyone to use the result.
 //!   With `.challenge(AcmeChallenge::TlsAlpn01)` the CA validates on port 443 instead, and the
@@ -72,9 +74,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .max_active_requests(512)
                 .max_tls_handshakes(512),
         )
-        .https("0.0.0.0:443", tls)
+        .https("[::]:443", tls)
         // Answers HTTP-01 challenges, and redirects everything else to HTTPS.
-        .redirect("0.0.0.0:80")
+        .redirect("[::]:80")
         .serve()
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

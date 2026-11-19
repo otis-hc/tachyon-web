@@ -8,6 +8,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## [Unreleased]
+
+## [0.2.0] - 2026-11-19
+
+### Added
+
+- `RenewalStatus::not_after`: when the ACME certificate being served expires, so one status
+  answers whether a failing renewal is urgent. The `RenewalStatus` docs show a health check, and
+  the README a production checklist for ACME.
+- `Acme::domains`: the names one ACME certificate orders, in place of the endpoint's
+  `Tls::domains`, so one endpoint can serve CA certificates for different names, each with its own
+  key and profile — say, a 45-day P-256 certificate for the domain and a 6-day one for the IP
+  address. Its names join the host allow-list.
+
+### Changed
+
+- More proxy headers are stripped from untrusted peers: `Forwarded-For`, `Front-End-Https`,
+  `X-Forwarded`, `X-Forwarded-Scheme`, `X-Forwarded-Ssl`, `X-Forwarded-Uri`, `X-Original-Uri`
+  and `X-Url-Scheme`, which common frameworks read to decide the client's scheme or path.
+  Underscore spellings (`X_Forwarded_For`) are stripped too, as CGI-style backends read them
+  as the hyphenated header.
+- Private keys this crate copies — `Tls::pem` keys, key files read from the store, generated
+  keys and ACME account credentials — are wiped from memory when dropped (`zeroize`).
+- Smaller dependency tree: TLS builds no longer pull in `log` (tokio-rustls `logging` dropped),
+  and the unused tokio `fs` and `io-util` features are no longer requested.
+- The minimum supported Rust version is 1.95, up from 1.94.
+- A handshake without SNI — a client dialing an IP address — gets a certificate issued or
+  generated for an IP address before falling back to the first one it can verify, whatever order
+  the certificates were added in.
+- The `lets_encrypt` example binds `[::]` rather than `0.0.0.0`: Let's Encrypt validates over
+  IPv6 whenever a name has an AAAA record.
+- The store keeps each certificate and its key as one `{stem}.pem`, replaced by a single rename,
+  for ACME and self-signed certificates alike. Before, a crash or full disk between the two
+  writes left no usable pair, so the next start had to issue anew before serving HTTPS. The
+  `.crt` and `.key` pair earlier versions wrote is still read, and removed once replaced; a
+  downgrade does not read the `.pem` and issues a new certificate.
+
+### Fixed
+
+- An ACME renewal the CA refuses *as a renewal* is ordered afresh, without `replaces`. Before,
+  only `alreadyReplaced` was retried: a predecessor ordered by an account since replaced, which
+  Boulder refuses as `unauthorized`, failed every renewal until the certificate expired.
+- A failed ACME order never waits more than half the served certificate's remaining life, even
+  when the CA's `Retry-After` (honoured up to 7 days) asks for longer. Before, one long
+  `Retry-After` near the renewal deadline could outlast a 6-day certificate.
+- An ACME account the store cannot cache (a full or read-only disk) is kept in memory, and
+  written once the store accepts it, rather than a new one registered on every retry until the
+  CA's new-account rate limit blocks renewal.
+- ACME endpoints starting together with an empty store share one account. Before, each
+  registered its own, spending the CA's new-account rate limit (10 per IP per 3 hours at
+  Let's Encrypt) and leaving all but one account uncached.
+- ACME orders sharing a name take turns. Before, two certificates for the same name (say, one
+  per key type) issuing at once could overwrite each other's TLS-ALPN-01 challenge, withdraw an
+  HTTP-01 token from a validation the CA shares between them, or be handed one shared order.
+- ACME renewal waits by the wall clock, checked hourly. A host suspended or paused mid-wait, or
+  a clock corrected after boot, no longer delays a renewal by the time it lost.
+- The ACME client races the CA's IPv6 and IPv4 addresses (RFC 8305) instead of trying them in
+  turn, so a blackholed IPv6 route no longer runs every request into its 30-second timeout.
+- An issued ACME certificate that does not cover exactly the ordered names is refused, rather
+  than served until the next start refuses it from the cache.
+- JA4 fingerprinting unwraps a fragmented `ClientHello` incrementally: a client sending it as
+  many tiny TLS records no longer costs the server time quadratic in its size.
+- The certificate store fsyncs its directory after replacing a file, so a crash cannot roll a
+  freshly written key or certificate back to the old one.
+- The certificate store reads through the file it checked: a name swapped for a link between
+  the check and the read is refused, and the read itself stops at 1 MiB.
+
 ## [0.1.0] - 2026-11-09
 
 ### Added
@@ -231,5 +298,6 @@ against your own `axum` 0.8 dependency.
 - `tls12-legacy` feature to additionally offer TLS 1.2.
 - `cnsa` feature for the CNSA 2.0 profile; it excludes `acme`, `tls12-legacy`, `tor` and `i2p`.
 
+[0.2.0]: https://crates.io/crates/tachyon-web/0.2.0
 [0.1.0]: https://crates.io/crates/tachyon-web/0.1.0
 [0.0.3]: https://crates.io/crates/tachyon-web/0.0.3

@@ -431,7 +431,7 @@ fn base64(data: &[u8], alphabet: &[u8; 64], pad: bool) -> Vec<u8> {
 /// Unpadded base64url (RFC 4648 §5), as JOSE (RFC 7515 §2) writes it.
 #[cfg(feature = "acme")]
 pub(crate) fn base64url(data: &[u8]) -> String {
-    String::from_utf8_lossy(&base64(data, BASE64URL, false)).into_owned()
+    String::from_utf8(base64(data, BASE64URL, false)).unwrap_or_default()
 }
 
 /// Decodes unpadded base64url, rejecting padding, foreign characters and non-zero trailing bits.
@@ -452,14 +452,30 @@ pub(crate) fn base64url_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 /// Encodes DER as one PEM block (RFC 7468 §2: 64-column base64 lines).
+///
+/// Built in one exactly-sized buffer, and the intermediate base64 is wiped, so a private key
+/// leaves no copy behind once the caller wipes the result.
 pub(crate) fn pem_encode(label: &str, der: &[u8]) -> String {
-    let base64 = base64(der, BASE64, true);
-    let mut pem = format!("-----BEGIN {label}-----\n");
+    let base64 = zeroize::Zeroizing::new(base64(der, BASE64, true));
+    // "-----BEGIN " "-----\n" "-----END " "-----\n" around the label twice, and a newline per line.
+    let size = label
+        .len()
+        .saturating_mul(2)
+        .saturating_add(32)
+        .saturating_add(base64.len())
+        .saturating_add(base64.len().div_ceil(64));
+    let mut pem = String::with_capacity(size);
+    for part in ["-----BEGIN ", label, "-----\n"] {
+        pem.push_str(part);
+    }
     for line in base64.chunks(64) {
-        pem.push_str(&String::from_utf8_lossy(line));
+        pem.push_str(std::str::from_utf8(line).unwrap_or_default());
         pem.push('\n');
     }
-    pem + "-----END " + label + "-----\n"
+    for part in ["-----END ", label, "-----\n"] {
+        pem.push_str(part);
+    }
+    pem
 }
 
 #[cfg(test)]

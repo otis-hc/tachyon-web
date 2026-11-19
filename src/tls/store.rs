@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use zeroize::Zeroizing;
 
 const MAX_FILE_SIZE: u64 = 1024 * 1024;
 
@@ -31,26 +32,100 @@ impl Store {
         })
     }
 
-    /// Reads `name`, or `None` if it does not exist.
-    pub(crate) fn read(&self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+    /// Reads `name`, or `None` if it does not exist. Wiped on drop: most files hold keys.
+    pub(crate) fn read(&self, name: &str) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
+        use std::io::Read as _;
+
         let path = self.dir.join(name);
-        let metadata = match fs::symlink_metadata(&path) {
+        let rejected = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} is not a regular file or exceeds 1 MiB", path.display()),
+            )
+        };
+        let linked = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        if !metadata.file_type().is_file() || metadata.len() > MAX_FILE_SIZE {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("{} is not a regular file or exceeds 1 MiB", path.display()),
-            ));
+        if !linked.file_type().is_file() {
+            return Err(rejected());
         }
-        fs::read(path).map(Some)
+        let file = fs::File::open(&path)?;
+        let opened = file.metadata()?;
+        // The name may have been swapped for a link between the `lstat` and the `open`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if (opened.dev(), opened.ino()) != (linked.dev(), linked.ino()) {
+                return Err(rejected());
+            }
+        }
+        if !opened.is_file() || opened.len() > MAX_FILE_SIZE {
+            return Err(rejected());
+        }
+        // Sized up front: a buffer outgrown while reading is freed unwiped.
+        let size = usize::try_from(opened.len()).unwrap_or(0).saturating_add(1);
+        let mut contents = Zeroizing::new(Vec::with_capacity(size));
+        let _ = file
+            .take(MAX_FILE_SIZE.saturating_add(1))
+            .read_to_end(&mut contents)?;
+        if u64::try_from(contents.len()).map_or(true, |len| len > MAX_FILE_SIZE) {
+            return Err(rejected());
+        }
+        Ok(Some(contents))
     }
 
     /// Atomically replaces `name` with `contents`, owner-only from the moment it exists.
     pub(crate) fn write(&self, name: &str, contents: &[u8]) -> std::io::Result<()> {
         write_private_file(&self.dir.join(name), contents)
+    }
+
+    /// Where `name` is kept.
+    #[cfg(feature = "acme")]
+    pub(crate) fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    /// The PEM chain and key stored under `stem`: `{stem}.pem`, or else the `{stem}.crt` and
+    /// `{stem}.key` pair earlier versions wrote. `None` if there is neither.
+    pub(crate) fn read_certified(&self, stem: &str) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
+        if let Some(pem) = self.read(&format!("{stem}.pem"))? {
+            return Ok(Some(pem));
+        }
+        let (Some(cert), Some(key)) = (
+            self.read(&format!("{stem}.crt"))?,
+            self.read(&format!("{stem}.key"))?,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(Zeroizing::new(
+            [cert.as_slice(), b"\n", key.as_slice()].concat(),
+        )))
+    }
+
+    /// Stores `chain` and `key` under `stem` as one `{stem}.pem`, replaced by a single rename so
+    /// no crash can leave a certificate beside another's key, then removes any earlier pair.
+    pub(crate) fn write_certified(
+        &self,
+        stem: &str,
+        chain: &str,
+        key: &str,
+    ) -> std::io::Result<()> {
+        let mut pem = Zeroizing::new(String::with_capacity(
+            chain.len().saturating_add(key.len()).saturating_add(1),
+        ));
+        pem.push_str(chain);
+        if !chain.ends_with('\n') {
+            pem.push('\n');
+        }
+        pem.push_str(key);
+        self.write(&format!("{stem}.pem"), pem.as_bytes())?;
+        // Never read again once the `.pem` exists; removed so no stale key lingers.
+        for legacy in ["crt", "key"] {
+            let _ = fs::remove_file(self.dir.join(format!("{stem}.{legacy}")));
+        }
+        Ok(())
     }
 }
 
@@ -96,7 +171,11 @@ fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
             file.write_all(contents)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temp_path, path)
+            fs::rename(&temp_path, path)?;
+            // Persists the rename itself, so a crash cannot roll back to the old file.
+            #[cfg(unix)]
+            fs::File::open(parent)?.sync_all()?;
+            Ok(())
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp_path);
@@ -183,5 +262,45 @@ mod tests {
         std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o750))
             .expect("loosen permissions");
         assert!(Store::open(&store).is_err());
+    }
+
+    /// A certificate and its key are one file, so one rename replaces both; the pair earlier
+    /// versions wrote is still read, and removed once superseded.
+    #[test]
+    fn a_certificate_and_its_key_are_stored_as_one() {
+        let dir = tempfile::tempdir().expect("create temp directory");
+        let store = Store::open(&dir.path().join("certs")).expect("fresh store");
+        let stem = format!("{:x}", rand::random::<u64>());
+        let blob = |label: &str| format!("{label}{:x}", rand::random::<u128>());
+        let (cert, key) = (blob("cert"), blob("key"));
+        assert!(store.read_certified(&stem).expect("readable").is_none());
+
+        store
+            .write(&format!("{stem}.crt"), cert.as_bytes())
+            .expect("legacy cert");
+        store
+            .write(&format!("{stem}.key"), key.as_bytes())
+            .expect("legacy key");
+        let legacy = store
+            .read_certified(&stem)
+            .expect("readable")
+            .expect("legacy pair");
+        assert_eq!(*legacy, format!("{cert}\n{key}").into_bytes());
+
+        let (cert, key) = (blob("cert"), blob("key"));
+        store.write_certified(&stem, &cert, &key).expect("write");
+        let stored = store
+            .read_certified(&stem)
+            .expect("readable")
+            .expect("combined");
+        assert_eq!(*stored, format!("{cert}\n{key}").into_bytes());
+        for legacy in ["crt", "key"] {
+            assert!(
+                store
+                    .read(&format!("{stem}.{legacy}"))
+                    .expect("readable")
+                    .is_none()
+            );
+        }
     }
 }

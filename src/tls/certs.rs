@@ -1,6 +1,7 @@
 //! Loading, generating and persisting an endpoint's certificates, picking one per handshake,
 //! and the [`CertificateInfo`] published about each.
 
+use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
@@ -8,6 +9,7 @@ use rustls::SignatureScheme;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
+use zeroize::Zeroizing;
 
 use super::store::Store;
 use super::{KeyAlgorithm, Source, Tls, TlsPolicy, backend, der, pem, x509};
@@ -95,6 +97,8 @@ struct Loaded {
     key: Arc<CertifiedKey>,
     info: Arc<CertificateInfo>,
     schemes: Vec<SignatureScheme>,
+    /// Names an IP address.
+    addressed: bool,
 }
 
 /// One certificate source's current certificate. ACME replaces its contents on renewal.
@@ -112,8 +116,14 @@ impl Slot {
             .into_iter()
             .filter(|scheme| key.key.choose_scheme(&[*scheme]).is_some())
             .collect();
+        let addressed = info.names.iter().any(|name| name.parse::<IpAddr>().is_ok());
         if let Ok(mut slot) = self.0.write() {
-            *slot = Some(Loaded { key, info, schemes });
+            *slot = Some(Loaded {
+                key,
+                info,
+                schemes,
+                addressed,
+            });
         }
     }
 
@@ -179,11 +189,13 @@ impl ResolvesServerCert for CertStore {
         }
         let offered = hello.signature_schemes();
         let verifiable = |loaded: &Loaded| loaded.schemes.iter().any(|s| offered.contains(s));
-        // A certificate for the requested name wins; otherwise any verifiable one, as every
+        // A certificate for the requested name wins; without SNI, which cannot carry an
+        // address (RFC 6066 §3), one for an IP address; otherwise any verifiable one, as every
         // server with a default certificate does.
-        hello
-            .server_name()
-            .and_then(|name| self.first(|loaded| loaded.info.covers(name) && verifiable(loaded)))
+        let name = hello.server_name();
+        let wanted =
+            |loaded: &Loaded| name.map_or(loaded.addressed, |name| loaded.info.covers(name));
+        self.first(|loaded| wanted(loaded) && verifiable(loaded))
             .or_else(|| self.first(verifiable))
     }
 }
@@ -191,25 +203,23 @@ impl ResolvesServerCert for CertStore {
 /// Rejects a [`Tls`] that cannot work, before anything is bound.
 pub(crate) fn validate(tls: &Tls, anonymous: bool) -> Result<(), Error> {
     if let Some(name) = tls
-        .domains
-        .iter()
+        .names()
         .find(|name| !crate::server::security::valid_host_entry(name))
     {
         return Err(Error::config(format!(
-            "Tls::domains: {name:?} is not a DNS name, `*.` wildcard or IP literal"
+            "domains: {name:?} is not a DNS name, `*.` wildcard or IP literal"
         )));
     }
     if tls.sources.is_empty() {
         return Err(Error::config("a Tls set needs at least one certificate"));
     }
-    let needs_domains = !anonymous
-        && tls
-            .sources
-            .iter()
-            .any(|source| !matches!(source, Source::Pem { .. } | Source::PemFiles { .. }));
-    if needs_domains && tls.domains.is_empty() {
+    let self_signed = tls
+        .sources
+        .iter()
+        .any(|source| matches!(source, Source::SelfSigned(_)));
+    if self_signed && !anonymous && tls.domains.is_empty() {
         return Err(Error::config(
-            "self-signed and ACME certificates need names: call Tls::domains",
+            "self-signed certificates need names: call Tls::domains",
         ));
     }
     #[cfg(feature = "acme")]
@@ -227,7 +237,13 @@ pub(crate) fn validate(tls: &Tls, anonymous: bool) -> Result<(), Error> {
                 "ACME needs a certificate store: call Tls::store",
             ));
         }
-        acme.validate(&tls.domains)?;
+        let names = acme.names(&tls.domains);
+        if names.is_empty() {
+            return Err(Error::config(
+                "ACME certificates need names: call Tls::domains or Acme::domains",
+            ));
+        }
+        acme.validate(names)?;
     }
     Ok(())
 }
@@ -279,7 +295,7 @@ pub(crate) fn build(
                 let manager = super::acme::Manager::new(
                     config,
                     store.clone(),
-                    names.to_vec(),
+                    config.names(names).to_vec(),
                     policy,
                     slot.clone(),
                     endpoints.clone(),
@@ -380,8 +396,8 @@ fn provided(
     )
 }
 
-fn read_pem(path: &std::path::Path) -> Result<Vec<u8>, Error> {
-    std::fs::read(path).map_err(|e| {
+fn read_pem(path: &std::path::Path) -> Result<Zeroizing<Vec<u8>>, Error> {
+    std::fs::read(path).map(Zeroizing::new).map_err(|e| {
         Error::Io(std::io::Error::new(
             e.kind(),
             format!("{}: {e}", path.display()),
@@ -399,7 +415,6 @@ fn self_signed(
     endpoints: &[String],
 ) -> Result<(CertifiedKey, CertificateInfo), Error> {
     let stem = format!("self-signed-{}-{}", alg.tag(), names_id(names));
-    let (cert_file, key_file) = (format!("{stem}.crt"), format!("{stem}.key"));
     let certify_pem = |cert: &[u8], key: &[u8]| {
         certify(
             pem::certs(cert)?,
@@ -412,9 +427,9 @@ fn self_signed(
     };
 
     if let Some(store) = store
-        && let (Some(cert), Some(key)) = (store.read(&cert_file)?, store.read(&key_file)?)
+        && let Some(pem) = store.read_certified(&stem)?
     {
-        match certify_pem(&cert, &key) {
+        match certify_pem(&pem, &pem) {
             Ok(loaded) if loaded.1.not_after > SystemTime::now() => return Ok(loaded),
             Ok(_) => crate::telemetry_warn!("[tls] stored {stem} has expired; regenerating"),
             Err(e) => crate::telemetry_warn!("[tls] stored {stem} is unusable ({e}); regenerating"),
@@ -425,8 +440,7 @@ fn self_signed(
     let cert = x509::self_signed(names, &*signer, alg)?;
     let cert_pem = der::pem_encode("CERTIFICATE", &cert);
     if let Some(store) = store {
-        store.write(&key_file, key.as_bytes())?;
-        store.write(&cert_file, cert_pem.as_bytes())?;
+        store.write_certified(&stem, &cert_pem, &key)?;
     }
     certify_pem(cert_pem.as_bytes(), key.as_bytes())
 }
@@ -435,9 +449,9 @@ fn self_signed(
 pub(crate) fn generate(
     alg: KeyAlgorithm,
     policy: &TlsPolicy,
-) -> Result<(String, Arc<dyn rustls::sign::SigningKey>), Error> {
+) -> Result<(Zeroizing<String>, Arc<dyn rustls::sign::SigningKey>), Error> {
     let pkcs8 = backend::generate_key(alg)?;
-    let pem = der::pem_encode("PRIVATE KEY", pkcs8.secret_pkcs8_der());
+    let pem = Zeroizing::new(der::pem_encode("PRIVATE KEY", pkcs8.secret_pkcs8_der()));
     let signer = policy
         .provider()
         .key_provider

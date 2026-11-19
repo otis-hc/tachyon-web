@@ -109,16 +109,29 @@ pub(crate) enum Transport {
 #[derive(Debug)]
 pub(crate) struct Capture {
     transport: Transport,
-    /// `None` once the `ClientHello` was fingerprinted, or never can be.
-    pending: Option<Vec<u8>>,
+    /// `None` once the `ClientHello` was fingerprinted, or never can be, which frees its
+    /// buffers for the rest of the connection.
+    pending: Option<Pending>,
     ja4: Option<Ja4>,
+}
+
+#[derive(Debug)]
+struct Pending {
+    read: Vec<u8>,
+    /// TCP: how much of `read` is unwrapped into `messages`.
+    unwrapped: usize,
+    messages: Vec<u8>,
 }
 
 impl Capture {
     pub(crate) const fn new(transport: Transport) -> Self {
         Self {
             transport,
-            pending: Some(Vec::new()),
+            pending: Some(Pending {
+                read: Vec::new(),
+                unwrapped: 0,
+                messages: Vec::new(),
+            }),
             ja4: None,
         }
     }
@@ -128,18 +141,19 @@ impl Capture {
         let Some(pending) = &mut self.pending else {
             return;
         };
-        pending.extend_from_slice(data);
+        pending.read.extend_from_slice(data);
         let ja4 = match self.transport {
             Transport::Tcp => {
-                reassemble(pending).map(|record| record.map(|r| ja4::parse_ja4(&r, false)))
+                reassemble(&pending.read, &mut pending.unwrapped, &mut pending.messages)
+                    .map(|record| record.map(|r| ja4::parse_ja4(&r, false)))
             }
             #[cfg(feature = "http3")]
             Transport::Quic => {
-                client_hello(pending).map(|hello| hello.map(|h| ja4::parse_ja4(h, true)))
+                client_hello(&pending.read).map(|hello| hello.map(|h| ja4::parse_ja4(h, true)))
             }
         };
         match ja4 {
-            Ok(None) if pending.len() <= MAX_PENDING => return,
+            Ok(None) if pending.read.len() <= MAX_PENDING => return,
             Ok(Some(ja4)) => self.ja4 = ja4.map(Ja4),
             Ok(None) | Err(Unfit) => {}
         }
@@ -238,26 +252,32 @@ fn client_hello(messages: &[u8]) -> Result<Option<&[u8]>, Unfit> {
 }
 
 /// The `ClientHello` as the one record [`ja4::parse_ja4`] takes, once the TLS records in
-/// `records` (RFC 8446 §5.1) hold all of it.
-fn reassemble(mut records: &[u8]) -> Result<Option<Vec<u8>>, Unfit> {
-    let mut messages = Vec::new();
-    while let Some((&[kind, _, _, high, low], rest)) = records.split_first_chunk::<5>() {
+/// `records` (RFC 8446 §5.1) hold all of it. Only records completed since the last call are
+/// unwrapped into `messages`, so a peer sending many tiny records costs linear time.
+fn reassemble(
+    records: &[u8],
+    unwrapped: &mut usize,
+    messages: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>, Unfit> {
+    let mut rest = records.get(*unwrapped..).unwrap_or_default();
+    while let Some((&[kind, _, _, high, low], body)) = rest.split_first_chunk::<5>() {
         if kind != HANDSHAKE_RECORD {
             return Err(Unfit);
         }
-        let Some((fragment, rest)) =
-            rest.split_at_checked(usize::from(u16::from_be_bytes([high, low])))
+        let Some((fragment, after)) =
+            body.split_at_checked(usize::from(u16::from_be_bytes([high, low])))
         else {
             break;
         };
         messages.extend_from_slice(fragment);
-        if let Some(hello) = client_hello(&messages)? {
+        if let Some(hello) = client_hello(messages)? {
             let len = u16::try_from(hello.len()).map_err(|_| Unfit)?;
             return Ok(Some(
                 [&[HANDSHAKE_RECORD, 3, 1][..], &len.to_be_bytes(), hello].concat(),
             ));
         }
-        records = rest;
+        *unwrapped = records.len().saturating_sub(after.len());
+        rest = after;
     }
     Ok(None)
 }
