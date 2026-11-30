@@ -57,9 +57,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let app = Router::new().route("/", get(mirrors));
 
     let onion = OnionConfig::new("tachyon-example")
-        // Persist keys and state next to the example instead of Arti's default directories.
-        .state_dir("./.tachyon-tor/state")
-        .cache_dir("./.tachyon-tor/cache")
+        // Keys, guards and the directory cache; the address shows up after a few minutes.
+        .data_dir("./.tachyon-tor")
         .tls(
             Tls::new()
                 .store("./.tachyon-tor/tls")

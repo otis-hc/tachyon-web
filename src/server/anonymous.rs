@@ -89,6 +89,22 @@ pub(crate) fn acceptor(
     Ok(Some(Acceptor::from(built.config)))
 }
 
+/// Rejects nicknames that could escape the data directory in `<data_dir>/<nickname>.<ext>`.
+pub(crate) fn validate_nickname(kind: &str, nickname: &str) -> Result<(), crate::Error> {
+    // Both separators by hand on every platform; `components()` covers empty, `.`, `..`, and
+    // Windows drive prefixes like `C:`, which `Path::join` treats as absolute.
+    let mut components = std::path::Path::new(nickname).components();
+    let is_plain_name = !nickname.contains(['/', '\\'])
+        && matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none();
+    if !is_plain_name {
+        return Err(crate::Error::config(format!(
+            "invalid {kind} nickname {nickname:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Serves HTTP on one stream, admitted by `permit` from `budget`, behind TLS when `acceptor` is
 /// set.
 pub(crate) async fn serve_stream<IO>(
@@ -229,5 +245,31 @@ mod tests {
             assert_eq!(hosts.iter().filter(|name| **name == host).count(), 1);
             assert_eq!(hosts.contains(&extra), answers_extra);
         }
+    }
+}
+
+#[cfg(test)]
+mod nickname_tests {
+    use super::validate_nickname;
+
+    #[test]
+    fn nicknames_cannot_escape_the_data_dir() {
+        let nickname = format!("site-{:x}", rand::random::<u64>());
+        assert!(validate_nickname("test", &nickname).is_ok());
+        for bad in [
+            "..",
+            ".",
+            "",
+            "../../etc/passwd",
+            "/etc/passwd",
+            "a/b",
+            "a\\b",
+        ] {
+            let err = validate_nickname("test", bad).expect_err(bad);
+            assert!(err.to_string().contains(&format!("{bad:?}")), "{err}");
+        }
+        // Drive-relative on Windows, where `Path::join` would drop `data_dir` entirely.
+        #[cfg(windows)]
+        assert!(validate_nickname("test", "C:keys").is_err());
     }
 }

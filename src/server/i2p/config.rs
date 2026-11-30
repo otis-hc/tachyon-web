@@ -105,7 +105,7 @@ impl I2pConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        validate_nickname(&self.nickname)?;
+        crate::server::anonymous::validate_nickname("I2P eepsite", &self.nickname)?;
         #[cfg(feature = "tls")]
         if let Some(tls) = &self.tls {
             crate::tls::certs::validate(tls, true)?;
@@ -119,44 +119,12 @@ impl I2pConfig {
     }
 }
 
-/// Rejects nicknames that could escape the data directory in `<data_dir>/<nickname>.keys`.
-fn validate_nickname(nickname: &str) -> Result<(), Error> {
-    // Both separators by hand on every platform; `components()` covers empty, `.`, `..`, and
-    // Windows drive prefixes like `C:`, which `Path::join` treats as absolute.
-    let mut components = std::path::Path::new(nickname).components();
-    let is_plain_name = !nickname.contains(['/', '\\'])
-        && matches!(components.next(), Some(std::path::Component::Normal(_)))
-        && components.next().is_none();
-    if !is_plain_name {
-        return Err(Error::config(format!(
-            "invalid I2P eepsite nickname {nickname:?}"
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{I2pConfig, validate_nickname};
+    use super::I2pConfig;
 
     #[test]
-    fn nicknames_cannot_escape_the_data_dir() {
-        assert!(validate_nickname("my-eepsite").is_ok());
-        for bad in [
-            "..",
-            ".",
-            "",
-            "../../etc/passwd",
-            "/etc/passwd",
-            "a/b",
-            "a\\b",
-        ] {
-            assert!(validate_nickname(bad).is_err(), "{bad:?} accepted");
-        }
-        // Drive-relative on Windows, where `Path::join` would drop `data_dir` entirely.
-        #[cfg(windows)]
-        assert!(validate_nickname("C:keys").is_err());
-
+    fn keys_live_under_the_nickname() {
         let nickname = format!("site-{:x}", rand::random::<u64>());
         assert_eq!(
             I2pConfig::new(nickname.clone()).keys_file(),

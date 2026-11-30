@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 
-use crate::server::IDLE_TIMEOUT;
+use crate::server::{IDLE_TIMEOUT, RESPONSE_WRITE_TIMEOUT};
 
 /// A signal every connection watches: once it fires, each finishes its in-flight requests,
 /// refuses new ones (HTTP/1.1 closes after the current response, HTTP/2 sends `GOAWAY`), and
@@ -51,22 +51,18 @@ pub(crate) async fn race<L: Future, R: Future>(left: L, right: R) -> Either<L::O
     .await
 }
 
-/// `future`, or a future that never finishes when not `enabled` — a disabled [`race`] branch.
-#[cfg(feature = "tor")]
-pub(crate) async fn when<F: Future>(enabled: bool, future: F) -> F::Output {
-    if enabled {
-        future.await
-    } else {
-        std::future::pending().await
-    }
-}
-
 /// One connection's requests in flight, response bodies included, signalled at every start
 /// and end.
 #[derive(Debug, Default)]
 struct Activity {
     in_flight: AtomicUsize,
     changed: Notify,
+    /// Response bodies with data that hyper hasn't asked for: not polled yet, or polled to a
+    /// frame and not since. On HTTP/2, what a peer holding its flow-control window shut leaves
+    /// waiting.
+    blocked: AtomicUsize,
+    /// Signalled whenever a body is created, polled or dropped.
+    moved: Notify,
 }
 
 /// Counts one request in flight until dropped, along with its response body.
@@ -92,7 +88,44 @@ pin_project_lite::pin_project! {
     struct Tracked {
         #[pin]
         body: Body,
-        _in_flight: InFlight,
+        in_flight: InFlight,
+        blocked: bool,
+    }
+
+    impl PinnedDrop for Tracked {
+        fn drop(this: Pin<&mut Self>) {
+            let this = this.project();
+            this.in_flight.0.moved(*this.blocked, false);
+        }
+    }
+}
+
+impl Tracked {
+    fn new(body: Body, in_flight: InFlight) -> Self {
+        // hyper never polls a body it knows is empty.
+        let blocked = !hyper::body::Body::is_end_stream(&body);
+        in_flight.0.moved(false, blocked);
+        Self {
+            body,
+            in_flight,
+            blocked,
+        }
+    }
+}
+
+impl Activity {
+    /// A response body went from `was` to `now` blocked on the peer.
+    fn moved(&self, was: bool, now: bool) {
+        match (was, now) {
+            (false, true) => {
+                self.blocked.fetch_add(1, Ordering::Relaxed);
+            }
+            (true, false) => {
+                self.blocked.fetch_sub(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        self.moved.notify_one();
     }
 }
 
@@ -104,7 +137,14 @@ impl hyper::body::Body for Tracked {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        self.project().body.poll_frame(cx)
+        let this = self.project();
+        let polled = this.body.poll_frame(cx);
+        // `Pending` waits on the app, which may take as long as it likes.
+        let blocked = matches!(polled, std::task::Poll::Ready(Some(Ok(_))));
+        this.in_flight
+            .0
+            .moved(std::mem::replace(this.blocked, blocked), blocked);
+        polled
     }
 
     fn is_end_stream(&self) -> bool {
@@ -130,19 +170,49 @@ async fn idle(activity: &Activity) {
     }
 }
 
-/// Drives a hyper connection future, switching it to graceful shutdown when `stop` fires.
+/// Returns once a response has waited [`RESPONSE_WRITE_TIMEOUT`] for the peer to take more of
+/// it, with no response on the connection moving meanwhile. [`WriteDeadline`] can't see this on
+/// HTTP/2: a peer that keeps its window shut and answers PINGs never stalls the socket.
+///
+/// [`WriteDeadline`]: crate::server::stall::WriteDeadline
+async fn stalled(activity: &Activity) {
+    loop {
+        if activity.blocked.load(Ordering::Relaxed) == 0 {
+            activity.moved.notified().await;
+            continue;
+        }
+        let moved = tokio::time::timeout(RESPONSE_WRITE_TIMEOUT, activity.moved.notified()).await;
+        if moved.is_err() && activity.blocked.load(Ordering::Relaxed) > 0 {
+            return;
+        }
+    }
+}
+
+/// Drives a hyper connection future, switching it to graceful shutdown when `stop` fires, and
+/// dropping it once `activity` has [`stalled`] — during the drain too.
 /// A macro because the connection types share `graceful_shutdown` by name, not by trait.
 macro_rules! serve_gracefully {
-    ($stop:expr, $conn:expr) => {{
+    ($stop:expr, $activity:expr, $conn:expr) => {{
         let conn = $conn;
         tokio::pin!(conn);
-        match race($stop, conn.as_mut()).await {
-            Either::Left(()) => {
-                conn.as_mut().graceful_shutdown();
-                conn.await
+        let served = async {
+            match race($stop, conn.as_mut()).await {
+                Either::Left(()) => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                }
+                Either::Right(result) => result,
             }
-            Either::Right(result) => result,
-        }
+        };
+        let result: Result<(), Box<dyn std::error::Error + Send + Sync>> =
+            match race(stalled($activity), served).await {
+                Either::Left(()) => Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "peer stopped reading",
+                ))),
+                Either::Right(result) => result.map_err(Into::into),
+            };
+        result
     }};
 }
 
@@ -175,23 +245,16 @@ where
     // Bounds what no protocol timer covers: HTTP/2 between requests, and the protocol sniff
     // before the first one, during which a silent peer held its permit forever.
     let activity = Arc::new(Activity::default());
-    let stop = {
-        let activity = activity.clone();
-        async move {
-            let _ = race(shutdown.requested(), idle(&activity)).await;
-        }
+    let stop = async {
+        let _ = race(shutdown.requested(), idle(&activity)).await;
     };
+    let tracker = activity.clone();
     let svc = hyper::service::service_fn(move |req| {
-        let in_flight = InFlight::new(&activity);
+        let in_flight = InFlight::new(&tracker);
         let response = svc.call(req);
         async move {
             let response = response.await?;
-            Ok::<_, std::io::Error>(response.map(|body| {
-                Body::new(Tracked {
-                    body,
-                    _in_flight: in_flight,
-                })
-            }))
+            Ok::<_, std::io::Error>(response.map(|body| Body::new(Tracked::new(body, in_flight))))
         }
     });
 
@@ -204,7 +267,11 @@ where
             hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
         tune_http1!(builder.http1());
         tune_http2!(builder.http2());
-        return serve_gracefully!(stop, builder.serve_connection_with_upgrades(io, svc));
+        return serve_gracefully!(
+            stop,
+            &activity,
+            builder.serve_connection_with_upgrades(io, svc)
+        );
     }
 
     #[cfg(feature = "http1")]
@@ -213,7 +280,11 @@ where
         let _ = http2;
         let mut builder = hyper::server::conn::http1::Builder::new();
         tune_http1!(builder);
-        serve_gracefully!(stop, builder.serve_connection(io, svc).with_upgrades())?;
+        serve_gracefully!(
+            stop,
+            &activity,
+            builder.serve_connection(io, svc).with_upgrades()
+        )?;
     }
 
     #[cfg(all(feature = "http2", not(feature = "http1")))]
@@ -222,7 +293,7 @@ where
         let mut builder =
             hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
         tune_http2!(builder);
-        serve_gracefully!(stop, builder.serve_connection(io, svc))?;
+        serve_gracefully!(stop, &activity, builder.serve_connection(io, svc))?;
     }
 
     Ok(())
@@ -408,5 +479,40 @@ mod tests {
             .await
             .expect("an idle HTTP/2 connection outlived the idle timeout")
             .expect("server task join");
+    }
+
+    /// A peer that keeps its HTTP/2 window shut and answers PINGs never stalls the socket, so
+    /// without the body-level deadline it held its connection permit forever.
+    #[cfg(feature = "http2")]
+    #[tokio::test(start_paused = true)]
+    async fn an_http2_peer_that_stops_reading_loses_its_connection() {
+        let body = bytes::Bytes::from(vec![0_u8; rand::random_range(1..=64 * 1024)]);
+        let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+            let body = body.clone();
+            async move { Ok::<_, std::io::Error>(Response::new(Body::from(body))) }
+        });
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (_trigger, shutdown) = Shutdown::new();
+        let server =
+            tokio::spawn(async move { serve_connection(server_io, svc, true, &shutdown).await });
+
+        let (mut sender, connection) =
+            hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .initial_stream_window_size(0)
+                .handshake(TokioIo::new(client_io))
+                .await
+                .expect("h2 handshake");
+        drop(tokio::spawn(connection));
+        let request = Request::get("http://localhost/")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .expect("request");
+        let _unread = sender.send_request(request).await.expect("response head");
+
+        let err = tokio::time::timeout(RESPONSE_WRITE_TIMEOUT.saturating_mul(2), server)
+            .await
+            .expect("a peer that stopped reading kept its connection")
+            .expect("server task join")
+            .expect_err("the stalled connection is dropped");
+        assert_eq!(err.to_string(), "peer stopped reading");
     }
 }

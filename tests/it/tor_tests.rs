@@ -1,72 +1,36 @@
-//! A full round trip over a real Tor circuit. Config validation and request routing are unit
-//! tested in `src/server/tor`.
+//! Tor onion services (the `tor` feature), against the live network. Config validation and
+//! request routing are unit tested in `src/server/tor`.
 //!
-//! Ignored by default: it needs Tor network egress and can take minutes to bootstrap. Run it
-//! with:
+//! `tachyon-tor` serves only, so this checks publishing, not a round trip. Ignored by default:
+//! it needs network egress, and the first bootstrap and publication take minutes. Run with:
 //!
 //! ```sh
-//! cargo test --features tor --test it -- --ignored
+//! cargo test --features tor,aws-lc-rs --test it -- --ignored tor
 //! ```
 
-use axum::Router;
-use axum::routing::get;
-use tachyon_web::tor::OnionConfig;
-use tachyon_web::{Network, Reachability, Server, ServerInfo};
+use std::time::Duration;
 
-/// Publishes an onion service, fetches a page from it through a second Tor client, and checks
-/// the handler saw its own `.onion` address in `ServerInfo`.
+use axum::Router;
+use tachyon_web::tor::OnionConfig;
+use tachyon_web::{Network, Reachability, Server};
+
 #[tokio::test]
 #[ignore = "needs live Tor network egress; run explicitly with `-- --ignored`"]
-async fn onion_service_round_trip_over_a_real_tor_circuit() {
-    use arti_client::{TorClient, TorClientConfig};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let app = Router::new().route(
-        "/",
-        get(|info: ServerInfo| async move {
-            info.endpoints()
-                .into_iter()
-                .find(|e| e.network == Network::Tor)
-                .map(|e| e.host)
-                .unwrap_or_default()
-        }),
-    );
-    let serving = TorClient::create_bootstrapped(TorClientConfig::default())
-        .await
-        .expect("bootstrap serving TorClient");
-    let server = Server::new(app).onion(
-        OnionConfig::new(format!("tachyon-test-{:x}", rand::random::<u32>())).client(serving),
-    );
+async fn onion_service_publishes_a_v3_address() {
+    let data_dir = tempfile::tempdir().expect("create temp dir");
+    let nickname = format!("site-{:x}", rand::random::<u64>());
+    let server =
+        Server::new(Router::new()).onion(OnionConfig::new(nickname).data_dir(data_dir.path()));
     let info = server.info();
     let server_task = tokio::spawn(server.serve().into_future());
 
-    let onion_host = crate::common::endpoint_where(&info, std::time::Duration::from_mins(3), |e| {
-        e.network == Network::Tor && e.reachability == Reachability::Reachable
-    })
-    .await
-    .host;
+    let endpoint =
+        crate::common::endpoint_where(&info, Duration::from_mins(8), |e| e.network == Network::Tor)
+            .await;
+    let label = endpoint.host.strip_suffix(".onion").expect("onion address");
+    assert_eq!(label.len(), 56, "{}", endpoint.host);
+    assert_eq!((endpoint.port, endpoint.tls), (80, false));
+    assert_eq!(endpoint.reachability, Reachability::Reachable);
 
-    let fetching = TorClient::create_bootstrapped(TorClientConfig::default())
-        .await
-        .expect("bootstrap fetching TorClient");
-    let mut stream = fetching
-        .connect(format!("{onion_host}:80"))
-        .await
-        .expect("connect to onion service over Tor");
-    stream
-        .write_all(
-            format!("GET / HTTP/1.1\r\nHost: {onion_host}\r\nConnection: close\r\n\r\n").as_bytes(),
-        )
-        .await
-        .expect("send request");
-    let mut response = Vec::new();
-    stream
-        .read_to_end(&mut response)
-        .await
-        .expect("read response");
-    let response = String::from_utf8_lossy(&response);
-
-    assert!(response.contains("200 OK"), "{response}");
-    assert!(response.ends_with(&onion_host), "{response}");
     server_task.abort();
 }

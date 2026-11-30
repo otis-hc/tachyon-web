@@ -3,11 +3,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use arti_client::TorClient;
-use tor_hsservice::HsNickname;
-use tor_rtcompat::PreferredRuntime;
-
+use super::{Tor, TorConfig};
 use crate::Error;
+
+const DEFAULT_DATA_DIR: &str = ".tachyon-tor";
 
 /// A Tor v3 onion service publishing the app, added with
 /// [`Server::onion`](crate::Server::onion).
@@ -16,48 +15,33 @@ use crate::Error;
 /// authenticates the connection to the `.onion` address. With [`tls`](Self::tls), HTTPS is
 /// also served on virtual port 443; with [`tls_only`](Self::tls_only), port 80 redirects there.
 ///
-/// The same `nickname` and [`state_dir`](Self::state_dir) keep the same `.onion` address
-/// across restarts.
+/// The same `nickname` and data directory keep the same `.onion` address across restarts.
+#[derive(Debug)]
 pub struct OnionConfig {
     pub(super) nickname: String,
-    pub(super) state_dir: Option<PathBuf>,
-    pub(super) cache_dir: Option<PathBuf>,
-    pub(super) vanguards: bool,
-    pub(super) client: Option<Arc<TorClient<PreferredRuntime>>>,
+    pub(super) tor: TorSource,
     #[cfg(feature = "tls")]
     pub(super) tls: Option<crate::tls::Tls>,
     #[cfg(feature = "tls")]
     pub(super) redirect_http: bool,
 }
 
-impl std::fmt::Debug for OnionConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut out = f.debug_struct("OnionConfig");
-        let _ = out
-            .field("nickname", &self.nickname)
-            .field("state_dir", &self.state_dir)
-            .field("cache_dir", &self.cache_dir)
-            .field("vanguards", &self.vanguards)
-            .field("client", &self.client.is_some());
-        #[cfg(feature = "tls")]
-        let _ = out
-            .field("tls", &self.tls)
-            .field("redirect_http", &self.redirect_http);
-        out.finish()
-    }
+#[derive(Debug)]
+pub(super) enum TorSource {
+    Own(TorConfig),
+    Shared(Arc<Tor>),
 }
 
 impl OnionConfig {
-    /// A service published under `nickname`, plaintext, with vanguards on and Arti's default
-    /// state and cache directories.
+    /// Creates a configuration for a service whose keys are `<data_dir>/<nickname>.key`.
+    ///
+    /// Defaults: plaintext, and a Tor client of its own with [`TorConfig`]'s defaults in
+    /// `./.tachyon-tor`.
     #[must_use]
     pub fn new(nickname: impl Into<String>) -> Self {
         Self {
             nickname: nickname.into(),
-            state_dir: None,
-            cache_dir: None,
-            vanguards: true,
-            client: None,
+            tor: TorSource::Own(TorConfig::new(DEFAULT_DATA_DIR)),
             #[cfg(feature = "tls")]
             tls: None,
             #[cfg(feature = "tls")]
@@ -65,38 +49,31 @@ impl OnionConfig {
         }
     }
 
-    /// Where Arti keeps persistent state, including this service's onion keys.
-    #[must_use]
-    pub fn state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.state_dir = Some(dir.into());
-        self
-    }
-
-    /// Where Arti caches Tor network directory information.
-    #[must_use]
-    pub fn cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.cache_dir = Some(dir.into());
-        self
-    }
-
-    /// Whether [vanguards](https://blog.torproject.org/vanguards-onion-services/) harden the
-    /// service against guard discovery. Default `true` (Arti's "lite" mode).
-    #[must_use]
-    pub const fn vanguards(mut self, enabled: bool) -> Self {
-        self.vanguards = enabled;
-        self
-    }
-
-    /// Publishes through an already-bootstrapped client — to share one across services, or
-    /// to configure bridges. The client's own configuration then governs, so combining this
-    /// with `state_dir`, `cache_dir` or `vanguards(false)` is a configuration error.
+    /// Starts Tor in `dir`, with [`TorConfig`]'s defaults. The directory holds the service's
+    /// keys, the directory cache and the guards.
     ///
-    /// Arti's relay TLS uses the process-wide rustls provider installed when it bootstrapped;
-    /// call `tls::TlsPolicy::install_as_process_default` first if it should match the server's
-    /// policy.
+    /// Shorthand for `.tor_config(TorConfig::new(dir))`; replaces any earlier
+    /// [`tor_config`](Self::tor_config) or [`tor`](Self::tor).
     #[must_use]
-    pub fn client(mut self, client: Arc<TorClient<PreferredRuntime>>) -> Self {
-        self.client = Some(client);
+    pub fn data_dir(self, dir: impl Into<PathBuf>) -> Self {
+        self.tor_config(TorConfig::new(dir))
+    }
+
+    /// Starts Tor with `config`: its data directory, introduction points, proof-of-work defense
+    /// and stream limits. Replaces any earlier [`data_dir`](Self::data_dir) or
+    /// [`tor`](Self::tor).
+    #[must_use]
+    pub fn tor_config(mut self, config: TorConfig) -> Self {
+        self.tor = TorSource::Own(config);
+        self
+    }
+
+    /// Publishes through an already-started Tor client instead of starting one. A server with
+    /// more than one onion service must give each of them the same client. The keys file is
+    /// resolved in that client's data directory.
+    #[must_use]
+    pub fn tor(mut self, tor: Arc<Tor>) -> Self {
+        self.tor = TorSource::Shared(tor);
         self
     }
 
@@ -120,59 +97,43 @@ impl OnionConfig {
         self
     }
 
-    /// Refuses a service `others` already launch: arti runs a nickname once per state, and
-    /// would fail the second only after bootstrapping. Also refuses two clients bootstrapped on
-    /// one state directory: the second can't take its lock and runs read-only, so its guards
-    /// are never persisted and are re-picked on every restart.
+    /// Whether serving this service starts a Tor client of its own.
+    pub(crate) const fn starts_tor(&self) -> bool {
+        matches!(self.tor, TorSource::Own(_))
+    }
+
+    /// Refuses a service `others` already publish: the same keys on the same Tor client.
     pub(crate) fn validate_beside<'a>(
         &self,
         others: impl IntoIterator<Item = &'a Self>,
     ) -> Result<(), Error> {
-        for other in others {
-            let shared_state = match (&self.client, &other.client) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) if self.state_dir == other.state_dir => {
-                    return Err(Error::config(
-                        "two onion services would bootstrap Tor on the same state_dir: share \
-                         one client with OnionConfig::client, or give each its own state_dir",
-                    ));
-                }
-                _ => false,
-            };
-            if shared_state && self.nickname == other.nickname {
-                return Err(Error::config(format!(
-                    "two onion services are named {:?} on the same Tor state",
-                    self.nickname
-                )));
-            }
+        let same = |other: &Self| {
+            self.nickname == other.nickname
+                && matches!((&self.tor, &other.tor),
+                    (TorSource::Shared(a), TorSource::Shared(b)) if Arc::ptr_eq(a, b))
+        };
+        if others.into_iter().any(same) {
+            return Err(Error::config(format!(
+                "two onion services are named {:?} on the same Tor client",
+                self.nickname
+            )));
         }
         Ok(())
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        let _ = parse_nickname(&self.nickname)?;
-        if self.client.is_some()
-            && (self.state_dir.is_some() || self.cache_dir.is_some() || !self.vanguards)
-        {
-            return Err(Error::config(
-                "OnionConfig::client already carries its configuration; drop state_dir, \
-                 cache_dir and vanguards",
-            ));
-        }
+        crate::server::anonymous::validate_nickname("onion service", &self.nickname)?;
         #[cfg(feature = "tls")]
         if let Some(tls) = &self.tls {
             crate::tls::certs::validate(tls, true)?;
         }
         Ok(())
     }
-}
 
-/// Validates `nickname` as an [`HsNickname`], naming the offending value — its own error
-/// doesn't.
-pub(super) fn parse_nickname(nickname: &str) -> Result<HsNickname, Error> {
-    nickname
-        .parse()
-        .map_err(|e| Error::config(format!("invalid onion service nickname {nickname:?}: {e}")))
+    /// The keys file, relative to the Tor client's data directory.
+    pub(super) fn keys_file(&self) -> PathBuf {
+        PathBuf::from(format!("{}.key", self.nickname))
+    }
 }
 
 #[cfg(test)]
@@ -181,14 +142,15 @@ mod tests {
 
     #[test]
     fn invalid_or_contradictory_configs_are_refused() {
-        assert!(OnionConfig::new("valid-nickname").validate().is_ok());
-        let err = OnionConfig::new("not a nickname!!")
-            .validate()
-            .expect_err("spaces are not allowed");
-        assert!(err.to_string().contains("not a nickname!!"));
+        let nickname = format!("site-{:x}", rand::random::<u64>());
+        assert!(OnionConfig::new(nickname.clone()).validate().is_ok());
+        assert_eq!(
+            OnionConfig::new(nickname.clone()).keys_file(),
+            std::path::Path::new(&format!("{nickname}.key"))
+        );
         #[cfg(feature = "tls")]
         assert!(
-            OnionConfig::new("valid-nickname")
+            OnionConfig::new(nickname)
                 .tls(crate::tls::Tls::new())
                 .validate()
                 .is_err(),

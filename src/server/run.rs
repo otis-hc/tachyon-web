@@ -170,6 +170,12 @@ impl Server {
                     }
                 })
                 .collect::<Vec<_>>();
+            if onions.len() > 1 && onions.iter().any(|config| config.starts_tor()) {
+                return Err(Error::config(
+                    "each onion service would start its own Tor client: give every onion \
+                     service the same OnionConfig::tor",
+                ));
+            }
             let mut rest = onions.as_slice();
             while let Some((config, later)) = rest.split_first() {
                 config.validate()?;

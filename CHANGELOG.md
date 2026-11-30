@@ -10,6 +10,45 @@ compatible.
 
 ## [Unreleased]
 
+### Added
+
+- `tor::TorConfig` and `tor::Tor`: tune the embedded Tor client (introduction points,
+  proof-of-work, stream limits, queue memory) through `OnionConfig::tor_config`, or start one and
+  share it between onion services through `OnionConfig::tor`.
+
+### Changed
+
+- **Breaking:** onion services run on [`tachyon-tor`](https://crates.io/crates/tachyon-tor) in
+  place of `arti-client`. The `tor` feature's tree shrinks from 413–417 crates to 64 (`glomar`)
+  or 104 (`aws-lc-rs`). Every service circuit uses vanguards-lite, and the Equi-X proof-of-work
+  defense is on by default.
+- **Breaking:** the onion keys file is `<data_dir>/<nickname>.key` in C tor's
+  `hs_ed25519_secret_key` format; the default data directory is `./.tachyon-tor`. Keys arti
+  stored are not read, so **an existing service gets a new `.onion` address** unless its key is
+  converted. A C tor service's key file can be copied in as is.
+- **Breaking:** `OnionConfig::state_dir`, `cache_dir`, `vanguards` and `client` are replaced by
+  `data_dir`, `tor_config` and `tor`.
+- **Breaking:** the `tor` feature needs a crypto provider, like `tls` and `i2p`. Under `fips`,
+  the Tor transport itself is not FIPS-approved; TLS on the onion service is.
+- More than one onion service must share one `Tor` through `OnionConfig::tor`; a server that
+  would start a Tor client per service is refused at startup.
+- An onion address appears in `ServerInfo` only once an `HSDir` holds its descriptor, as
+  `Reachable`.
+- Onion and eepsite nicknames share one validator, refusing names that could leave the data
+  directory.
+
+### Removed
+
+- **Breaking:** `Reachability::Pending` and `ServerInfo::set_reachability`; nothing reports a
+  pending endpoint any more.
+
+### Fixed
+
+- An HTTP/2 peer that stops reading — a zero flow-control window — loses its connection after
+  30 seconds, as on HTTP/1. Before, hyper reserved window capacity without writing, so neither
+  the write deadline nor the idle timeout fired, and the connection, its permit and the response
+  body were held for good.
+
 ## [0.2.0] - 2026-11-19
 
 ### Added

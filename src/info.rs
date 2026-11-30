@@ -19,11 +19,9 @@ pub enum Network {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum Reachability {
-    /// Serving: a bound clearnet listener, or an onion service Tor reports fully reachable.
+    /// Serving: a bound clearnet listener, or an onion service whose descriptor an `HSDir`
+    /// holds.
     Reachable,
-    /// The address is known, but Tor has not confirmed the service reachable yet — or no
-    /// longer does. A first publication can take minutes.
-    Pending,
     /// Serving, but the network gives no reachability signal: I2P publishes the destination's
     /// `LeaseSet` in the background.
     Unconfirmed,
@@ -175,16 +173,6 @@ impl ServerInfo {
         );
         if let Ok(mut endpoints) = self.0.endpoints.write() {
             endpoints.push(endpoint);
-        }
-    }
-
-    /// Updates every endpoint published for `host`.
-    #[cfg(feature = "tor")]
-    pub(crate) fn set_reachability(&self, host: &str, reachability: Reachability) {
-        if let Ok(mut endpoints) = self.0.endpoints.write() {
-            for endpoint in endpoints.iter_mut().filter(|e| e.host == host) {
-                endpoint.reachability = reachability;
-            }
         }
     }
 

@@ -249,10 +249,9 @@ impl TlsPolicy {
     /// Installs this policy's crypto provider as rustls's process-wide default, via
     /// [`CryptoProvider::install_default`].
     ///
-    /// Only the first call in a process installs anything. Call it before bootstrapping your
-    /// own arti `TorClient` for `tor::OnionConfig::client`, so its relay TLS uses the build's
-    /// validated module too. Keep that policy broad: many
-    /// relays don't support post-quantum groups yet.
+    /// Only the first call in a process installs anything. Call it before building other
+    /// rustls clients in the process, such as an HTTP client, so they use the build's
+    /// validated module too.
     pub fn install_as_process_default(&self) {
         let _ = self.build_provider().install_default();
     }

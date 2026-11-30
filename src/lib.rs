@@ -71,14 +71,14 @@
 //! | `tls12-legacy` | | additionally offer TLS 1.2 |
 //! | `http3` | | HTTP/3 beside every HTTPS endpoint, over `quinn` |
 //! | `acme` | | in-process ACME (Let's Encrypt, or any RFC 8555 CA) issuance and renewal |
-//! | `tor` | | Tor v3 onion services via `arti-client` |
+//! | `tor` | | Tor v3 onion services via the embedded pure-Rust `tachyon-tor` client. Needs a provider |
 //! | `i2p` | | I2P eepsites via the embedded pure-Rust `tachyon-i2p` router. Needs a provider |
 //! | `ja4` | | the JA4 fingerprint of every TLS connection's `ClientHello`, on each of its requests (`tls::Ja4`) |
 //!
-//! Each provider enables `tls`, and `tls` (and `i2p`) needs exactly one: the build's crypto,
-//! and so its compliance profile, is one library end to end; `http3` runs `quinn` on it too.
-//! The exception is `i2p`, which always links glomar for primitives AWS-LC and *ring* lack, and
-//! runs I2P on glomar under `ring`.
+//! Each provider enables `tls`, and `tls` (and `tor`, `i2p`) needs exactly one: the build's
+//! crypto, and so its compliance profile, is one library end to end; `http3` runs `quinn` on it
+//! too. The exceptions are `tor` and `i2p`: under AWS-LC they link pure-Rust crates (`i2p` also
+//! glomar) for primitives AWS-LC lacks, and under `ring` they run on glomar.
 //!
 //! Axum's own features (`json`, `ws`, `macros`, …) are enabled on your `axum` dependency.
 //! At least one of `http1`/`http2` must stay enabled.
@@ -123,11 +123,11 @@ macro_rules! telemetry_error {
 pub(crate) use {telemetry_debug, telemetry_error, telemetry_info, telemetry_warn};
 
 #[cfg(all(
-    feature = "tls",
+    any(feature = "tls", feature = "tor", feature = "i2p"),
     not(any(feature = "aws-lc-rs", feature = "ring", feature = "glomar"))
 ))]
 compile_error!(
-    "`tls` needs a crypto provider: enable one of the `aws-lc-rs`, `fips`, `ring` or `glomar` features"
+    "`tls`, `tor` and `i2p` need a crypto provider: enable one of the `aws-lc-rs`, `fips`, `ring` or `glomar` features"
 );
 
 #[cfg(any(

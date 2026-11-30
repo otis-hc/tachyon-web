@@ -196,17 +196,24 @@ it is known, with a `Reachability` saying whether its network confirms it reacha
 
 ## Tor and I2P
 
-The same app publishes as a Tor v3 onion service (on `arti-client`) or an I2P eepsite (on the
-embedded [`tachyon-i2p`](https://crates.io/crates/tachyon-i2p) router) with no external daemon
-and no SAM/BOB bridge — alongside clearnet listeners, and each with its own optional `Tls` set.
+The same app publishes as a Tor v3 onion service (on the embedded
+[`tachyon-tor`](https://crates.io/crates/tachyon-tor) client) or an I2P eepsite (on the embedded
+[`tachyon-i2p`](https://crates.io/crates/tachyon-i2p) router) with no external daemon, control
+port or SAM/BOB bridge — alongside clearnet listeners, and each with its own optional `Tls` set.
 See [`examples/onion_i2p_server.rs`](examples/onion_i2p_server.rs).
 
-Both stacks are pure Rust under `#![forbid(unsafe_code)]`. The I2P router runs hidden: it only
+Both stacks are pure Rust under `#![forbid(unsafe_code)]`. The Tor client builds circuits for
+its own services only — no SOCKS port, no exits, no relaying — through a guard and a
+vanguards-lite second hop, with an Equi-X proof-of-work defense on by default. Its keys file
+uses C tor's `hs_ed25519_secret_key` format, so an existing C tor service keeps its address.
+The address appears once an `HSDir` holds the descriptor, which can take a few minutes on a
+first start. The I2P router runs hidden: it only
 dials out, relays nothing, and reaches the network through a few long-lived guards. Eepsites
 publish an encrypted `LeaseSet2` under a 56-character `.b32.i2p` address by default, and prefer
 ML-KEM-768 + X25519. The first start reseeds over HTTPS and builds tunnels, so the address
-appears after a few minutes. `tachyon-i2p` has not been audited: read its threat model, linked
-from the `tachyon_web::i2p` module docs, before using it for anything security-sensitive.
+appears after a few minutes. Neither `tachyon-tor` nor `tachyon-i2p` has been audited: read their threat models, linked from
+the `tachyon_web::tor` and `tachyon_web::i2p` module docs, before using them for anything
+security-sensitive.
 
 ## Examples
 
@@ -239,7 +246,7 @@ Axum's own features (`json`, `ws`, `macros`, …) belong on your `axum` dependen
 | `tls12-legacy` | | additionally offer TLS 1.2, for clients without 1.3 |
 | `http3` | | HTTP/3 over QUIC beside every HTTPS endpoint, via [`quinn`](https://crates.io/crates/quinn) and [`h3`](https://crates.io/crates/h3) |
 | `acme` | | in-process ACME (Let's Encrypt, or any RFC 8555 CA) issuance and ARI-driven renewal, for DNS names and IP addresses |
-| `tor` | | Tor v3 onion services via `arti-client` |
+| `tor` | | Tor v3 onion services via the embedded pure-Rust [`tachyon-tor`](https://crates.io/crates/tachyon-tor) client. Needs a provider — see [Tor and I2P](#tor-and-i2p) |
 | `i2p` | | I2P eepsites via the embedded pure-Rust `tachyon-i2p` router. Needs a provider — see [Tor and I2P](#tor-and-i2p) |
 | `ja4` | | the JA4 fingerprint of every TLS connection's `ClientHello`, on each of its requests (`tls::Ja4`) |
 
@@ -247,7 +254,7 @@ At least one of `http1`/`http2` must stay enabled; disabling both is a `compile_
 
 ### Crypto providers
 
-`tls` (and everything that implies it) and `i2p` need exactly one provider; none, or two, is a
+`tls` (and everything that implies it), `tor` and `i2p` need exactly one provider; none, or two, is a
 `compile_error!`. Each provider enables `tls` itself, so `features = ["glomar", "http3"]` is a
 complete HTTPS + HTTP/3 build. `fips` is `aws-lc-rs` in FIPS mode and may be combined with it.
 
@@ -265,10 +272,12 @@ nameable — a `ring` build has no `KeyAlgorithm::MlDsa87`, a `fips` build no
 | ECDSA P-521, ML-DSA certificates | ✓ | ✓ | | ✓ |
 
 A build links only its provider's library: `quinn` runs on the provider too, QUIC Retry's
-integrity tag included. The one exception is `i2p`: `tachyon-i2p` runs I2P on AWS-LC under
+integrity tag included. The exceptions are `tor` and `i2p`. `tachyon-tor` runs Tor on AWS-LC
+under `aws-lc-rs`/`fips`, with pure-Rust `sha3`, `curve25519-dalek` and `rsa` for what AWS-LC
+lacks (SHAKE-256, Ed25519 key blinding, raw-digest RSA), and on glomar under `ring`/`glomar`. `tachyon-i2p` runs I2P on AWS-LC under
 `aws-lc-rs`/`fips` and on glomar under `ring`/`glomar`, and always links glomar for what AWS-LC
-lacks (Elligator2, SipHash, raw ChaCha20, Red25519 blinding). Under `fips`, the I2P transport
-is therefore not FIPS-approved; TLS on the eepsite is.
+lacks (Elligator2, SipHash, raw ChaCha20, Red25519 blinding). Under `fips`, neither the Tor nor
+the I2P transport is therefore FIPS-approved; TLS on the onion service and eepsite is.
 
 ## Minimum supported Rust version
 

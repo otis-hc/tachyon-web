@@ -49,16 +49,8 @@ glomar-rustls = { version = "0.4", optional = true }
 
 tracing = { version = "0.1", optional = true }
 
-# Optional native .onion hidden-service support (see the `tor` feature).
-arti-client = { version = "0.48", default-features = false, features = ["tokio", "rustls", "onion-service-service", "onion-service-client", "vanguards", "static-sqlite"], optional = true }
-tor-hsservice = { version = "0.48", default-features = false, optional = true }
-tor-proto = { version = "0.48", default-features = false, features = ["hs-service"], optional = true }
-tor-cell = { version = "0.48", default-features = false, optional = true }
-tor-rtcompat = { version = "0.48", default-features = false, features = ["tokio"], optional = true }
-tor-guardmgr = { version = "0.48", default-features = false, features = ["vanguards"], optional = true }
-tor-config = { version = "0.48", default-features = false, optional = true }
-safelog = { version = "0.10", default-features = false, optional = true }
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+# Optional native .onion service support.
+tachyon-tor = { version = "0.1", optional = true, default-features = false }
 
 # JA4 fingerprints, hashed by the build's provider (see the `ja4` feature).
 ja4 = { version = "0.3", default-features = false, optional = true }
@@ -91,19 +83,16 @@ default = ["http1", "http2"]
 http1 = ["hyper/http1", "hyper-util/http1"]
 http2 = ["hyper/http2", "hyper-util/http2"]
 http3 = ["tls", "dep:quinn", "dep:quinn-proto", "dep:h3", "dep:h3-quinn"]
-tracing = ["dep:tracing", "tachyon-i2p?/tracing"]
+tracing = ["dep:tracing", "tachyon-i2p?/tracing", "tachyon-tor?/tracing"]
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:webpki", "dep:zeroize"]
 # Crypto providers: `tls` needs exactly one. `fips` is `aws-lc-rs` in FIPS mode.
-aws-lc-rs = ["tls", "dep:aws-lc-rs", "rustls?/aws_lc_rs", "tachyon-i2p?/aws-lc-rs", "ja4?/aws-lc-rs"]
-fips = ["aws-lc-rs", "aws-lc-rs?/fips", "rustls?/fips", "tachyon-i2p?/fips", "ja4?/fips"]
-ring = ["tls", "dep:ring", "rustls?/ring", "tachyon-i2p?/glomar", "ja4?/ring"]
-glomar = ["tls", "dep:glomar", "dep:glomar-rustls", "tachyon-i2p?/glomar", "ja4?/glomar"]
+aws-lc-rs = ["tls", "dep:aws-lc-rs", "rustls?/aws_lc_rs", "tachyon-i2p?/aws-lc-rs", "tachyon-tor?/aws-lc-rs", "ja4?/aws-lc-rs"]
+fips = ["aws-lc-rs", "aws-lc-rs?/fips", "rustls?/fips", "tachyon-i2p?/fips", "tachyon-tor?/fips", "ja4?/fips"]
+ring = ["tls", "dep:ring", "rustls?/ring", "tachyon-i2p?/glomar", "tachyon-tor?/glomar", "ja4?/ring"]
+glomar = ["tls", "dep:glomar", "dep:glomar-rustls", "tachyon-i2p?/glomar", "tachyon-tor?/glomar", "ja4?/glomar"]
 tls12-legacy = ["tls", "rustls?/tls12", "tokio-rustls?/tls12"]
 acme = ["tls", "dep:serde_json", "dep:webpki-roots", "hyper/client", "hyper/http1"]
-tor = [
-    "dep:arti-client", "dep:tor-hsservice", "dep:tor-proto", "dep:tor-cell",
-    "dep:futures-util", "dep:safelog", "dep:tor-rtcompat", "dep:tor-guardmgr", "dep:tor-config",
-]
+tor = ["dep:tachyon-tor"]
 i2p = ["dep:tachyon-i2p"]
 # JA4 TLS client fingerprints on every request.
 ja4 = ["tls", "dep:ja4"]
