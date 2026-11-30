@@ -37,7 +37,10 @@ pub(crate) async fn serve_redirect(
         else {
             return;
         };
-        let io = WriteDeadline::new(stream, limit.acquire().await);
+        let Some(slot) = crate::server::http::admit(&limit, peer, "http-redirect") else {
+            continue;
+        };
+        let io = WriteDeadline::new(stream, limit.acquire().await.with_peer(slot));
         let shared = shared.clone();
         let hosts = hosts.clone();
         let port_suffix = port_suffix.clone();

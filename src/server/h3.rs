@@ -24,13 +24,19 @@ type RecvStream = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// RFC 9114 §8.1.
 const H3_NO_ERROR: VarInt = VarInt::from_u32(0x100);
+/// RFC 9114 §8.1.
+const H3_EXCESSIVE_LOAD: VarInt = VarInt::from_u32(0x107);
+/// Packets buffered per connection attempt beyond its first: a fragmented post-quantum
+/// `ClientHello` fits several times over. 0-RTT is never accepted, so nothing else needs room.
+const INCOMING_BUFFER: u64 = 64 * 1024;
+const INCOMING_BUFFER_TOTAL: u64 = 8 * 1024 * 1024;
 
 /// Builds the QUIC endpoint HTTP/3 is served over, from the TCP listener's rustls config and a
 /// bind address.
 pub(crate) fn build_quic_server(
     tcp: &rustls::ServerConfig,
     addr: SocketAddr,
-    max_concurrent_streams: usize,
+    limits: &crate::Limits,
 ) -> Result<quinn::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
     // Same certificates, policy and session cache, but RFC 9001 §8.1: QUIC negotiates `h3` or
     // nothing, never a TCP protocol.
@@ -51,7 +57,7 @@ pub(crate) fn build_quic_server(
         // Equal to the per-connection budget `handle_h3_connection` enforces, so QUIC flow
         // control applies the backpressure instead of us resetting streams on arrival.
         .max_concurrent_bidi_streams(
-            u64::try_from(max_concurrent_streams)
+            u64::try_from(limits.max_h3_streams)
                 .ok()
                 .and_then(|n| VarInt::from_u64(n).ok())
                 .unwrap_or(VarInt::MAX),
@@ -62,7 +68,12 @@ pub(crate) fn build_quic_server(
     server
         .transport_config(Arc::new(transport))
         // Saves the per-path state tracking.
-        .migration(false);
+        .migration(false)
+        // quinn queues up to 65,536 connection attempts and 100 MiB of their packets by
+        // default. `serve_h3` disposes of each at once, so only a burst ever waits here.
+        .max_incoming(limits.max_tls_handshakes.saturating_mul(2))
+        .incoming_buffer_size(INCOMING_BUFFER)
+        .incoming_buffer_size_total(INCOMING_BUFFER_TOTAL);
     let mut endpoint = quinn::EndpointConfig::new(Arc::new(quic::ResetKey::generate()?));
     endpoint.supported_versions(vec![quic::VERSION_1]);
     Ok(quinn::Endpoint::new(
@@ -210,27 +221,46 @@ pub(crate) async fn serve_h3(shared: Arc<Shared>, endpoint: quinn::Endpoint) {
         let Some(incoming) = incoming else {
             return;
         };
-        let probation = if incoming.remote_address_validated() {
-            None
+        // A validated address is the peer's own and counts against its quota now; an
+        // unvalidated one may be spoofed, so it counts once the handshake proves it.
+        let (probation, slot) = if incoming.remote_address_validated() {
+            let peer = incoming.remote_address();
+            let Some(slot) = crate::server::http::admit(&connections, peer, "h3") else {
+                incoming.refuse();
+                continue;
+            };
+            (None, Some(slot))
         } else if let Ok(permit) = unvalidated.clone().try_acquire_owned() {
-            Some(permit)
+            (Some(permit), None)
         } else {
             let _ = incoming.retry();
             continue;
         };
-        let permit = connections.acquire().await;
+        // Never waits: while this loop waited, quinn kept queueing attempts behind it.
+        let Some(permit) = connections.try_acquire() else {
+            incoming.refuse();
+            continue;
+        };
         let shared = shared.clone();
+        let quota = connections.clone();
         connections.spawn(async move {
-            let _permit = permit;
             let Ok(connecting) = incoming.accept() else {
                 return;
             };
             let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting).await;
             drop(probation);
-            match handshake {
-                Ok(Ok(conn)) => shared.handle_h3_connection(conn, port).await,
-                _ => crate::telemetry_debug!("[h3] QUIC handshake failed or timed out"),
-            }
+            let Ok(Ok(conn)) = handshake else {
+                crate::telemetry_debug!("[h3] QUIC handshake failed or timed out");
+                return;
+            };
+            let slot =
+                slot.or_else(|| crate::server::http::admit(&quota, conn.remote_address(), "h3"));
+            let Some(slot) = slot else {
+                conn.close(H3_EXCESSIVE_LOAD, b"");
+                return;
+            };
+            let _permit = permit.with_peer(slot);
+            shared.handle_h3_connection(conn, port).await;
         });
     }
     std::future::pending::<()>().await;
@@ -445,12 +475,9 @@ mod tests {
             .first()
             .map(|info| info.pem.clone())
             .expect("certificate");
-        let quic_server = super::build_quic_server(
-            &built.config,
-            ([127, 0, 0, 1], 0).into(),
-            limits.max_h3_streams,
-        )
-        .expect("start quic server");
+        let quic_server =
+            super::build_quic_server(&built.config, ([127, 0, 0, 1], 0).into(), &limits)
+                .expect("start quic server");
         (quic_server, cert_pem)
     }
 
@@ -480,6 +507,16 @@ mod tests {
 
     /// A QUIC connection from a loopback client to `addr`, trusting `cert_pem`.
     async fn quic_connect(addr: std::net::SocketAddr, cert_pem: &str) -> quinn::Connection {
+        let mut client = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("client");
+        client.set_default_client_config(quic_client_config(cert_pem));
+        client
+            .connect(addr, "localhost")
+            .expect("connect")
+            .await
+            .expect("quic connect")
+    }
+
+    fn quic_client_config(cert_pem: &str) -> quinn::ClientConfig {
         let policy = crate::tls::TlsPolicy::new();
         let mut roots = rustls::RootCertStore::empty();
         for cert in crate::tls::pem::certs(cert_pem.as_bytes()).expect("certificate PEM") {
@@ -494,14 +531,7 @@ mod tests {
         let initial = crate::tls::backend::quic::initial_suite().expect("initial suite");
         let quic = quinn::crypto::rustls::QuicClientConfig::with_initial(Arc::new(tls), initial)
             .expect("QUIC client config");
-
-        let mut client = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("client");
-        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
-        client
-            .connect(addr, "localhost")
-            .expect("connect")
-            .await
-            .expect("quic connect")
+        quinn::ClientConfig::new(Arc::new(quic))
     }
 
     /// Connects a real HTTP/3 client (over loopback UDP) to `addr`, trusting `cert_pem`. The
@@ -660,6 +690,48 @@ mod tests {
         };
 
         let (_client, _server_side) = tokio::join!(quic_connect(addr, &cert_pem), accepting);
+    }
+
+    /// A client address past its quota is shut out once its handshake proves the address,
+    /// while its connections within the quota keep working.
+    #[tokio::test]
+    async fn a_client_past_its_connection_quota_is_closed() {
+        let quota = rand::random_range(1..4);
+        let limits = Limits::default().max_connections_per_ip(quota);
+        let server = start_h3_server(Router::new(), limits, None);
+        let mut held = Vec::new();
+        for _ in 0..quota {
+            held.push(quic_connect(server.addr, &server.cert_pem).await);
+        }
+
+        let excess = quic_connect(server.addr, &server.cert_pem).await;
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), excess.closed());
+        let quinn::ConnectionError::ApplicationClosed(close) = closed.await.expect("closed") else {
+            panic!("expected an application close");
+        };
+        assert_eq!(close.error_code, super::H3_EXCESSIVE_LOAD);
+        assert!(held.iter().all(|conn| conn.close_reason().is_none()));
+    }
+
+    /// With the pool full, an attempt is refused on arrival rather than queued for a permit.
+    #[tokio::test]
+    async fn an_attempt_past_a_full_pool_is_refused() {
+        let server = start_h3_server(Router::new(), Limits::default().max_connections(1), None);
+        let held = quic_connect(server.addr, &server.cert_pem).await;
+
+        let mut client = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("client");
+        client.set_default_client_config(quic_client_config(&server.cert_pem));
+        let attempt = client.connect(server.addr, "localhost").expect("connect");
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(5), attempt);
+        let Err(quinn::ConnectionError::ConnectionClosed(close)) = refused.await.expect("answered")
+        else {
+            panic!("expected a refusal");
+        };
+        assert_eq!(
+            close.error_code,
+            quinn::TransportErrorCode::CONNECTION_REFUSED
+        );
+        assert!(held.close_reason().is_none());
     }
 
     /// h3 never reads QUIC DATAGRAM frames, which quinn buffers outside flow control: the

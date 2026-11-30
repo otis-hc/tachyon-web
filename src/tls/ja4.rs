@@ -408,4 +408,38 @@ mod tests {
             );
         }
     }
+
+    /// Hostile input never panics, and buffering stops once it can't be a `ClientHello`: a
+    /// corrupted hello in valid framing, and an endless trickle of tiny records.
+    #[test]
+    fn hostile_input_is_bounded_and_never_panics() {
+        for _ in 0..256 {
+            let mut hello = client_hello();
+            for _ in 0..rand::random_range(1..8) {
+                let at = rand::random_range(4..hello.len());
+                if let Some(byte) = hello.get_mut(at) {
+                    *byte = rand::random();
+                }
+            }
+            let records: Vec<u8> = pieces(&hello)
+                .into_iter()
+                .flat_map(|fragment| [&[22, 3, 1], vec16(fragment).as_slice()].concat())
+                .collect();
+            let mut tcp = Capture::new(Transport::Tcp);
+            for read in pieces(&records) {
+                tcp.feed(read);
+            }
+            #[cfg(feature = "http3")]
+            Capture::new(Transport::Quic).feed(&hello);
+        }
+
+        let mut trickle = Capture::new(Transport::Tcp);
+        trickle.feed(&[22, 3, 1, 0, 4, 1, 0, 0x3f, 0xff]);
+        let filler = [22, 3, 1, 0, 1, 0];
+        for _ in 0..=super::MAX_PENDING / filler.len() {
+            trickle.feed(&filler);
+        }
+        assert!(trickle.pending.is_none());
+        assert!(trickle.ja4().is_none());
+    }
 }

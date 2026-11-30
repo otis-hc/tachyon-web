@@ -10,11 +10,17 @@ compatible.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
 ### Added
 
 - `tor::TorConfig` and `tor::Tor`: tune the embedded Tor client (introduction points,
   proof-of-work, stream limits, queue memory) through `OnionConfig::tor_config`, or start one and
   share it between onion services through `OnionConfig::tor`.
+- `Limits::max_connections_per_ip`: how many connections one client address holds at once
+  (default 256), counted per IPv4 address or IPv6 `/64` on every TCP and QUIC listener, so one
+  host cannot take the whole connection pool. Trusted proxies are exempt; Tor and I2P stay bounded
+  by `anonymous_share`.
 
 ### Changed
 
@@ -36,6 +42,11 @@ compatible.
   `Reachable`.
 - Onion and eepsite nicknames share one validator, refusing names that could leave the data
   directory.
+- Response body chunks that are ready together go out as one frame of up to 16 KiB. A body
+  streamed in 1 KiB chunks reached 4.5× the throughput on HTTP/2 over TLS, and 1.2–1.4× on
+  HTTP/1; a stream that pauses, such as SSE, still sends each chunk at once.
+- QUIC connection attempts are refused while the connection pool is full, rather than queued,
+  and quinn's queue of unaccepted attempts is bounded in count and buffered bytes.
 
 ### Removed
 
@@ -48,6 +59,11 @@ compatible.
   30 seconds, as on HTTP/1. Before, hyper reserved window capacity without writing, so neither
   the write deadline nor the idle timeout fired, and the connection, its permit and the response
   body were held for good.
+- A poisoned host allow-list lock no longer panics every later request; the list is read as
+  it stood.
+- One client address could hold every TLS handshake slot by opening connections and never
+  sending a `ClientHello`, refusing all other clients' handshakes. Each address now holds at
+  most a sixteenth of `Limits::max_tls_handshakes` (at least 8); trusted proxies are exempt.
 
 ## [0.2.0] - 2026-11-19
 
@@ -337,6 +353,7 @@ against your own `axum` 0.8 dependency.
 - `tls12-legacy` feature to additionally offer TLS 1.2.
 - `cnsa` feature for the CNSA 2.0 profile; it excludes `acme`, `tls12-legacy`, `tor` and `i2p`.
 
+[0.3.0]: https://crates.io/crates/tachyon-web/0.3.0
 [0.2.0]: https://crates.io/crates/tachyon-web/0.2.0
 [0.1.0]: https://crates.io/crates/tachyon-web/0.1.0
 [0.0.3]: https://crates.io/crates/tachyon-web/0.0.3

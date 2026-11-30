@@ -199,6 +199,20 @@ async fn accept_tuned(
     }
 }
 
+/// `peer`'s slot in its per-address quota, or `None` — and the connection is to be dropped —
+/// when it already holds [`Limits::max_connections_per_ip`](crate::Limits::max_connections_per_ip).
+pub(crate) fn admit(
+    connections: &crate::server::accept::ConnectionLimit,
+    peer: std::net::SocketAddr,
+    log_tag: &str,
+) -> Option<crate::server::accept::PeerSlot> {
+    let slot = connections.admit(peer.ip());
+    if slot.is_none() {
+        crate::telemetry_debug!("[{log_tag}] {} is at its connection quota", peer.ip());
+    }
+    slot
+}
+
 /// Serves plaintext HTTP/1.1 on `listener` — plus h2c when
 /// [`SecurityPolicy::allow_h2c`](crate::SecurityPolicy::allow_h2c) is set; otherwise the HTTP/2
 /// stack isn't reachable on this port at all. Accepts until shutdown.
@@ -209,7 +223,10 @@ pub(crate) async fn serve_plain(shared: Arc<Shared>, listener: TcpListener) {
         let Some((stream, peer)) = accept_next(&listener, "http", &shared.shutdown).await else {
             return;
         };
-        let io = WriteDeadline::new(stream, connections.acquire().await);
+        let Some(slot) = admit(&connections, peer, "http") else {
+            continue;
+        };
+        let io = WriteDeadline::new(stream, connections.acquire().await.with_peer(slot));
         let shared = shared.clone();
         connections.spawn(async move {
             let origin = Origin::plain(Some(peer));
@@ -237,11 +254,21 @@ pub(crate) async fn serve_tls(
         let Some((stream, peer)) = accept_next(&listener, "https", &shared.shutdown).await else {
             return;
         };
-        let io = WriteDeadline::new(stream, connections.acquire().await);
+        let Some(slot) = admit(&connections, peer, "https") else {
+            continue;
+        };
+        let io = WriteDeadline::new(stream, connections.acquire().await.with_peer(slot));
         let shared = shared.clone();
         let acceptor = acceptor.clone();
         connections.spawn(async move {
-            let handshake = tls_handshake(&shared, None, &acceptor, io, TLS_HANDSHAKE_TIMEOUT);
+            let handshake = tls_handshake(
+                &shared,
+                None,
+                Some(peer.ip()),
+                &acceptor,
+                io,
+                TLS_HANDSHAKE_TIMEOUT,
+            );
             let Some(tls) = handshake.await else {
                 return;
             };
@@ -280,6 +307,7 @@ pub(crate) type TlsStream<IO> = tokio_rustls::server::TlsStream<IO>;
 pub(crate) async fn tls_handshake<IO>(
     shared: &Shared,
     share: Option<&tokio::sync::Semaphore>,
+    peer: Option<std::net::IpAddr>,
     acceptor: &TlsAcceptor,
     io: IO,
     timeout: std::time::Duration,
@@ -287,6 +315,13 @@ pub(crate) async fn tls_handshake<IO>(
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let _peer = match peer.map(|ip| shared.peer_handshakes.admit(ip)) {
+        Some(None) => {
+            crate::telemetry_debug!("[tls] handshake shed at the client's limit");
+            return None;
+        }
+        slot => slot,
+    };
     let (Ok(_share), Ok(_permit)) = (
         share.map(tokio::sync::Semaphore::try_acquire).transpose(),
         shared.tls_handshakes.try_acquire(),

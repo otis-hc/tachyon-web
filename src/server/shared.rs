@@ -1,7 +1,7 @@
 //! The state one running server shares across every transport and connection.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use axum::Router;
 use axum::body::Body;
@@ -10,6 +10,9 @@ use tokio::sync::Semaphore;
 use tower::ServiceExt as _;
 
 use super::accept::ConnectionLimit;
+#[cfg(feature = "tls")]
+use super::accept::PeerLimit;
+use super::coalesce::Coalesced;
 use super::conn::Shutdown;
 use super::security::{self, SecurityPolicy};
 use super::{Limits, NO_PEER_ADDR};
@@ -44,9 +47,13 @@ pub(crate) struct Shared {
     router: Router,
     pub(crate) limits: Limits,
     pub(crate) connections: ConnectionLimit,
-    requests: Arc<Semaphore>,
+    requests: Semaphore,
     #[cfg(feature = "tls")]
     pub(crate) tls_handshakes: Arc<Semaphore>,
+    /// TLS-over-TCP handshakes in flight per client address: a sixteenth of
+    /// `max_tls_handshakes`, at least 8, so one host stalling handshakes cannot take them all.
+    #[cfg(feature = "tls")]
+    pub(crate) peer_handshakes: Arc<PeerLimit>,
     pub(crate) security: SecurityPolicy,
     /// The resolved host allow-list; `None` answers any host.
     hosts: RwLock<Option<Arc<[String]>>>,
@@ -69,10 +76,19 @@ impl Shared {
         Self {
             // The wire limit and the extractors' limit are one setting.
             router: router.layer(axum::extract::DefaultBodyLimit::max(limits.max_body_size)),
-            connections: ConnectionLimit::new(limits.max_connections),
-            requests: Arc::new(Semaphore::new(limits.max_active_requests)),
+            connections: ConnectionLimit::new(
+                limits.max_connections,
+                limits.max_connections_per_ip,
+                security.proxies(),
+            ),
+            requests: Semaphore::new(limits.max_active_requests),
             #[cfg(feature = "tls")]
             tls_handshakes: Arc::new(Semaphore::new(limits.max_tls_handshakes)),
+            #[cfg(feature = "tls")]
+            peer_handshakes: PeerLimit::new(
+                (limits.max_tls_handshakes / 16).max(8),
+                security.proxies(),
+            ),
             limits,
             security,
             hosts: RwLock::new(None),
@@ -89,6 +105,7 @@ impl Shared {
         }
     }
 
+    #[cfg(all(test, feature = "tls", any(feature = "tor", feature = "i2p")))]
     pub(crate) fn hosts(&self) -> Option<Arc<[String]>> {
         self.hosts.read().ok().and_then(|hosts| hosts.clone())
     }
@@ -121,17 +138,19 @@ impl Shared {
 
     /// The security policy's verdict on a request's head, finalized and ready to send.
     fn reject(&self, req: &mut Request<Body>, origin: Origin) -> Option<Response<Body>> {
-        let hosts = self.hosts();
-        let mut response =
-            self.security
-                .inspect(req, origin.peer, origin.secure, hosts.as_deref())?;
+        let hosts = self.hosts.read().unwrap_or_else(PoisonError::into_inner);
+        let verdict = self
+            .security
+            .inspect(req, origin.peer, origin.secure, hosts.as_deref());
+        drop(hosts);
+        let mut response = verdict?;
         self.finalize(&mut response, origin);
         Some(response)
     }
 
     /// Routes a request that [`reject`](Self::reject) already let through.
     async fn route(&self, mut req: Request<Body>, origin: Origin) -> Response<Body> {
-        let Ok(_permit) = self.requests.clone().try_acquire_owned() else {
+        let Ok(_permit) = self.requests.try_acquire() else {
             let mut response = security::empty_response(hyper::StatusCode::SERVICE_UNAVAILABLE);
             self.finalize(&mut response, origin);
             return response;
@@ -146,7 +165,8 @@ impl Shared {
             let _ = extensions.insert(ja4);
         }
         match self.router.clone().oneshot(req).await {
-            Ok(mut response) => {
+            Ok(response) => {
+                let mut response = response.map(Coalesced::wrap);
                 self.finalize(&mut response, origin);
                 response
             }

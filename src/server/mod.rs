@@ -4,6 +4,7 @@ mod accept;
 #[cfg(any(feature = "tor", feature = "i2p"))]
 mod anonymous;
 mod bind;
+mod coalesce;
 pub(crate) mod conn;
 #[cfg(feature = "http3")]
 mod h3;

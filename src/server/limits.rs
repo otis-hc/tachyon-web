@@ -26,6 +26,12 @@ pub struct Limits {
     /// drops them. Idle connections are closed: HTTP/1.1 after 30 seconds
     /// without a request, HTTP/2 and HTTP/3 after a minute. Default: 4,096.
     pub max_connections: usize,
+    /// Concurrent connections one client address may hold, across every transport, so a
+    /// single host cannot take the whole pool. An IPv6 client is counted by its /64. Peers in
+    /// [`SecurityPolicy::trusted_proxies`](crate::SecurityPolicy::trusted_proxies) are exempt,
+    /// and Tor and I2P peers have no address: [`anonymous_share`](Self::anonymous_share) bounds
+    /// those. Excess connections are closed on accept. Default: 256.
+    pub max_connections_per_ip: usize,
     /// Handlers running at once; excess requests get an immediate `503` rather than a queue.
     /// Default: 1,024.
     pub max_active_requests: usize,
@@ -51,6 +57,7 @@ impl Default for Limits {
         Self {
             max_body_size: 2 * 1024 * 1024,
             max_connections: 4_096,
+            max_connections_per_ip: 256,
             max_active_requests: 1_024,
             max_tls_handshakes: 1_024,
             max_h3_streams: 32,
@@ -72,6 +79,13 @@ impl Limits {
     #[must_use]
     pub const fn max_connections(mut self, limit: usize) -> Self {
         self.max_connections = limit;
+        self
+    }
+
+    /// Sets [`max_connections_per_ip`](Self::max_connections_per_ip).
+    #[must_use]
+    pub const fn max_connections_per_ip(mut self, limit: usize) -> Self {
+        self.max_connections_per_ip = limit;
         self
     }
 
@@ -117,6 +131,7 @@ impl Limits {
             .min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
         Self {
             max_connections: self.max_connections.clamp(1, max),
+            max_connections_per_ip: self.max_connections_per_ip.max(1),
             max_active_requests: self.max_active_requests.clamp(1, max),
             max_tls_handshakes: self.max_tls_handshakes.clamp(1, max),
             max_h3_streams: self.max_h3_streams.clamp(1, max),
@@ -163,6 +178,7 @@ mod tests {
     fn counts_are_clamped_and_shares_keep_one_connection() {
         let limits = Limits::default()
             .max_connections(0)
+            .max_connections_per_ip(0)
             .max_active_requests(0)
             .max_tls_handshakes(0)
             .max_h3_streams(0)
@@ -170,6 +186,7 @@ mod tests {
             .anonymous_share(0)
             .sanitized();
         assert_eq!(limits.max_connections, 1);
+        assert_eq!(limits.max_connections_per_ip, 1);
         assert_eq!(limits.max_active_requests, 1);
         assert_eq!(limits.max_tls_handshakes, 1);
         assert_eq!(limits.max_h3_streams, 1);

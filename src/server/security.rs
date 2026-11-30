@@ -84,7 +84,7 @@ impl IpNetwork {
         Ok(Self { address, prefix })
     }
 
-    fn contains(self, candidate: IpAddr) -> bool {
+    pub(crate) fn contains(self, candidate: IpAddr) -> bool {
         // A proxy reaching a dual-stack listener is reported as `::ffff:a.b.c.d`, so an
         // IPv4 network configured for it would otherwise never match and its forwarding
         // headers would be stripped as if it were untrusted.
@@ -182,6 +182,10 @@ impl SecurityPolicy {
 
     pub(crate) const fn host_rule(&self) -> &HostRule {
         &self.hosts
+    }
+
+    pub(crate) fn proxies(&self) -> Arc<[IpNetwork]> {
+        self.trusted_proxies.clone()
     }
 
     /// Sets the networks allowed to supply forwarding headers. Tor and I2P peers are never

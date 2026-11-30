@@ -122,7 +122,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_write_fails_only_after_the_peer_stops_reading() {
         let (mut peer, io) = tokio::io::duplex(64);
-        let mut io = WriteDeadline::new(io, ConnectionLimit::new(1).acquire().await);
+        let mut io = WriteDeadline::new(
+            io,
+            ConnectionLimit::new(1, 1, std::sync::Arc::from([]))
+                .acquire()
+                .await,
+        );
 
         // Blocked for most of three deadlines, but never a whole one without progress.
         let slow_reader = async {
