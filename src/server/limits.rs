@@ -35,6 +35,14 @@ pub struct Limits {
     /// Handlers running at once; excess requests get an immediate `503` rather than a queue.
     /// Default: 1,024.
     pub max_active_requests: usize,
+    /// Handlers one client address may hold running at once, so a single host cannot take
+    /// every slot of [`max_active_requests`](Self::max_active_requests): HTTP/2 and HTTP/3
+    /// carry hundreds of requests per connection, and a request whose body trickles in holds
+    /// its slot for as long as the body takes. Counted like
+    /// [`max_connections_per_ip`](Self::max_connections_per_ip), with the same exemptions;
+    /// Tor and I2P peers are bounded by [`anonymous_share`](Self::anonymous_share). Excess
+    /// requests get an immediate `503`. Default: 64.
+    pub max_active_requests_per_ip: usize,
     /// TLS-over-TCP handshakes in flight; excess connections are dropped before any asymmetric
     /// crypto. On HTTP/3, the QUIC handshakes in flight per endpoint from addresses not yet
     /// validated; past it, new clients are sent a stateless Retry to prove theirs first
@@ -46,8 +54,8 @@ pub struct Limits {
     /// Percentage of `max_connections` the port-80 redirect listener may hold, so cheap
     /// plaintext connections cannot starve TLS. Never less than one connection. Default: 15.
     pub redirect_share: u8,
-    /// Percentage of `max_connections`, and of `max_tls_handshakes`, the Tor and I2P transports
-    /// may hold together when the server also serves clearnet: their peers cannot be told apart
+    /// Percentage of `max_connections`, `max_active_requests` and `max_tls_handshakes` the Tor
+    /// and I2P transports may hold together when the server also serves clearnet: their peers cannot be told apart
     /// or blocked, so they must not be able to starve it. Never less than one. Default: 50.
     pub anonymous_share: u8,
 }
@@ -59,6 +67,7 @@ impl Default for Limits {
             max_connections: 4_096,
             max_connections_per_ip: 256,
             max_active_requests: 1_024,
+            max_active_requests_per_ip: 64,
             max_tls_handshakes: 1_024,
             max_h3_streams: 32,
             redirect_share: 15,
@@ -93,6 +102,13 @@ impl Limits {
     #[must_use]
     pub const fn max_active_requests(mut self, limit: usize) -> Self {
         self.max_active_requests = limit;
+        self
+    }
+
+    /// Sets [`max_active_requests_per_ip`](Self::max_active_requests_per_ip).
+    #[must_use]
+    pub const fn max_active_requests_per_ip(mut self, limit: usize) -> Self {
+        self.max_active_requests_per_ip = limit;
         self
     }
 
@@ -133,6 +149,7 @@ impl Limits {
             max_connections: self.max_connections.clamp(1, max),
             max_connections_per_ip: self.max_connections_per_ip.max(1),
             max_active_requests: self.max_active_requests.clamp(1, max),
+            max_active_requests_per_ip: self.max_active_requests_per_ip.max(1),
             max_tls_handshakes: self.max_tls_handshakes.clamp(1, max),
             max_h3_streams: self.max_h3_streams.clamp(1, max),
             redirect_share: self.redirect_share.min(100),
@@ -151,6 +168,12 @@ impl Limits {
     #[cfg(any(feature = "tor", feature = "i2p"))]
     pub(crate) fn anonymous_connections(self) -> usize {
         percent_of(self.max_connections, self.anonymous_share)
+    }
+
+    /// The Tor and I2P transports' slice of the handler slots.
+    #[cfg(any(feature = "tor", feature = "i2p"))]
+    pub(crate) fn anonymous_requests(self) -> usize {
+        percent_of(self.max_active_requests, self.anonymous_share)
     }
 
     /// The Tor and I2P transports' slice of the TLS handshake budget.
@@ -180,6 +203,7 @@ mod tests {
             .max_connections(0)
             .max_connections_per_ip(0)
             .max_active_requests(0)
+            .max_active_requests_per_ip(0)
             .max_tls_handshakes(0)
             .max_h3_streams(0)
             .redirect_share(0)
@@ -188,6 +212,7 @@ mod tests {
         assert_eq!(limits.max_connections, 1);
         assert_eq!(limits.max_connections_per_ip, 1);
         assert_eq!(limits.max_active_requests, 1);
+        assert_eq!(limits.max_active_requests_per_ip, 1);
         assert_eq!(limits.max_tls_handshakes, 1);
         assert_eq!(limits.max_h3_streams, 1);
         #[cfg(feature = "tls")]

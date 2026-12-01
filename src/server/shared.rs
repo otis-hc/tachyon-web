@@ -9,9 +9,7 @@ use hyper::{Request, Response};
 use tokio::sync::Semaphore;
 use tower::ServiceExt as _;
 
-use super::accept::ConnectionLimit;
-#[cfg(feature = "tls")]
-use super::accept::PeerLimit;
+use super::accept::{ConnectionLimit, PeerLimit};
 use super::coalesce::Coalesced;
 use super::conn::Shutdown;
 use super::security::{self, SecurityPolicy};
@@ -48,6 +46,10 @@ pub(crate) struct Shared {
     pub(crate) limits: Limits,
     pub(crate) connections: ConnectionLimit,
     requests: Semaphore,
+    peer_requests: Arc<PeerLimit>,
+    /// Tor and I2P requests together, when the server also serves clearnet.
+    #[cfg(any(feature = "tor", feature = "i2p"))]
+    anonymous_requests: Option<Semaphore>,
     #[cfg(feature = "tls")]
     pub(crate) tls_handshakes: Arc<Semaphore>,
     /// TLS-over-TCP handshakes in flight per client address: a sixteenth of
@@ -82,6 +84,9 @@ impl Shared {
                 security.proxies(),
             ),
             requests: Semaphore::new(limits.max_active_requests),
+            peer_requests: PeerLimit::new(limits.max_active_requests_per_ip, security.proxies()),
+            #[cfg(any(feature = "tor", feature = "i2p"))]
+            anonymous_requests: None,
             #[cfg(feature = "tls")]
             tls_handshakes: Arc::new(Semaphore::new(limits.max_tls_handshakes)),
             #[cfg(feature = "tls")]
@@ -97,6 +102,14 @@ impl Shared {
             #[cfg(feature = "tls")]
             tls_policy,
         }
+    }
+
+    /// Caps Tor and I2P requests at their [`Limits::anonymous_share`], for a server that also
+    /// serves clearnet: those peers can be neither told apart nor blocked.
+    #[cfg(any(feature = "tor", feature = "i2p"))]
+    pub(crate) fn share_requests_with_anonymous(mut self) -> Self {
+        self.anonymous_requests = Some(Semaphore::new(self.limits.anonymous_requests()));
+        self
     }
 
     pub(crate) fn set_hosts(&self, hosts: Option<Vec<String>>) {
@@ -150,7 +163,7 @@ impl Shared {
 
     /// Routes a request that [`reject`](Self::reject) already let through.
     async fn route(&self, mut req: Request<Body>, origin: Origin) -> Response<Body> {
-        let Ok(_permit) = self.requests.try_acquire() else {
+        let Some(_admitted) = self.admit(origin.peer) else {
             let mut response = security::empty_response(hyper::StatusCode::SERVICE_UNAVAILABLE);
             self.finalize(&mut response, origin);
             return response;
@@ -172,6 +185,23 @@ impl Shared {
             }
             Err(never) => match never {},
         }
+    }
+
+    /// The slots one request holds while its handler runs, or `None` when the server, the
+    /// client's address or the anonymous transports have none left.
+    fn admit(&self, peer: Option<SocketAddr>) -> Option<impl Sized + '_> {
+        let client = match peer {
+            Some(peer) => Some(self.peer_requests.admit(peer.ip())?),
+            None => None,
+        };
+        #[cfg(any(feature = "tor", feature = "i2p"))]
+        let anonymous = match (&self.anonymous_requests, peer) {
+            (Some(share), None) => Some(share.try_acquire().ok()?),
+            _ => None,
+        };
+        #[cfg(not(any(feature = "tor", feature = "i2p")))]
+        let anonymous = ();
+        Some((client, anonymous, self.requests.try_acquire().ok()?))
     }
 
     /// The last touch on every response: hardened headers, and `Alt-Svc` where HTTP/3 is

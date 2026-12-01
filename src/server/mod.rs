@@ -118,6 +118,19 @@ enum Transport {
     I2p(i2p::I2pConfig),
 }
 
+impl Transport {
+    /// Serves the app to clearnet clients; the redirect listener serves no app.
+    #[cfg(any(feature = "tor", feature = "i2p"))]
+    const fn serves_clearnet(&self) -> bool {
+        match self {
+            Self::Http(_) => true,
+            #[cfg(feature = "tls")]
+            Self::Https(..) => true,
+            _ => false,
+        }
+    }
+}
+
 impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Server")

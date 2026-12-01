@@ -39,6 +39,105 @@ async fn idle_listeners_do_not_hoard_connection_permits() {
     assert!(String::from_utf8_lossy(&response).contains("200 OK"));
 }
 
+/// An eepsite whose router cannot start is retried in the background; the clearnet keeps
+/// serving rather than the whole server stopping with it.
+#[cfg(all(feature = "http1", feature = "i2p"))]
+#[tokio::test]
+async fn a_failed_anonymous_transport_leaves_the_server_serving() {
+    use axum::routing::get;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // A file where the router expects its data directory: the start fails at once.
+    let blocked = std::env::temp_dir().join(format!("tachyon-{:x}", rand::random::<u64>()));
+    std::fs::write(&blocked, b"").expect("write file");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("address");
+    let server = Server::new(Router::new().route("/", get(|| async { "ok" })))
+        .http(listener)
+        .i2p(i2p::I2pConfig::new("site").data_dir(&blocked));
+    let mut task = tokio::spawn(server.serve().into_future());
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut task)
+            .await
+            .is_err(),
+        "the server stopped with its eepsite"
+    );
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("send");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.expect("read");
+
+    task.abort();
+    let _ = std::fs::remove_file(&blocked);
+    assert!(String::from_utf8_lossy(&response).contains("200 OK"));
+}
+
+/// One client address holds at most its quota of running handlers: HTTP/2 alone carries 200
+/// requests per connection, so a handful of connections answered every other client `503`.
+#[tokio::test]
+async fn one_client_cannot_take_every_handler_slot() {
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use futures::poll;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    let quota = rand::random_range(1..16);
+    let (release, released) = tokio::sync::watch::channel(false);
+    let app = Router::new().route(
+        "/",
+        get(move || {
+            let mut released = released.clone();
+            async move {
+                let _ = released.wait_for(|done| *done).await;
+            }
+        }),
+    );
+    let (_trigger, shutdown) = conn::Shutdown::new();
+    let shared = shared::Shared::new(
+        app,
+        Limits::default().max_active_requests_per_ip(quota),
+        SecurityPolicy::new(),
+        ServerInfo::new(),
+        shutdown,
+        #[cfg(feature = "tls")]
+        crate::tls::TlsPolicy::new(),
+    );
+    let get_from = |ip: u32| {
+        let peer = SocketAddr::new(Ipv4Addr::from(ip).into(), 443);
+        let request = axum::http::Request::get("/")
+            .header("host", "localhost")
+            .body(axum::body::Body::empty())
+            .expect("request");
+        let response = shared.dispatch(request, shared::Origin::plain(Some(peer)));
+        Box::pin(async move { response.await.status() })
+    };
+    let client = rand::random::<u32>();
+
+    let mut held: Vec<_> = (0..quota).map(|_| get_from(client)).collect();
+    for request in &mut held {
+        assert!(poll!(request.as_mut()).is_pending(), "within quota");
+    }
+    assert_eq!(get_from(client).await, StatusCode::SERVICE_UNAVAILABLE);
+    let mut other = get_from(client ^ 1);
+    assert!(
+        poll!(other.as_mut()).is_pending(),
+        "another client is served"
+    );
+
+    let _ = release.send(true);
+    for request in held {
+        assert_eq!(request.await, StatusCode::OK);
+    }
+    assert_eq!(other.await, StatusCode::OK);
+    assert_eq!(get_from(client).await, StatusCode::OK, "slots come back");
+}
+
 /// An upgraded connection — a WebSocket — is still a connection. hyper ends the HTTP connection
 /// once it hands the stream to the app, so a permit released then let `max_connections` bound
 /// no WebSocket at all.

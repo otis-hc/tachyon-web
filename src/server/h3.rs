@@ -30,6 +30,7 @@ const H3_EXCESSIVE_LOAD: VarInt = VarInt::from_u32(0x107);
 /// `ClientHello` fits several times over. 0-RTT is never accepted, so nothing else needs room.
 const INCOMING_BUFFER: u64 = 64 * 1024;
 const INCOMING_BUFFER_TOTAL: u64 = 8 * 1024 * 1024;
+const REBIND_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Builds the QUIC endpoint HTTP/3 is served over, from the TCP listener's rustls config and a
 /// bind address.
@@ -206,20 +207,54 @@ impl Drop for H3Body {
 
 /// Serves HTTP/3 on `endpoint` until the future is dropped. Stops accepting on shutdown,
 /// but keeps the endpoint open: the connections still draining live on it.
-pub(crate) async fn serve_h3(shared: Arc<Shared>, endpoint: quinn::Endpoint) {
-    let port = endpoint.local_addr().ok().map(|addr| addr.port());
-    let connections = shared.connections.clone();
+///
+/// quinn gives an endpoint up for good on any UDP receive error but `ECONNRESET`. A new one is
+/// then bound from `tls`, while HTTPS over TCP keeps serving.
+pub(crate) async fn serve_h3(
+    shared: Arc<Shared>,
+    mut endpoint: quinn::Endpoint,
+    tls: Arc<rustls::ServerConfig>,
+) {
+    let addr = endpoint.local_addr().ok();
     // A spoofed source never finishes its handshake, yet held a connection permit until it
     // timed out: a cheap UDP flood pinned the pool every transport shares. Past this many
     // unproven sources, a stateless Retry makes each prove its address first (RFC 9000 §8.1).
     let unvalidated = Arc::new(Semaphore::new(shared.limits.max_tls_handshakes));
+    while accept_h3(&shared, &endpoint, &unvalidated, addr.map(|a| a.port())).await {
+        let Some(addr) = addr else {
+            crate::telemetry_error!("[h3] endpoint failed, and its address is unknown");
+            break;
+        };
+        crate::telemetry_error!("[h3] endpoint on {addr} failed; binding a new one");
+        // Its connections hold the old socket until they close, so the port frees up shortly.
+        drop(endpoint);
+        endpoint = loop {
+            tokio::time::sleep(REBIND_BACKOFF).await;
+            match build_quic_server(&tls, addr, &shared.limits) {
+                Ok(endpoint) => break endpoint,
+                Err(e) => crate::telemetry_warn!("[h3] binding {addr} failed: {e}; retrying"),
+            }
+        };
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Accepts connections on `endpoint`: `false` once shutdown is requested, `true` if quinn gave
+/// the endpoint up.
+async fn accept_h3(
+    shared: &Arc<Shared>,
+    endpoint: &quinn::Endpoint,
+    unvalidated: &Arc<Semaphore>,
+    port: Option<u16>,
+) -> bool {
+    let connections = shared.connections.clone();
     loop {
         let incoming = match race(shared.shutdown.requested(), endpoint.accept()).await {
-            Either::Left(()) => break,
+            Either::Left(()) => return false,
             Either::Right(incoming) => incoming,
         };
         let Some(incoming) = incoming else {
-            return;
+            return true;
         };
         // A validated address is the peer's own and counts against its quota now; an
         // unvalidated one may be spoofed, so it counts once the handshake proves it.
@@ -263,7 +298,6 @@ pub(crate) async fn serve_h3(shared: Arc<Shared>, endpoint: quinn::Endpoint) {
             shared.handle_h3_connection(conn, port).await;
         });
     }
-    std::future::pending::<()>().await;
 }
 
 impl Shared {
@@ -456,8 +490,8 @@ mod tests {
     }
 
     /// A QUIC endpoint on loopback (OS-assigned port) with a fresh self-signed certificate,
-    /// and that certificate's PEM.
-    fn quic_endpoint(limits: Limits) -> (quinn::Endpoint, String) {
+    /// that certificate's PEM, and the TLS config it was built from.
+    fn quic_endpoint(limits: Limits) -> (quinn::Endpoint, String, Arc<rustls::ServerConfig>) {
         let tls = crate::tls::Tls::new()
             .domains(["localhost"])
             .self_signed(crate::tls::KeyAlgorithm::EcdsaP256);
@@ -478,12 +512,12 @@ mod tests {
         let quic_server =
             super::build_quic_server(&built.config, ([127, 0, 0, 1], 0).into(), &limits)
                 .expect("start quic server");
-        (quic_server, cert_pem)
+        (quic_server, cert_pem, built.config)
     }
 
     /// Serves `app` over HTTP/3 on [`quic_endpoint`].
     fn start_h3_server(app: Router<()>, limits: Limits, hosts: Option<Vec<String>>) -> H3Server {
-        let (quic_server, cert_pem) = quic_endpoint(limits);
+        let (quic_server, cert_pem, tls) = quic_endpoint(limits);
         let addr = quic_server.local_addr().expect("local addr");
 
         let (trigger, shutdown) = crate::server::conn::Shutdown::new();
@@ -496,7 +530,11 @@ mod tests {
             crate::tls::TlsPolicy::new(),
         ));
         shared.set_hosts(hosts);
-        drop(tokio::spawn(super::serve_h3(shared.clone(), quic_server)));
+        drop(tokio::spawn(super::serve_h3(
+            shared.clone(),
+            quic_server,
+            tls,
+        )));
         H3Server {
             addr,
             cert_pem,
@@ -675,7 +713,7 @@ mod tests {
     /// exactly when the server is busiest.
     #[tokio::test]
     async fn a_retried_client_proves_its_address_and_connects() {
-        let (server, cert_pem) = quic_endpoint(Limits::default());
+        let (server, cert_pem, _) = quic_endpoint(Limits::default());
         let addr = server.local_addr().expect("local addr");
         let accepting = async {
             let first = server.accept().await.expect("first Initial");

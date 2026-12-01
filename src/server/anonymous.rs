@@ -7,7 +7,7 @@ use hyper::service::service_fn;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::server::accept::{ConnectionLimit, ConnectionPermit};
-use crate::server::conn::serve_connection;
+use crate::server::conn::{Either, race, serve_connection};
 use crate::server::http::hyper_handler;
 use crate::server::shared::{Origin, Shared};
 use crate::server::stall::WriteDeadline;
@@ -87,6 +87,41 @@ pub(crate) fn acceptor(
     }
     shared.info.add_certificates(built.store);
     Ok(Some(Acceptor::from(built.config)))
+}
+
+/// The wait before the first retry of a Tor or I2P start; it doubles up to [`RETRY_MAX`].
+const RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(30);
+const RETRY_MAX: std::time::Duration = std::time::Duration::from_mins(30);
+
+/// Runs `attempt` until it succeeds, logging each failure and backing off: a network that is
+/// unreachable at boot must not leave the service down until a restart. `None` once shutdown is
+/// requested.
+pub(crate) async fn retrying<T, F>(
+    shared: &Shared,
+    name: &str,
+    mut attempt: impl FnMut() -> F,
+) -> Option<T>
+where
+    F: std::future::Future<Output = Result<T, crate::Error>>,
+{
+    let mut wait = RETRY_FIRST;
+    loop {
+        match race(shared.shutdown.requested(), attempt()).await {
+            Either::Left(()) => return None,
+            Either::Right(Ok(started)) => return Some(started),
+            Either::Right(Err(e)) => {
+                crate::telemetry_error!("[{name}] failed to start: {e}; retrying in {wait:?}");
+            }
+        }
+        let backoff = tokio::time::sleep(wait);
+        if matches!(
+            race(shared.shutdown.requested(), backoff).await,
+            Either::Left(())
+        ) {
+            return None;
+        }
+        wait = wait.saturating_mul(2).min(RETRY_MAX);
+    }
 }
 
 /// Rejects nicknames that could escape the data directory in `<data_dir>/<nickname>.<ext>`.

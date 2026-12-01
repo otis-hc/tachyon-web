@@ -1,11 +1,12 @@
 //! Publishing an eepsite and dispatching its streams.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use super::I2pConfig;
 use super::I2pRouter;
 use super::config::RouterSource;
-use crate::server::anonymous::{Budget, serve_stream};
+use crate::server::anonymous::{Budget, retrying, serve_stream};
 use crate::server::conn::{Either, race};
 use crate::server::shared::Shared;
 use crate::{Endpoint, Error, Network, Reachability};
@@ -18,15 +19,10 @@ pub(crate) async fn serve(
     budget: Budget,
 ) -> Result<(), Error> {
     let keys_file = config.keys_file();
-    let router = match config.router {
-        RouterSource::Shared(router) => router,
-        RouterSource::Own(router_config) => Arc::new(
-            I2pRouter::start(router_config)
-                .await
-                .map_err(Error::transport)?,
-        ),
+    let started = retrying(&shared, "i2p", || publish(&config.router, &keys_file)).await;
+    let Some((_router, mut service)) = started else {
+        return Ok(());
     };
-    let mut service = router.publish(keys_file).await.map_err(Error::transport)?;
     let host = service.address().to_owned();
     shared.allow_hosts([host.clone()]);
 
@@ -65,4 +61,21 @@ pub(crate) async fn serve(
     }
     // Keep the service and router alive while connections drain; the task is aborted after.
     std::future::pending().await
+}
+
+/// Starts the router unless it is shared, then publishes the eepsite on it.
+async fn publish(
+    source: &RouterSource,
+    keys_file: &Path,
+) -> Result<(Arc<I2pRouter>, tachyon_i2p::Service), Error> {
+    let router = match source {
+        RouterSource::Shared(router) => router.clone(),
+        RouterSource::Own(config) => Arc::new(
+            I2pRouter::start(config.clone())
+                .await
+                .map_err(Error::transport)?,
+        ),
+    };
+    let service = router.publish(keys_file).await.map_err(Error::transport)?;
+    Ok((router, service))
 }

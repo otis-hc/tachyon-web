@@ -10,6 +10,29 @@ compatible.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-01
+
+### Added
+
+- `Limits::max_active_requests_per_ip`: how many handlers one client address holds running at
+  once (default 64), counted as `max_connections_per_ip` is, with trusted proxies exempt.
+
+### Fixed
+
+- One client could take every `max_active_requests` slot and get every other request answered
+  `503`: a handful of HTTP/2 or HTTP/3 connections carry over a thousand requests, each holding
+  its slot for the 30 seconds a body may take to start. A client address now holds at most
+  `max_active_requests_per_ip` of them, and Tor and I2P peers together at most `anonymous_share`
+  beside a clearnet transport, as they already were for connections.
+
+- A Tor or I2P transport that fails no longer stops the server. A failed start — Tor finding no
+  directory to bootstrap from, an I2P reseed returning nothing — is logged and retried, from 30
+  seconds doubling up to 30 minutes; a transport that fails once serving is logged and stays
+  down, while every other transport keeps serving.
+- An HTTP/3 endpoint quinn gives up on — it does on any UDP receive error but `ECONNRESET` — no
+  longer stops the server. A new endpoint is bound on the same address, retried every 5
+  seconds, while HTTPS over TCP keeps serving.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added
@@ -353,6 +376,7 @@ against your own `axum` 0.8 dependency.
 - `tls12-legacy` feature to additionally offer TLS 1.2.
 - `cnsa` feature for the CNSA 2.0 profile; it excludes `acme`, `tls12-legacy`, `tor` and `i2p`.
 
+[0.3.1]: https://crates.io/crates/tachyon-web/0.3.1
 [0.3.0]: https://crates.io/crates/tachyon-web/0.3.0
 [0.2.0]: https://crates.io/crates/tachyon-web/0.2.0
 [0.1.0]: https://crates.io/crates/tachyon-web/0.1.0

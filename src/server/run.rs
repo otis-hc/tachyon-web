@@ -216,7 +216,7 @@ impl Server {
         self.validate()?;
         super::enforce_fips_compliance()?;
         let (trigger, shutdown) = Shutdown::new();
-        let shared = Arc::new(Shared::new(
+        let shared = Shared::new(
             self.router,
             self.limits,
             self.security,
@@ -224,7 +224,14 @@ impl Server {
             shutdown,
             #[cfg(feature = "tls")]
             self.tls_policy,
-        ));
+        );
+        #[cfg(any(feature = "tor", feature = "i2p"))]
+        let shared = if self.transports.iter().any(Transport::serves_clearnet) {
+            shared.share_requests_with_anonymous()
+        } else {
+            shared
+        };
+        let shared = Arc::new(shared);
 
         let startup = Startup::bind(self.transports, &shared).await?;
         shared.set_hosts(startup.allowed_hosts(&shared.security));
@@ -424,12 +431,12 @@ impl Startup {
                 #[cfg(feature = "tor")]
                 Transport::Onion(config) => {
                     let serve = super::tor::serve::serve(shared.clone(), config, budget.clone());
-                    tasks.spawn(serve);
+                    tasks.spawn(non_critical("tor", serve));
                 }
                 #[cfg(feature = "i2p")]
                 Transport::I2p(config) => {
                     let serve = super::i2p::serve::serve(shared.clone(), config, budget.clone());
-                    tasks.spawn(serve);
+                    tasks.spawn(non_critical("i2p", serve));
                 }
                 _ => {}
             }
@@ -443,7 +450,12 @@ impl Startup {
 fn spawn_https(shared: &Arc<Shared>, tasks: &mut JoinSet<Result<(), Error>>, https: Https) {
     #[cfg(feature = "http3")]
     let h3_port = {
-        tasks.spawn(forever(super::h3::serve_h3(shared.clone(), https.quic)));
+        let tls = https.built.config.clone();
+        tasks.spawn(forever(super::h3::serve_h3(
+            shared.clone(),
+            https.quic,
+            tls,
+        )));
         Some(https.endpoint.port)
     };
     #[cfg(not(feature = "http3"))]
@@ -467,6 +479,18 @@ fn plain_endpoint(addr: SocketAddr) -> Endpoint {
         http3: false,
         reachability: Reachability::Reachable,
     }
+}
+
+/// A Tor or I2P transport: losing one is logged, and the rest of the server keeps serving.
+#[cfg(any(feature = "tor", feature = "i2p"))]
+async fn non_critical(
+    name: &'static str,
+    transport: impl Future<Output = Result<(), Error>>,
+) -> Result<(), Error> {
+    if let Err(e) = transport.await {
+        crate::telemetry_error!("[{name}] stopped: {e}");
+    }
+    std::future::pending().await
 }
 
 /// An accept loop, which only ends when aborted, as a task result.

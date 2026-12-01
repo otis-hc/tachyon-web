@@ -1,11 +1,12 @@
 //! Publishing an onion service and dispatching its streams.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use super::config::TorSource;
 use super::{OnionConfig, Tor};
 use crate::server::accept::ConnectionPermit;
-use crate::server::anonymous::{Acceptor, Budget, serve_stream};
+use crate::server::anonymous::{Acceptor, Budget, retrying, serve_stream};
 use crate::server::conn::{Either, race};
 use crate::server::shared::Shared;
 use crate::{Endpoint, Error, Network, Reachability};
@@ -28,23 +29,19 @@ pub(crate) async fn serve(
     let (tls, redirect) = (config.tls, config.redirect_http);
     #[cfg(not(feature = "tls"))]
     let redirect = false;
-    let ports = [
+    let ports: Vec<u16> = [
         Some(ONION_HTTP_PORT),
         #[cfg(feature = "tls")]
         tls.is_some().then_some(ONION_HTTPS_PORT),
-    ];
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
 
-    let tor = match config.tor {
-        TorSource::Shared(tor) => tor,
-        TorSource::Own(tor_config) => {
-            Arc::new(Tor::start(tor_config).await.map_err(Error::transport)?)
-        }
+    let started = retrying(&shared, "tor", || publish(&config.tor, &keys_file, &ports)).await;
+    let Some((tor, mut service)) = started else {
+        return Ok(());
     };
-    // Returns once an `HSDir` holds the descriptor, so the service is reachable from here on.
-    let mut service = tor
-        .publish(keys_file, ports.into_iter().flatten())
-        .await
-        .map_err(Error::transport)?;
     let host: Arc<str> = service.address().into();
     shared.allow_hosts([host.to_string()]);
 
@@ -92,6 +89,26 @@ pub(crate) async fn serve(
     std::future::pending::<()>().await;
     drop((service, tor));
     Ok(())
+}
+
+/// Starts Tor unless it is shared, then publishes the service on `ports`. Returns once an
+/// `HSDir` holds the descriptor, so the service is reachable from then on.
+async fn publish(
+    source: &TorSource,
+    keys_file: &Path,
+    ports: &[u16],
+) -> Result<(Arc<Tor>, tachyon_tor::Service), Error> {
+    let tor = match source {
+        TorSource::Shared(tor) => tor.clone(),
+        TorSource::Own(config) => {
+            Arc::new(Tor::start(config.clone()).await.map_err(Error::transport)?)
+        }
+    };
+    let service = tor
+        .publish(keys_file, ports.iter().copied())
+        .await
+        .map_err(Error::transport)?;
+    Ok((tor, service))
 }
 
 fn endpoint(host: &str, port: u16, tls: bool) -> Endpoint {
