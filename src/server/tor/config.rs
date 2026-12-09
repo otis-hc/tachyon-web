@@ -1,12 +1,16 @@
 //! [`OnionConfig`]: how [`Server::onion`](crate::Server::onion) publishes the app.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use tachyon_tor::{ServiceConfig, ServiceKey};
 
 use super::{Tor, TorConfig};
 use crate::Error;
 
 const DEFAULT_DATA_DIR: &str = ".tachyon-tor";
+
+type Tune = Box<dyn FnOnce(ServiceConfig) -> ServiceConfig + Send + Sync>;
 
 /// A Tor v3 onion service publishing the app, added with
 /// [`Server::onion`](crate::Server::onion).
@@ -16,32 +20,43 @@ const DEFAULT_DATA_DIR: &str = ".tachyon-tor";
 /// also served on virtual port 443; with [`tls_only`](Self::tls_only), port 80 redirects there.
 ///
 /// The same `nickname` and data directory keep the same `.onion` address across restarts.
-#[derive(Debug)]
 pub struct OnionConfig {
-    pub(super) nickname: String,
-    pub(super) tor: TorSource,
+    nickname: String,
+    data_dir: PathBuf,
+    key: Option<Box<ServiceKey>>,
+    pub(super) tor: Option<Arc<Tor>>,
+    tune: Option<Tune>,
     #[cfg(feature = "tls")]
     pub(super) tls: Option<crate::tls::Tls>,
     #[cfg(feature = "tls")]
     pub(super) redirect_http: bool,
 }
 
-#[derive(Debug)]
-pub(super) enum TorSource {
-    Own(TorConfig),
-    Shared(Arc<Tor>),
+impl std::fmt::Debug for OnionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnionConfig")
+            .field("nickname", &self.nickname)
+            .field("data_dir", &self.data_dir)
+            .field("key", &self.key)
+            .field("shared_tor", &self.tor.is_some())
+            .field("tuned", &self.tune.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl OnionConfig {
-    /// Creates a configuration for a service whose keys are `<data_dir>/<nickname>.key`.
+    /// Creates a configuration for a service whose key is `<data_dir>/<nickname>.key`.
     ///
-    /// Defaults: plaintext, and a Tor client of its own with [`TorConfig`]'s defaults in
+    /// Defaults: plaintext, and a Tor client of its own with [`TorConfig`]'s defaults, both in
     /// `./.tachyon-tor`.
     #[must_use]
     pub fn new(nickname: impl Into<String>) -> Self {
         Self {
             nickname: nickname.into(),
-            tor: TorSource::Own(TorConfig::new(DEFAULT_DATA_DIR)),
+            data_dir: PathBuf::from(DEFAULT_DATA_DIR),
+            key: None,
+            tor: None,
+            tune: None,
             #[cfg(feature = "tls")]
             tls: None,
             #[cfg(feature = "tls")]
@@ -49,31 +64,47 @@ impl OnionConfig {
         }
     }
 
-    /// Starts Tor in `dir`, with [`TorConfig`]'s defaults. The directory holds the service's
-    /// keys, the directory cache and the guards.
-    ///
-    /// Shorthand for `.tor_config(TorConfig::new(dir))`; replaces any earlier
-    /// [`tor_config`](Self::tor_config) or [`tor`](Self::tor).
+    /// Keeps the service's key in `dir`, and runs its own Tor client there: the directory
+    /// cache and the guards.
     #[must_use]
-    pub fn data_dir(self, dir: impl Into<PathBuf>) -> Self {
-        self.tor_config(TorConfig::new(dir))
-    }
-
-    /// Starts Tor with `config`: its data directory, introduction points, proof-of-work defense
-    /// and stream limits. Replaces any earlier [`data_dir`](Self::data_dir) or
-    /// [`tor`](Self::tor).
-    #[must_use]
-    pub fn tor_config(mut self, config: TorConfig) -> Self {
-        self.tor = TorSource::Own(config);
+    pub fn data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.data_dir = dir.into();
         self
     }
 
-    /// Publishes through an already-started Tor client instead of starting one. A server with
-    /// more than one onion service must give each of them the same client. The keys file is
-    /// resolved in that client's data directory.
+    /// Publishes through an already-started Tor client instead of starting one — also the way
+    /// to tune it, such as its queue memory. A server with more than one onion service must
+    /// give each of them the same client. The key stays in [`data_dir`](Self::data_dir).
     #[must_use]
     pub fn tor(mut self, tor: Arc<Tor>) -> Self {
-        self.tor = TorSource::Shared(tor);
+        self.tor = Some(tor);
+        self
+    }
+
+    /// Publishes as `key` instead of the key file, for an application that keeps the onion
+    /// identity with its other secrets.
+    #[must_use]
+    pub fn key(mut self, key: ServiceKey) -> Self {
+        self.key = Some(Box::new(key));
+        self
+    }
+
+    /// Tunes the service: introduction points, the proof-of-work defense, introduction rate
+    /// limits and stream limits. `tune` receives the service's
+    /// [`ServiceConfig`] with its virtual ports set.
+    ///
+    /// ```rust
+    /// use tachyon_web::tor::OnionConfig;
+    ///
+    /// let onion = OnionConfig::new("site")
+    ///     .service(|service| service.with_intro_points(5).with_intro_rate_limit(25, 200));
+    /// ```
+    #[must_use]
+    pub fn service(
+        mut self,
+        tune: impl FnOnce(ServiceConfig) -> ServiceConfig + Send + Sync + 'static,
+    ) -> Self {
+        self.tune = Some(Box::new(tune));
         self
     }
 
@@ -99,22 +130,22 @@ impl OnionConfig {
 
     /// Whether serving this service starts a Tor client of its own.
     pub(crate) const fn starts_tor(&self) -> bool {
-        matches!(self.tor, TorSource::Own(_))
+        self.tor.is_none()
     }
 
-    /// Refuses a service `others` already publish: the same keys on the same Tor client.
+    /// Refuses a service `others` already publish: the same key file, or the same key.
     pub(crate) fn validate_beside<'a>(
         &self,
         others: impl IntoIterator<Item = &'a Self>,
     ) -> Result<(), Error> {
-        let same = |other: &Self| {
-            self.nickname == other.nickname
-                && matches!((&self.tor, &other.tor),
-                    (TorSource::Shared(a), TorSource::Shared(b)) if Arc::ptr_eq(a, b))
+        let same = |other: &Self| match (&self.key, &other.key) {
+            (None, None) => self.keys_file() == other.keys_file(),
+            (Some(a), Some(b)) => a.address() == b.address(),
+            _ => false,
         };
         if others.into_iter().any(same) {
             return Err(Error::config(format!(
-                "two onion services are named {:?} on the same Tor client",
+                "two onion services publish the key of {:?}",
                 self.nickname
             )));
         }
@@ -130,10 +161,70 @@ impl OnionConfig {
         Ok(())
     }
 
-    /// The keys file, relative to the Tor client's data directory.
-    pub(super) fn keys_file(&self) -> PathBuf {
-        PathBuf::from(format!("{}.key", self.nickname))
+    fn keys_file(&self) -> PathBuf {
+        self.data_dir.join(format!("{}.key", self.nickname))
     }
+
+    /// The parts serving needs: its own client's config unless it shares one, the key, and
+    /// the service on `ports`.
+    pub(super) fn into_parts(self, ports: &[u16]) -> Parts {
+        let service = ServiceConfig::new(ports.iter().copied());
+        let key = match self.key {
+            Some(key) => KeySource::Key(key),
+            None => KeySource::File(self.keys_file()),
+        };
+        Parts {
+            tor: self.tor.ok_or_else(|| TorConfig::new(self.data_dir)),
+            key,
+            service: match self.tune {
+                Some(tune) => tune(service),
+                None => service,
+            },
+        }
+    }
+}
+
+pub(super) struct Parts {
+    /// A shared client, or the config to start one.
+    pub(super) tor: Result<Arc<Tor>, TorConfig>,
+    pub(super) key: KeySource,
+    pub(super) service: ServiceConfig,
+}
+
+pub(super) enum KeySource {
+    File(PathBuf),
+    Key(Box<ServiceKey>),
+}
+
+impl KeySource {
+    /// The key, afresh for each attempt to publish: `Tor::publish` consumes it.
+    pub(super) fn load(&self) -> Result<ServiceKey, Error> {
+        match self {
+            Self::File(path) => {
+                if let Some(dir) = path.parent() {
+                    create_private_dir(dir)?;
+                }
+                ServiceKey::load_or_create(path)
+                    .map_err(|e| Error::transport(format!("onion key {}: {e}", path.display())))
+            }
+            Self::Key(key) => key
+                .to_bytes()
+                .and_then(|secret| ServiceKey::from_bytes(&secret))
+                .map_err(Error::transport),
+        }
+    }
+}
+
+/// Creates `dir` owner-only (`0700` on Unix) if missing; an existing one is left as it is.
+fn create_private_dir(dir: &Path) -> Result<(), Error> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir).map_err(Error::Io)
 }
 
 #[cfg(test)]
@@ -144,9 +235,16 @@ mod tests {
     fn invalid_or_contradictory_configs_are_refused() {
         let nickname = format!("site-{:x}", rand::random::<u64>());
         assert!(OnionConfig::new(nickname.clone()).validate().is_ok());
-        assert_eq!(
-            OnionConfig::new(nickname.clone()).keys_file(),
-            std::path::Path::new(&format!("{nickname}.key"))
+        let dir = std::env::temp_dir();
+        let a = OnionConfig::new(nickname.clone()).data_dir(&dir);
+        assert!(
+            a.validate_beside([&OnionConfig::new(nickname.clone()).data_dir(&dir)])
+                .is_err(),
+            "two services on one key file"
+        );
+        assert!(
+            a.validate_beside([&OnionConfig::new(nickname.clone())])
+                .is_ok()
         );
         #[cfg(feature = "tls")]
         assert!(

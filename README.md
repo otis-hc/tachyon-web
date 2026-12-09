@@ -204,15 +204,15 @@ See [`examples/onion_i2p_server.rs`](examples/onion_i2p_server.rs).
 
 Both stacks are pure Rust under `#![forbid(unsafe_code)]`. The Tor client builds circuits for
 its own services only — no SOCKS port, no exits, no relaying — through a guard and a
-vanguards-lite second hop, with an Equi-X proof-of-work defense on by default. Its keys file
+vanguards-lite second hop, with an Equi-X proof-of-work defense on by default. Its key file
 uses C tor's `hs_ed25519_secret_key` format, so an existing C tor service keeps its address.
 The address appears once an `HSDir` holds the descriptor, which can take a few minutes on a
-first start. The I2P router runs hidden: it only
-dials out, relays nothing, and reaches the network through a few long-lived guards. Eepsites
-publish an encrypted `LeaseSet2` under a 56-character `.b32.i2p` address by default, and prefer
-ML-KEM-768 + X25519. The first start reseeds over HTTPS and builds tunnels, so the address
-appears after a few minutes. Neither `tachyon-tor` nor `tachyon-i2p` has been audited: read their threat models, linked from
-the `tachyon_web::tor` and `tachyon_web::i2p` module docs, before using them for anything
+first start. The I2P router runs hidden: it only dials out, relays nothing, and reaches the
+network through a few long-lived guards. Eepsites publish an encrypted `LeaseSet2` under a
+56-character `.b32.i2p` address by default, and prefer ML-KEM-768 + X25519. The first start
+reseeds over HTTPS and builds tunnels, so the address appears after a few minutes. Neither
+`tachyon-tor` nor `tachyon-i2p` has been audited: read their threat models, linked from the
+`tachyon_web::tor` and `tachyon_web::i2p` module docs, before using them for anything
 security-sensitive.
 
 ## Examples
@@ -270,14 +270,16 @@ nameable — a `ring` build has no `KeyAlgorithm::MlDsa87`, a `fips` build no
 | ML-KEM alone, X25519 | ✓ | | X25519 | ✓ |
 | ChaCha20-Poly1305 | ✓ | | ✓ | ✓ |
 | ECDSA P-521, ML-DSA certificates | ✓ | ✓ | | ✓ |
+| Stateless session tickets, keys erased on schedule | | | | ✓ |
 
 A build links only its provider's library: `quinn` runs on the provider too, QUIC Retry's
-integrity tag included. The exceptions are `tor` and `i2p`. `tachyon-tor` runs Tor on AWS-LC
-under `aws-lc-rs`/`fips`, with pure-Rust `sha3`, `curve25519-dalek` and `rsa` for what AWS-LC
-lacks (SHAKE-256, Ed25519 key blinding, raw-digest RSA), and on glomar under `ring`/`glomar`. `tachyon-i2p` runs I2P on AWS-LC under
-`aws-lc-rs`/`fips` and on glomar under `ring`/`glomar`, and always links glomar for what AWS-LC
-lacks (Elligator2, SipHash, raw ChaCha20, Red25519 blinding). Under `fips`, neither the Tor nor
-the I2P transport is therefore FIPS-approved; TLS on the onion service and eepsite is.
+integrity tag included. The exceptions are `tor` and `i2p`, which run on AWS-LC under
+`aws-lc-rs`, `fips` and `ring` (*ring* lacks what they need), and on glomar under `glomar`.
+Under AWS-LC, pure-Rust crates cover what it lacks: `sha3`, `curve25519-dalek` and `rsa` for
+Tor (SHAKE-256, Ed25519 key blinding, raw-digest RSA), and `curve25519-dalek`, `crypto-bigint`,
+`chacha20`, `rsa` and `siphasher` for I2P (Elligator2, Red25519 blinding, raw ChaCha20, reseed
+RSA, SipHash). Under `fips`, neither the Tor nor the I2P transport is therefore FIPS-approved;
+TLS on the onion service and eepsite is.
 
 ## Minimum supported Rust version
 

@@ -15,14 +15,15 @@
 //!
 //! # Addresses
 //!
-//! The same `nickname` and data directory keep the same address across restarts: the keys file
+//! The same `nickname` and data directory keep the same address across restarts: the key file
 //! `<data_dir>/<nickname>.key` is created on first run and reused. It uses C tor's
-//! `hs_ed25519_secret_key` format, so a C tor service's key file can be copied in as is.
+//! `hs_ed25519_secret_key` format, so a C tor service's key file can be copied in as is. An
+//! application that keeps its secrets elsewhere passes the key with [`OnionConfig::key`].
 //!
 //! # Crypto
 //!
-//! Tor runs on AWS-LC under `aws-lc-rs` and `fips`, and on glomar under `glomar` and `ring`
-//! (*ring* lacks what Tor needs). Under AWS-LC, pure-Rust crates cover what it lacks: SHAKE-256,
+//! Tor runs on AWS-LC under `aws-lc-rs`, `fips` and `ring` (*ring* lacks what Tor needs), and
+//! on glomar under `glomar`. Under AWS-LC, pure-Rust crates cover what it lacks: SHAKE-256,
 //! Tor's Ed25519 key blinding and raw-digest RSA. Under `fips` that covers TLS on the onion
 //! service, **not** the Tor transport.
 //!
@@ -50,11 +51,12 @@
 //! # }
 //! ```
 //!
-//! # Tuning the client, or sharing one
+//! # Tuning a service, or sharing one client
 //!
-//! [`OnionConfig::tor_config`] sets introduction points, the proof-of-work defense, stream
-//! limits and queue memory. Several onion services share one client through
-//! [`OnionConfig::tor`], so they share its guards and directory:
+//! [`OnionConfig::service`] sets a service's introduction points, proof-of-work defense,
+//! introduction rate limits and stream limits. Several onion services share one client through
+//! [`OnionConfig::tor`], so they share its guards and directory; a client started by hand is
+//! also how to set its queue memory:
 //!
 //! ```rust,no_run
 //! use std::sync::Arc;
@@ -63,11 +65,16 @@
 //! use tachyon_web::tor::{OnionConfig, Tor, TorConfig};
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! let config = TorConfig::new("/var/lib/tachyon/tor").with_intro_points(5);
-//! let tor = Arc::new(Tor::start(config).await?);
+//! let dir = "/var/lib/tachyon/tor";
+//! let tor = Arc::new(Tor::start(TorConfig::new(dir).with_queue_memory(128 << 20)).await?);
 //! Server::new(Router::new())
-//!     .onion(OnionConfig::new("site-a").tor(tor.clone()))
-//!     .onion(OnionConfig::new("site-b").tor(tor))
+//!     .onion(OnionConfig::new("site-a").data_dir(dir).tor(tor.clone()))
+//!     .onion(
+//!         OnionConfig::new("site-b")
+//!             .data_dir(dir)
+//!             .tor(tor)
+//!             .service(|service| service.with_intro_points(5)),
+//!     )
 //!     .serve()
 //!     .await?;
 //! # Ok(())
@@ -78,4 +85,4 @@ mod config;
 pub(crate) mod serve;
 
 pub use config::OnionConfig;
-pub use tachyon_tor::{Config as TorConfig, Tor};
+pub use tachyon_tor::{Config as TorConfig, ServiceConfig, ServiceKey, Tor};

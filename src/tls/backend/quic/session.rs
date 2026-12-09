@@ -9,7 +9,7 @@ use quinn::{ConnectionId, Side, TransportErrorCode};
 use quinn_proto::TransportError;
 use quinn_proto::transport_parameters::TransportParameters;
 use rustls::quic::{
-    Connection, DirectionalKeys, KeyChange, Secrets, ServerConnection, Suite, Version,
+    Connection, DirectionalKeys, KeyChange, Secrets, ServerConnection, Space, Suite, Version,
 };
 
 pub(super) struct Session {
@@ -18,6 +18,8 @@ pub(super) struct Session {
     tls: Option<Connection>,
     initial: Suite,
     next_secrets: Option<Secrets>,
+    /// Handshake keys are installed: quinn then reads CRYPTO data from the Handshake space only.
+    handshake_keys: bool,
     got_handshake_data: bool,
     #[cfg(feature = "ja4")]
     hello: crate::tls::ja4::Capture,
@@ -43,6 +45,7 @@ impl Session {
                 .map(Connection::Server),
             initial,
             next_secrets: None,
+            handshake_keys: false,
             got_handshake_data: false,
             #[cfg(feature = "ja4")]
             hello: crate::tls::ja4::Capture::new(crate::tls::ja4::Transport::Quic),
@@ -115,15 +118,25 @@ impl crypto::Session for Session {
             .tls
             .as_mut()
             .ok_or_else(|| TransportError::from(TransportErrorCode::INTERNAL_ERROR))?;
-        tls.read_hs(buf).map_err(|e| TransportError {
-            code: tls
-                .alert()
-                .map_or(TransportErrorCode::PROTOCOL_VIOLATION, |alert| {
-                    TransportErrorCode::crypto(alert.into())
-                }),
-            frame: None,
-            reason: format!("TLS error: {e}"),
-        })?;
+        // The space quinn-proto's `read_crypto` admits data from, so rustls can refuse a
+        // handshake message split across two of them.
+        let space = if !tls.is_handshaking() {
+            Space::ApplicationData
+        } else if self.handshake_keys {
+            Space::Handshake
+        } else {
+            Space::Initial
+        };
+        tls.read_hs_in_space(buf, space)
+            .map_err(|e| TransportError {
+                code: tls
+                    .alert()
+                    .map_or(TransportErrorCode::PROTOCOL_VIOLATION, |alert| {
+                        TransportErrorCode::crypto(alert.into())
+                    }),
+                frame: None,
+                reason: format!("TLS error: {e}"),
+            })?;
         // rustls has no "ClientHello read" signal: SNI, ALPN or completion stand in for it.
         if !self.got_handshake_data
             && (matches!(tls, Connection::Server(server) if server.server_name().is_some())
@@ -151,7 +164,10 @@ impl crypto::Session for Session {
 
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
         let keys = match self.tls.as_mut()?.write_hs(buf)? {
-            KeyChange::Handshake { keys } => keys,
+            KeyChange::Handshake { keys } => {
+                self.handshake_keys = true;
+                keys
+            }
             KeyChange::OneRtt { keys, next } => {
                 self.next_secrets = Some(next);
                 keys

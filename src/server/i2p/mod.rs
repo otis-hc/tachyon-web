@@ -7,8 +7,8 @@
 //! The router runs in hidden mode: it only dials out over NTCP2, never publishes its
 //! `RouterInfo` and relays nothing for others. Its hop next to us is always one of a few
 //! long-lived guards, kept in the data directory. Read `tachyon-i2p`'s
-//! [threat model](tachyon_i2p#threat-model) before relying on it: neither it nor glomar has had
-//! an independent audit.
+//! [threat model](tachyon_i2p#threat-model) before relying on it: it has not had an independent
+//! audit.
 //!
 //! Add one with [`Server::i2p`](crate::Server::i2p). On first start the router reseeds its
 //! peer list over HTTPS, then builds the service's tunnels; that can take a few minutes. The
@@ -27,10 +27,10 @@
 //!
 //! # Crypto
 //!
-//! I2P runs on AWS-LC under `aws-lc-rs` and `fips`, and on glomar under `glomar` and `ring`
-//! (*ring* lacks what I2P needs). glomar is linked in every `i2p` build for what AWS-LC lacks:
-//! Elligator2, `SipHash`, raw `ChaCha20`, Red25519 key blinding and reseed RSA verification.
-//! Under `fips` that covers TLS on the eepsite, **not** the I2P transport.
+//! I2P runs on AWS-LC under `aws-lc-rs`, `fips` and `ring` (*ring* lacks what I2P needs), and on
+//! glomar under `glomar`. Under AWS-LC, pure-Rust crates cover what it lacks: Elligator2,
+//! `SipHash`, raw `ChaCha20`, Red25519 key blinding and reseed RSA verification. Under `fips`
+//! that covers TLS on the eepsite, **not** the I2P transport.
 //!
 //! Services prefer ML-KEM-768 + X25519 and accept plain X25519; [`RouterConfig::with_encryption`]
 //! narrows that. Tunnel build records stay X25519-only, as I2P has no post-quantum variant yet.

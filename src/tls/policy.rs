@@ -3,8 +3,10 @@
 use rustls::SupportedProtocolVersion;
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use std::sync::Arc;
+#[cfg(feature = "glomar")]
+use std::time::Duration;
 
-use super::backend::provider;
+use super::backend::{self, provider};
 
 /// A TLS key-exchange group.
 ///
@@ -176,12 +178,22 @@ impl Cipher {
 /// TLS 1.3 only, unless the `tls12-legacy` feature is enabled. That holds even when another
 /// dependency enables `rustls/tls12` (`tor` does): the version exists in the binary but is
 /// never offered here.
+///
+/// # Session resumption
+///
+/// Every endpoint — each listener, onion service and eepsite — resumes sessions with state of
+/// its own, so a session from one network never resumes on, and links, another. Under
+/// `glomar`, sessions resume from stateless tickets sealed by glomar-rustls's ticketer: a key
+/// seals for one `ticket_rotation` period, opens for two, and is then erased (RFC 9325 §3.4).
+/// The other providers keep rustls's in-memory session cache.
 #[derive(Clone, Debug)]
 pub struct TlsPolicy {
     key_exchange: Vec<KeyExchange>,
     ciphers: Vec<Cipher>,
     versions: Vec<&'static SupportedProtocolVersion>,
     disable_resumption: bool,
+    #[cfg(feature = "glomar")]
+    tickets: glomar_rustls::TicketerBuilder,
 }
 
 impl TlsPolicy {
@@ -203,6 +215,8 @@ impl TlsPolicy {
                 &rustls::version::TLS12,
             ],
             disable_resumption: false,
+            #[cfg(feature = "glomar")]
+            tickets: glomar_rustls::Ticketer::builder(),
         }
     }
 
@@ -238,6 +252,36 @@ impl TlsPolicy {
         self
     }
 
+    /// How long a session-ticket key seals new tickets; it opens them for twice as long, then
+    /// is erased. Whole seconds, from 1 second to 3.5 days; default 6 hours. Shorter periods
+    /// limit what a leaked key exposes, at the cost of more full handshakes. Out of range,
+    /// the server fails to start.
+    #[cfg(feature = "glomar")]
+    #[must_use]
+    pub const fn ticket_rotation(mut self, rotation: Duration) -> Self {
+        self.tickets = self.tickets.rotation(rotation);
+        self
+    }
+
+    /// The AEAD that seals session tickets: any [`aead`](super::aead) algorithm with a 16-byte
+    /// tag that takes associated data, else the server fails to start. Default:
+    /// AES-256-GCM-SIV where AES-GCM runs on dedicated instructions, else XChaCha20-Poly1305.
+    ///
+    /// ```rust
+    /// use std::time::Duration;
+    /// use tachyon_web::tls::{TlsPolicy, aead};
+    ///
+    /// let policy = TlsPolicy::new()
+    ///     .ticket_rotation(Duration::from_secs(2 * 60 * 60))
+    ///     .ticket_aead(&aead::XCHACHA20_POLY1305);
+    /// ```
+    #[cfg(feature = "glomar")]
+    #[must_use]
+    pub const fn ticket_aead(mut self, aead: &'static super::aead::Algorithm) -> Self {
+        self.tickets = self.tickets.aead(aead);
+        self
+    }
+
     /// Stops offering TLS 1.2.
     #[cfg(feature = "tls12-legacy")]
     #[must_use]
@@ -268,7 +312,7 @@ impl TlsPolicy {
         CryptoProvider {
             cipher_suites: tls13.collect(),
             kx_groups: self.key_exchange.iter().map(|kx| kx.group()).collect(),
-            ..provider::default_provider()
+            ..backend::default_provider()
         }
     }
 
@@ -277,30 +321,35 @@ impl TlsPolicy {
         Arc::new(self.build_provider())
     }
 
-    /// The shared prefix of every `rustls::ServerConfig` built from this policy.
-    pub(crate) fn config_builder(
+    /// A `rustls::ServerConfig` serving `certs` over `alpn`. Every config any listener serves
+    /// is built here, so each gets ticket keys of its own.
+    pub(crate) fn server_config(
         &self,
-    ) -> Result<
-        rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert>,
-        crate::Error,
-    > {
-        rustls::ServerConfig::builder_with_provider(self.provider())
+        certs: Arc<dyn rustls::server::ResolvesServerCert>,
+        alpn: Vec<Vec<u8>>,
+    ) -> Result<Arc<rustls::ServerConfig>, crate::Error> {
+        let mut config = rustls::ServerConfig::builder_with_provider(self.provider())
             .with_protocol_versions(&self.versions)
-            .map(rustls::ConfigBuilder::<rustls::ServerConfig, _>::with_no_client_auth)
-            .map_err(|e| crate::Error::config(format!("TLS configuration failed: {e}")))
-    }
-
-    /// Applies the server-side preference order and resumption setting, and freezes the
-    /// config. Every config any listener serves goes through here.
-    pub(crate) fn finalize(&self, mut config: rustls::ServerConfig) -> Arc<rustls::ServerConfig> {
+            .map_err(|e| crate::Error::config(format!("TLS configuration failed: {e}")))?
+            .with_no_client_auth()
+            .with_cert_resolver(certs);
+        config.alpn_protocols = alpn;
         config.ignore_client_order = true;
         if self.disable_resumption {
             config.max_early_data_size = 0;
             config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
             config.send_tls13_tickets = 0;
             config.max_tls13_tickets = 0;
+        } else {
+            #[cfg(feature = "glomar")]
+            {
+                let ticketer = self.tickets.build().map_err(|e| {
+                    crate::Error::config(format!("TLS session tickets failed: {e}"))
+                })?;
+                config.ticketer = Arc::new(ticketer);
+            }
         }
-        Arc::new(config)
+        Ok(Arc::new(config))
     }
 }
 
@@ -325,14 +374,15 @@ fn unique<T: Copy + PartialEq>(items: &[T]) -> Vec<T> {
 mod tests {
     use super::{Cipher, KeyExchange, TlsPolicy};
 
+    fn try_config(
+        policy: &TlsPolicy,
+    ) -> Result<std::sync::Arc<rustls::ServerConfig>, crate::Error> {
+        let certs = std::sync::Arc::new(rustls::server::ResolvesServerCertUsingSni::new());
+        policy.server_config(certs, Vec::new())
+    }
+
     fn config(policy: &TlsPolicy) -> std::sync::Arc<rustls::ServerConfig> {
-        let config = policy
-            .config_builder()
-            .expect("every policy builds")
-            .with_cert_resolver(std::sync::Arc::new(
-                rustls::server::ResolvesServerCertUsingSni::new(),
-            ));
-        policy.finalize(config)
+        try_config(policy).expect("every policy builds")
     }
 
     fn shuffled<T: Copy>(items: &[T]) -> Vec<T> {
@@ -417,5 +467,34 @@ mod tests {
         assert_eq!(config.send_tls13_tickets, 0);
         assert_eq!(config.max_tls13_tickets, 0);
         assert!(!config.session_storage.can_cache());
+        assert!(!config.ticketer.enabled());
+    }
+
+    #[cfg(feature = "glomar")]
+    #[test]
+    fn glomar_tickets_follow_the_policy_and_stay_with_their_endpoint() {
+        use std::time::Duration;
+
+        let secs = rand::random_range(1..=302_400);
+        let policy = TlsPolicy::new()
+            .ticket_rotation(Duration::from_secs(secs))
+            .ticket_aead(&crate::tls::aead::XCHACHA20_POLY1305);
+        let (endpoint, other) = (config(&policy), config(&policy));
+        assert_eq!(u64::from(endpoint.ticketer.lifetime()), secs);
+
+        let state: [u8; 48] = rand::random();
+        let ticket = endpoint.ticketer.encrypt(&state).expect("sealed");
+        assert_eq!(
+            endpoint.ticketer.decrypt(&ticket).as_deref(),
+            Some(&state[..])
+        );
+        assert_eq!(
+            other.ticketer.decrypt(&ticket),
+            None,
+            "linkable across endpoints"
+        );
+
+        let too_long = TlsPolicy::new().ticket_rotation(Duration::from_secs(302_401));
+        assert!(try_config(&too_long).is_err());
     }
 }

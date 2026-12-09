@@ -84,6 +84,9 @@ mod x509;
 #[cfg(feature = "acme")]
 pub use acme::{Acme, AcmeChallenge, AcmeKey, AcmeProfile, RenewalStatus};
 pub use certs::{CertificateInfo, Issuer};
+/// The AEADs [`TlsPolicy::ticket_aead`] takes, from the build's glomar.
+#[cfg(feature = "glomar")]
+pub use glomar::aead;
 #[cfg(feature = "ja4")]
 pub use ja4::Ja4;
 pub use policy::{Cipher, KeyExchange, TlsPolicy};

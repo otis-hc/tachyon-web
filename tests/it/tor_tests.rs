@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use axum::Router;
-use tachyon_web::tor::OnionConfig;
+use tachyon_web::tor::{OnionConfig, ServiceKey};
 use tachyon_web::{Network, Reachability, Server};
 
 #[tokio::test]
@@ -19,8 +19,8 @@ use tachyon_web::{Network, Reachability, Server};
 async fn onion_service_publishes_a_v3_address() {
     let data_dir = tempfile::tempdir().expect("create temp dir");
     let nickname = format!("site-{:x}", rand::random::<u64>());
-    let server =
-        Server::new(Router::new()).onion(OnionConfig::new(nickname).data_dir(data_dir.path()));
+    let server = Server::new(Router::new())
+        .onion(OnionConfig::new(nickname.clone()).data_dir(data_dir.path()));
     let info = server.info();
     let server_task = tokio::spawn(server.serve().into_future());
 
@@ -31,6 +31,13 @@ async fn onion_service_publishes_a_v3_address() {
     assert_eq!(label.len(), 56, "{}", endpoint.host);
     assert_eq!((endpoint.port, endpoint.tls), (80, false));
     assert_eq!(endpoint.reachability, Reachability::Reachable);
+    let key = ServiceKey::load_or_create(data_dir.path().join(format!("{nickname}.key")))
+        .expect("the key file the service published from");
+    assert_eq!(
+        endpoint.host,
+        key.address(),
+        "the address persists in the key file"
+    );
 
     server_task.abort();
 }

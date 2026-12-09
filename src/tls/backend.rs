@@ -14,7 +14,21 @@ pub(crate) use {glomar as lib, glomar_rustls as provider};
 pub(crate) use {ring as lib, rustls::crypto::ring as provider};
 
 use super::KeyAlgorithm;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::PrivatePkcs8KeyDer;
+
+/// The provider's defaults, which `TlsPolicy` narrows.
+#[cfg_attr(
+    all(feature = "ring", not(any(feature = "aws-lc-rs", feature = "glomar"))),
+    expect(
+        deprecated,
+        reason = "rustls deprecates *ring* for lacking post-quantum key exchange, which the \
+                  `ring` feature documents as its profile"
+    )
+)]
+pub(crate) fn default_provider() -> CryptoProvider {
+    provider::default_provider()
+}
 
 pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let digest = lib::digest::digest(&lib::digest::SHA256, data);

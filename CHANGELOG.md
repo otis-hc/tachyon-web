@@ -10,6 +10,52 @@ compatible.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
+### Added
+
+- `OnionConfig::service` tunes an onion service through the re-exported `tor::ServiceConfig`:
+  introduction points, the proof-of-work defense, introduction rate limits (C tor's
+  `HiddenServiceEnableIntroDoSDefense`) and stream limits, now per service.
+- `OnionConfig::key` publishes as a `tor::ServiceKey` the application keeps with its other
+  secrets, instead of the key file.
+- Under `glomar`, sessions resume from stateless tickets sealed by glomar-rustls's ticketer
+  instead of rustls's 256-session in-memory cache: each endpoint has keys of its own, rotated
+  every 6 hours and erased once their tickets expire (RFC 9325 §3.4).
+  `TlsPolicy::ticket_rotation` and `TlsPolicy::ticket_aead` tune them; `tls::aead` re-exports
+  glomar's AEADs to name one.
+
+### Changed
+
+- **Breaking:** onion services run on `tachyon-tor` 0.2 and eepsites on `tachyon-i2p` 0.3, so the
+  re-exported `tor::{Tor, TorConfig}` and `i2p::{I2pRouter, RouterConfig, Encryption, Reseed}`
+  are those versions' types.
+- **Breaking:** the key file is always `<OnionConfig::data_dir>/<nickname>.key`, also beside a
+  shared `Tor`, whose own data directory was used before. **A service on a shared client gets a
+  new `.onion` address** unless its `data_dir` is set to that client's directory.
+- Under `ring`, Tor and I2P run on AWS-LC, with pure-Rust crates for what it lacks, instead of
+  glomar. Under `aws-lc-rs` and `fips`, I2P no longer links glomar.
+- glomar and glomar-rustls 0.5 under `glomar`; rustls 0.23.48 at least.
+
+### Removed
+
+- **Breaking:** `OnionConfig::tor_config`. Per-service settings moved to `OnionConfig::service`;
+  queue memory is set on a `Tor` started by hand and passed to `OnionConfig::tor`.
+
+### Fixed
+
+- The host allow-list, the certificates being served and pending ACME challenges kept their
+  last value for good if a thread ever panicked while updating them; a `.onion` or `.b32.i2p`
+  address published after that was answered `421`.
+
+### Security
+
+- HTTP/3 hands each TLS handshake message to rustls with its QUIC packet number space, so a
+  message split across encryption levels is refused (RFC 9001 §4.1.3).
+- `tachyon-tor` 0.2 and `tachyon-i2p` 0.3 bring their own security fixes: capped introduction
+  circuit rates and bounded stream teardown on Tor, uniform Elligator2 keys on I2P. See their
+  changelogs.
+
 ## [0.3.1] - 2026-12-01
 
 ### Added
@@ -376,6 +422,7 @@ against your own `axum` 0.8 dependency.
 - `tls12-legacy` feature to additionally offer TLS 1.2.
 - `cnsa` feature for the CNSA 2.0 profile; it excludes `acme`, `tls12-legacy`, `tor` and `i2p`.
 
+[0.4.0]: https://crates.io/crates/tachyon-web/0.4.0
 [0.3.1]: https://crates.io/crates/tachyon-web/0.3.1
 [0.3.0]: https://crates.io/crates/tachyon-web/0.3.0
 [0.2.0]: https://crates.io/crates/tachyon-web/0.2.0

@@ -77,8 +77,8 @@
 //!
 //! Each provider enables `tls`, and `tls` (and `tor`, `i2p`) needs exactly one: the build's
 //! crypto, and so its compliance profile, is one library end to end; `http3` runs `quinn` on it
-//! too. The exceptions are `tor` and `i2p`: under AWS-LC they link pure-Rust crates (`i2p` also
-//! glomar) for primitives AWS-LC lacks, and under `ring` they run on glomar.
+//! too. The exceptions are `tor` and `i2p`: under AWS-LC they link pure-Rust crates for
+//! primitives AWS-LC lacks, and under `ring`, which lacks more, they run on AWS-LC too.
 //!
 //! Axum's own features (`json`, `ws`, `macros`, …) are enabled on your `axum` dependency.
 //! At least one of `http1`/`http2` must stay enabled.

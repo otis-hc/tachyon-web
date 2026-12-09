@@ -11,8 +11,6 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use rustls::sign::CertifiedKey;
 use tokio::sync::Notify;
 
-use crate::telemetry_error as error;
-
 /// The ALPN protocol of a TLS-ALPN-01 validation (RFC 8737 §6.2).
 pub(crate) const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
@@ -28,7 +26,11 @@ fn registry<T>(cell: &'static Registry<T>) -> &'static RwLock<HashMap<String, T>
 }
 
 fn lookup<T: Clone>(cell: &'static Registry<T>, key: &str) -> Option<T> {
-    registry(cell).read().ok()?.get(key).cloned()
+    registry(cell)
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(key)
+        .cloned()
 }
 
 /// The key authorization for an active HTTP-01 `token`, for the port-80 listener to answer.
@@ -143,17 +145,17 @@ impl Drop for Served {
 }
 
 fn insert<T>(cell: &'static Registry<T>, key: String, value: T) {
-    if let Ok(mut map) = registry(cell).write() {
-        let _ = map.insert(key, value);
-    } else {
-        error!("[acme] failed to acquire write lock for challenge registration");
-    }
+    let _ = registry(cell)
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, value);
 }
 
 fn remove<T>(cell: &'static Registry<T>, key: &str) {
-    if let Ok(mut map) = registry(cell).write() {
-        let _ = map.remove(key);
-    }
+    let _ = registry(cell)
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(key);
 }
 
 #[cfg(test)]

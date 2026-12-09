@@ -1,9 +1,8 @@
 //! Publishing an onion service and dispatching its streams.
 
-use std::path::Path;
 use std::sync::Arc;
 
-use super::config::TorSource;
+use super::config::Parts;
 use super::{OnionConfig, Tor};
 use crate::server::accept::ConnectionPermit;
 use crate::server::anonymous::{Acceptor, Budget, retrying, serve_stream};
@@ -21,12 +20,11 @@ const ONION_HTTPS_PORT: u16 = 443;
 /// or the future is dropped.
 pub(crate) async fn serve(
     shared: Arc<Shared>,
-    config: OnionConfig,
+    mut config: OnionConfig,
     budget: Budget,
 ) -> Result<(), Error> {
-    let keys_file = config.keys_file();
     #[cfg(feature = "tls")]
-    let (tls, redirect) = (config.tls, config.redirect_http);
+    let (tls, redirect) = (config.tls.take(), config.redirect_http);
     #[cfg(not(feature = "tls"))]
     let redirect = false;
     let ports: Vec<u16> = [
@@ -38,7 +36,8 @@ pub(crate) async fn serve(
     .flatten()
     .collect();
 
-    let started = retrying(&shared, "tor", || publish(&config.tor, &keys_file, &ports)).await;
+    let onion = config.into_parts(&ports);
+    let started = retrying(&shared, "tor", || publish(&onion)).await;
     let Some((tor, mut service)) = started else {
         return Ok(());
     };
@@ -91,21 +90,17 @@ pub(crate) async fn serve(
     Ok(())
 }
 
-/// Starts Tor unless it is shared, then publishes the service on `ports`. Returns once an
-/// `HSDir` holds the descriptor, so the service is reachable from then on.
-async fn publish(
-    source: &TorSource,
-    keys_file: &Path,
-    ports: &[u16],
-) -> Result<(Arc<Tor>, tachyon_tor::Service), Error> {
-    let tor = match source {
-        TorSource::Shared(tor) => tor.clone(),
-        TorSource::Own(config) => {
-            Arc::new(Tor::start(config.clone()).await.map_err(Error::transport)?)
-        }
+/// Starts Tor unless it is shared, then publishes the service. Returns once an `HSDir` holds
+/// the descriptor, so the service is reachable from then on.
+async fn publish(parts: &Parts) -> Result<(Arc<Tor>, tachyon_tor::Service), Error> {
+    let tor = match &parts.tor {
+        Ok(tor) => tor.clone(),
+        Err(config) => Arc::new(Tor::start(config.clone()).await.map_err(Error::transport)?),
     };
+    // After the start, which creates the data directory the key file is in.
+    let key = parts.key.load()?;
     let service = tor
-        .publish(keys_file, ports.iter().copied())
+        .publish(key, parts.service.clone())
         .await
         .map_err(Error::transport)?;
     Ok((tor, service))

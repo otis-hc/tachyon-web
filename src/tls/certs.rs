@@ -2,7 +2,7 @@
 //! and the [`CertificateInfo`] published about each.
 
 use std::net::IpAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 use std::time::SystemTime;
 
 use rustls::SignatureScheme;
@@ -117,27 +117,29 @@ impl Slot {
             .filter(|scheme| key.key.choose_scheme(&[*scheme]).is_some())
             .collect();
         let addressed = info.names.iter().any(|name| name.parse::<IpAddr>().is_ok());
-        if let Ok(mut slot) = self.0.write() {
-            *slot = Some(Loaded {
-                key,
-                info,
-                schemes,
-                addressed,
-            });
-        }
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(Loaded {
+            key,
+            info,
+            schemes,
+            addressed,
+        });
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, Option<Loaded>> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The certificate being served, or `None` before one is loaded.
     #[cfg(feature = "acme")]
     pub(crate) fn info(&self) -> Option<Arc<CertificateInfo>> {
-        Some(self.0.read().ok()?.as_ref()?.info.clone())
+        Some(self.read().as_ref()?.info.clone())
     }
 
     /// The certified key and facts being served, or `None` before one is loaded.
     #[cfg(feature = "acme")]
     pub(crate) fn loaded(&self) -> Option<(Arc<CertifiedKey>, Arc<CertificateInfo>)> {
-        let slot = self.0.read().ok()?;
-        slot.as_ref()
+        self.read()
+            .as_ref()
             .map(|loaded| (loaded.key.clone(), loaded.info.clone()))
     }
 }
@@ -159,14 +161,14 @@ impl CertStore {
     pub(crate) fn infos(&self) -> Vec<Arc<CertificateInfo>> {
         self.slots
             .iter()
-            .filter_map(|slot| Some(slot.0.read().ok()?.as_ref()?.info.clone()))
+            .filter_map(|slot| Some(slot.read().as_ref()?.info.clone()))
             .collect()
     }
 
     /// The first loaded certificate, in preference order, that `accept` takes.
     fn first(&self, accept: impl Fn(&Loaded) -> bool) -> Option<Arc<CertifiedKey>> {
         self.slots.iter().find_map(|slot| {
-            let slot = slot.0.read().ok()?;
+            let slot = slot.read();
             let key = slot
                 .as_ref()
                 .filter(|loaded| accept(loaded))
@@ -320,10 +322,8 @@ pub(crate) fn build(
         alpn
     };
     let store = Arc::new(CertStore { slots });
-    let mut config = policy.config_builder()?.with_cert_resolver(store.clone());
-    config.alpn_protocols = alpn;
     Ok(Built {
-        config: policy.finalize(config),
+        config: policy.server_config(store.clone(), alpn)?,
         store,
         #[cfg(feature = "acme")]
         acme,

@@ -113,9 +113,7 @@ impl Shared {
     }
 
     pub(crate) fn set_hosts(&self, hosts: Option<Vec<String>>) {
-        if let Ok(mut slot) = self.hosts.write() {
-            *slot = hosts.map(Arc::from);
-        }
+        *self.hosts.write().unwrap_or_else(PoisonError::into_inner) = hosts.map(Arc::from);
     }
 
     #[cfg(all(test, feature = "tls", any(feature = "tor", feature = "i2p")))]
@@ -127,9 +125,8 @@ impl Shared {
     /// its certificates' names — to an enforced allow-list.
     #[cfg(any(feature = "tor", feature = "i2p"))]
     pub(crate) fn allow_hosts(&self, names: impl IntoIterator<Item = String>) {
-        if let Ok(mut slot) = self.hosts.write()
-            && let Some(hosts) = slot.as_ref()
-        {
+        let mut slot = self.hosts.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hosts) = slot.as_ref() {
             let mut hosts = hosts.to_vec();
             for name in names {
                 if !hosts.iter().any(|host| host.eq_ignore_ascii_case(&name)) {
