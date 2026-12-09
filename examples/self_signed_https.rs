@@ -1,8 +1,8 @@
 //! HTTPS from generated certificates, with a plaintext listener that redirects to it — the
 //! local-development counterpart to `lets_encrypt.rs`.
 //!
-//! Two self-signed certificates share the endpoint: ECDSA P-256 for ordinary clients, and
-//! ML-DSA-65 for clients that offer ML-DSA but not P-256. Uses unprivileged ports so it runs without root;
+//! Two self-signed certificates share the endpoint: ECDSA P-384 for ordinary clients, and
+//! ML-DSA-65 for clients that offer ML-DSA but not P-384. Uses unprivileged ports so it runs without root;
 //! with `--features http3`, HTTP/3 is served on the same port over UDP.
 //!
 //! Run with:
@@ -27,8 +27,6 @@
 //! # Both fingerprints, and which endpoints serve them.
 //! curl -ksS https://localhost:8443/certs
 //! ```
-//!
-//! A `ring` build has no ML-DSA, so there only the P-256 certificate is served.
 
 use axum::{Router, routing::get};
 use std::fmt::Write as _;
@@ -61,14 +59,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/", get(index))
         .route("/certs", get(certs));
 
-    // Preference order: clients that verify P-256 (all of them) get it; only a client that
-    // offers ML-DSA and not P-256 gets the ML-DSA certificate. Put ML-DSA first to prefer it
+    // Preference order: clients that verify P-384 (all of them) get it; only a client that
+    // offers ML-DSA and not P-384 gets the ML-DSA certificate. Put ML-DSA first to prefer it
     // for every client that offers it. Add `.store(dir)` to keep the keys across restarts.
     let tls = Tls::new()
         .domains(["localhost", "127.0.0.1"])
-        .self_signed(KeyAlgorithm::EcdsaP256);
-    #[cfg(not(feature = "ring"))]
-    let tls = tls.self_signed(KeyAlgorithm::MlDsa65);
+        .self_signed(KeyAlgorithm::EcdsaP384)
+        .self_signed(KeyAlgorithm::MlDsa65);
 
     Server::new(app)
         // Shared by every TLS endpoint the server runs. The default already negotiates TLS 1.3

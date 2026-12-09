@@ -58,14 +58,14 @@ static UNSAVED_ACCOUNTS: tokio::sync::Mutex<BTreeMap<PathBuf, Zeroizing<String>>
 /// The CA validates each name over HTTP-01 by default; [`AcmeChallenge::TlsAlpn01`] validates
 /// on the HTTPS port instead, with no port-80 listener.
 ///
+/// Certificate keys are ECDSA P-384, and the account signs with ES384.
+///
 /// ```rust,no_run
-/// use tachyon_web::tls::{Acme, AcmeChallenge, AcmeKey, AcmeProfile, Tls};
+/// use tachyon_web::tls::{Acme, AcmeChallenge, AcmeProfile, Tls};
 ///
 /// // Start on staging: its rate limits forgive a misconfiguration; production's lock you out
 /// // for a week.
-/// let acme = Acme::lets_encrypt_staging()
-///     .contact("admin@example.com")
-///     .key(AcmeKey::EcdsaP384);
+/// let acme = Acme::lets_encrypt_staging().contact("admin@example.com");
 ///
 /// // A 6-day certificate for a bare IP address, validated on port 443.
 /// let ip = Tls::new()
@@ -82,7 +82,6 @@ pub struct Acme {
     directory: String,
     domains: Vec<String>,
     contact: Option<String>,
-    key: AcmeKey,
     profile: AcmeProfile,
     challenge: AcmeChallenge,
     max_lifetime: Option<Duration>,
@@ -146,26 +145,8 @@ impl AcmeProfile {
     }
 }
 
-/// The key algorithm of an ACME certificate: the ones public ACME CAs, Let's Encrypt among
-/// them, issue.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
-#[non_exhaustive]
-pub enum AcmeKey {
-    /// ECDSA over NIST P-256: what every browser verifies. The default.
-    #[default]
-    EcdsaP256,
-    /// ECDSA over NIST P-384.
-    EcdsaP384,
-}
-
-impl AcmeKey {
-    const fn algorithm(self) -> KeyAlgorithm {
-        match self {
-            Self::EcdsaP256 => KeyAlgorithm::EcdsaP256,
-            Self::EcdsaP384 => KeyAlgorithm::EcdsaP384,
-        }
-    }
-}
+/// The key algorithm of every ACME certificate and TLS-ALPN-01 challenge certificate.
+const KEY: KeyAlgorithm = KeyAlgorithm::EcdsaP384;
 
 impl Acme {
     /// Let's Encrypt production: browser-trusted, strict rate limits, 45-day certificates.
@@ -193,7 +174,6 @@ impl Acme {
             directory: url.into(),
             domains: Vec::new(),
             contact: None,
-            key: AcmeKey::EcdsaP256,
             profile: AcmeProfile::CaDefault,
             challenge: AcmeChallenge::Http01,
             max_lifetime: None,
@@ -253,13 +233,6 @@ impl Acme {
     #[must_use]
     pub fn contact(mut self, email: impl Into<String>) -> Self {
         self.contact = Some(email.into());
-        self
-    }
-
-    /// The certificate key's algorithm. Default [`AcmeKey::EcdsaP256`].
-    #[must_use]
-    pub const fn key(mut self, key: AcmeKey) -> Self {
-        self.key = key;
         self
     }
 
@@ -462,7 +435,7 @@ impl Manager {
         format!(
             "acme-{}-{}{profile}-{}",
             names_id(std::slice::from_ref(&self.acme.directory)),
-            self.acme.key.algorithm().tag(),
+            KEY.tag(),
             names_id(&self.domains)
         )
     }
@@ -646,9 +619,8 @@ impl Manager {
 
         self.validate(&mut account, &order).await?;
 
-        let alg = self.acme.key.algorithm();
-        let (key_pem, signer) = generate(alg, &self.policy)?;
-        let csr = x509::certificate_request(&self.domains, &*signer, alg)?;
+        let (key_pem, signer) = generate(KEY, &self.policy)?;
+        let csr = x509::certificate_request(&self.domains, &*signer, KEY)?;
         let chain_pem = account.certificate(&order, &csr).await?;
         let (key, info) = self.certify(chain_pem.as_bytes(), key_pem.as_bytes())?;
         // `load_cached` would refuse it on the next start; refuse it before serving it.
@@ -705,10 +677,9 @@ impl Manager {
                 challenge.key_authorization.clone(),
             )),
             AcmeChallenge::TlsAlpn01 => {
-                let alg = KeyAlgorithm::EcdsaP256;
-                let (_, signer) = generate(alg, &self.policy)?;
+                let (_, signer) = generate(KEY, &self.policy)?;
                 let digest = backend::sha256(challenge.key_authorization.as_bytes());
-                let cert = x509::tls_alpn01(&challenge.identifier, &digest, &*signer, alg)?;
+                let cert = x509::tls_alpn01(&challenge.identifier, &digest, &*signer, KEY)?;
                 Ok(Served::tls_alpn01(
                     &challenge.identifier,
                     CertifiedKey::new(vec![cert.into()], signer),
@@ -847,7 +818,7 @@ mod tests {
     }
 
     fn cert_for(domains: &[String], valid_for: Duration) -> (String, String) {
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("key");
         let mut params = rcgen::CertificateParams::new(domains.to_vec()).expect("params");
         params.not_after = SystemTime::now()
             .checked_add(valid_for)
@@ -1072,7 +1043,7 @@ mod tests {
         }
 
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            vec![rustls::SignatureScheme::ECDSA_NISTP256_SHA256]
+            vec![rustls::SignatureScheme::ECDSA_NISTP384_SHA384]
         }
     }
 
@@ -1211,12 +1182,7 @@ mod tests {
     }
 
     /// A manager ordering `domains` from Pebble into `dir`, under its 6-day profile.
-    fn pebble(
-        dir: &std::path::Path,
-        domains: Vec<String>,
-        challenge: AcmeChallenge,
-        key: AcmeKey,
-    ) -> Manager {
+    fn pebble(dir: &std::path::Path, domains: Vec<String>, challenge: AcmeChallenge) -> Manager {
         let root = std::fs::read(std::env::var("PEBBLE_ROOT").expect("PEBBLE_ROOT")).expect("root");
         let mut roots = rustls::RootCertStore::empty();
         roots
@@ -1225,8 +1191,7 @@ mod tests {
         let mut manager = manager(dir, domains);
         manager.acme = Acme::directory("https://localhost:14000/dir")
             .profile(AcmeProfile::ShortLived)
-            .challenge(challenge)
-            .key(key);
+            .challenge(challenge);
         manager.roots = Arc::new(roots);
         manager
     }
@@ -1265,7 +1230,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let mut domains = random_domains();
         domains.push("127.0.0.1".to_owned());
-        let pebble = |challenge| pebble(dir.path(), domains.clone(), challenge, AcmeKey::EcdsaP256);
+        let pebble = |challenge| pebble(dir.path(), domains.clone(), challenge);
         let manager = pebble(AcmeChallenge::Http01);
 
         manager.provision(None).await.expect("first issuance");
@@ -1318,33 +1283,24 @@ mod tests {
 
     /// A first start ordering many certificates into one store at once, then renewing them all
     /// at once: names shared in a cycle, over TLS-ALPN-01 (one challenge certificate per name
-    /// at a time) and HTTP-01, two certificates for the very same names under different keys,
-    /// and an IP address in two of them. Each must issue, all on one account, renew, and reload.
+    /// at a time) and HTTP-01, and an IP address in two of them. Each must issue, all on one account, renew, and reload.
     #[tokio::test]
     #[ignore = "needs a local Pebble"]
     async fn issues_many_overlapping_certificates_at_once_against_pebble() {
         use AcmeChallenge::{Http01, TlsAlpn01};
-        use AcmeKey::{EcdsaP256, EcdsaP384};
 
         serve_pebble_validators().await;
         let dir = tempfile::tempdir().expect("temp dir");
         let names: Vec<String> = (0..4).map(|_| random_domains().remove(0)).collect();
         let ip = "127.0.0.1".to_owned();
         let pair = |a: &String, b: &String| vec![a.clone(), b.clone()];
-        let mut orders: Vec<_> = names
+        let (first, third) = (names.first().unwrap(), names.get(2).unwrap());
+        let managers: Vec<Manager> = names
             .iter()
             .zip(names.iter().cycle().skip(1))
-            .map(|(a, b)| (pair(a, b), TlsAlpn01, EcdsaP256))
-            .collect();
-        let (first, third) = (names.first().unwrap(), names.get(2).unwrap());
-        orders.extend([
-            (orders.first().unwrap().0.clone(), TlsAlpn01, EcdsaP384),
-            (pair(first, &ip), Http01, EcdsaP256),
-            (pair(&ip, third), TlsAlpn01, EcdsaP384),
-        ]);
-        let managers: Vec<Manager> = orders
-            .into_iter()
-            .map(|(domains, challenge, key)| pebble(dir.path(), domains, challenge, key))
+            .map(|(a, b)| (pair(a, b), TlsAlpn01))
+            .chain([(pair(first, &ip), Http01), (pair(&ip, third), TlsAlpn01)])
+            .map(|(domains, challenge)| pebble(dir.path(), domains, challenge))
             .collect();
 
         let all = |replace: bool| {
@@ -1391,12 +1347,7 @@ mod tests {
                 served.names
             );
 
-            let restarted = pebble(
-                dir.path(),
-                manager.domains.clone(),
-                Http01,
-                manager.acme.key,
-            );
+            let restarted = pebble(dir.path(), manager.domains.clone(), Http01);
             restarted.load_cached();
             assert_eq!(restarted.served().expect("reloaded").sha256, served.sha256);
         }

@@ -373,7 +373,8 @@ async fn connect_tcp(host: &str, port: u16) -> std::io::Result<TcpStream> {
     }))
 }
 
-/// An account's cached key and URL, in the JSON `instant-acme` wrote, so accounts carry over.
+/// An account's cached key and URL, in the JSON `instant-acme` wrote. Its P-256 keys are
+/// refused, so such an account is replaced by a new P-384 one.
 pub(super) struct Credentials {
     kid: String,
     key: AccountKey,
@@ -695,12 +696,17 @@ impl Account {
 mod tests {
     use super::*;
 
-    /// An account cached by `instant-acme` 0.8 (its own test fixture) still loads.
+    /// Cached P-384 credentials load; a P-256 account cached by `instant-acme` 0.8 (its own
+    /// test fixture) or a malformed key is refused.
     #[test]
-    fn restores_instant_acme_credentials() {
-        let cached = br#"{"id":"https://ca.example/acct/1","key_pkcs8":"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgJVWC_QzOTCS5vtsJp2IG-UDc8cdDfeoKtxSZxaznM-mhRANCAAQenCPoGgPFTdPJ7VLLKt56RxPlYT1wNXnHc54PEyBg3LxKaH0-sJkX0mL8LyPEdsfL_Oz4TxHkWLJGrXVtNhfH","directory":"https://ca.example/dir"}"#;
-        let credentials = Credentials::parse(cached).unwrap();
-        assert_eq!(credentials.kid, "https://ca.example/acct/1");
+    fn restores_only_p384_credentials() {
+        let (_, pkcs8) = AccountKey::generate().unwrap();
+        let kid = format!("https://ca.example/acct/{}", rand::random::<u64>());
+        let cached = format!(r#"{{"id":"{kid}","key_pkcs8":"{}"}}"#, base64url(&pkcs8));
+        assert_eq!(Credentials::parse(cached.as_bytes()).unwrap().kid, kid);
+
+        let p256 = br#"{"id":"https://ca.example/acct/1","key_pkcs8":"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgJVWC_QzOTCS5vtsJp2IG-UDc8cdDfeoKtxSZxaznM-mhRANCAAQenCPoGgPFTdPJ7VLLKt56RxPlYT1wNXnHc54PEyBg3LxKaH0-sJkX0mL8LyPEdsfL_Oz4TxHkWLJGrXVtNhfH","directory":"https://ca.example/dir"}"#;
+        assert!(Credentials::parse(p256).is_err());
         assert!(Credentials::parse(br#"{"id":"x","key_pkcs8":"AAAA"}"#).is_err());
     }
 

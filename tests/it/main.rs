@@ -29,8 +29,7 @@ mod static_dir_tests;
 
 #[cfg(feature = "i2p")]
 mod i2p_tests;
-// Exercises P-521 and ML-DSA-65, which a `ring` build lacks.
-#[cfg(all(feature = "tls", feature = "http1", not(feature = "ring")))]
+#[cfg(all(feature = "tls", feature = "http1"))]
 mod tls_tests;
 #[cfg(feature = "tor")]
 mod tor_tests;

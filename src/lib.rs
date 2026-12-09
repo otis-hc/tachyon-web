@@ -23,7 +23,7 @@
 //! ## HTTPS, several certificates, and the metadata handlers see
 //!
 //! ```rust,no_run
-//! # #[cfg(all(feature = "acme", not(feature = "ring")))] {
+//! # #[cfg(feature = "acme")] {
 //! use axum::{Router, routing::get};
 //! use tachyon_web::tls::{Acme, KeyAlgorithm, Tls};
 //! use tachyon_web::{Server, ServerInfo};
@@ -66,7 +66,6 @@
 //! | `tls` | | TLS 1.3 via `rustls`, and self-signed certificate generation. Needs a provider |
 //! | `aws-lc-rs` | | provider: AWS-LC, with post-quantum key exchange and ML-DSA certificates |
 //! | `fips` | | provider: AWS-LC's FIPS 140-3 module in approved mode, and the restricted TLS policy |
-//! | `ring` | | provider: *ring*; classical ECDHE and ECDSA P-256/P-384 only |
 //! | `glomar` | | provider: [glomar](https://docs.rs/glomar), pure-Rust constant-time crypto, post-quantum included |
 //! | `tls12-legacy` | | additionally offer TLS 1.2 |
 //! | `http3` | | HTTP/3 beside every HTTPS endpoint, over `quinn` |
@@ -78,7 +77,7 @@
 //! Each provider enables `tls`, and `tls` (and `tor`, `i2p`) needs exactly one: the build's
 //! crypto, and so its compliance profile, is one library end to end; `http3` runs `quinn` on it
 //! too. The exceptions are `tor` and `i2p`: under AWS-LC they link pure-Rust crates for
-//! primitives AWS-LC lacks, and under `ring`, which lacks more, they run on AWS-LC too.
+//! primitives AWS-LC lacks.
 //!
 //! Axum's own features (`json`, `ws`, `macros`, …) are enabled on your `axum` dependency.
 //! At least one of `http1`/`http2` must stay enabled.
@@ -124,20 +123,14 @@ pub(crate) use {telemetry_debug, telemetry_error, telemetry_info, telemetry_warn
 
 #[cfg(all(
     any(feature = "tls", feature = "tor", feature = "i2p"),
-    not(any(feature = "aws-lc-rs", feature = "ring", feature = "glomar"))
+    not(any(feature = "aws-lc-rs", feature = "glomar"))
 ))]
 compile_error!(
-    "`tls`, `tor` and `i2p` need a crypto provider: enable one of the `aws-lc-rs`, `fips`, `ring` or `glomar` features"
+    "`tls`, `tor` and `i2p` need a crypto provider: enable one of the `aws-lc-rs`, `fips` or `glomar` features"
 );
 
-#[cfg(any(
-    all(feature = "aws-lc-rs", feature = "ring"),
-    all(feature = "aws-lc-rs", feature = "glomar"),
-    all(feature = "ring", feature = "glomar"),
-))]
-compile_error!(
-    "the crypto providers `aws-lc-rs` (or `fips`), `ring` and `glomar` are mutually exclusive"
-);
+#[cfg(all(feature = "aws-lc-rs", feature = "glomar"))]
+compile_error!("the crypto providers `aws-lc-rs` (or `fips`) and `glomar` are mutually exclusive");
 
 #[cfg(not(any(feature = "http1", feature = "http2")))]
 compile_error!(
@@ -151,7 +144,6 @@ compile_error!(
     feature = "acme",
     feature = "tor",
     feature = "i2p",
-    not(feature = "ring"),
 ))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;

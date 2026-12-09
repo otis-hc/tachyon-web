@@ -22,8 +22,7 @@
 //!
 //! # Crypto
 //!
-//! Tor runs on AWS-LC under `aws-lc-rs`, `fips` and `ring` (*ring* lacks what Tor needs), and
-//! on glomar under `glomar`. Under AWS-LC, pure-Rust crates cover what it lacks: SHAKE-256,
+//! Tor runs on AWS-LC under `aws-lc-rs` and `fips`, and on glomar under `glomar`. Under AWS-LC, pure-Rust crates cover what it lacks: SHAKE-256,
 //! Tor's Ed25519 key blinding and raw-digest RSA. Under `fips` that covers TLS on the onion
 //! service, **not** the Tor transport.
 //!

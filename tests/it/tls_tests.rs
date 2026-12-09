@@ -109,7 +109,7 @@ async fn each_client_gets_the_first_certificate_it_can_verify() {
     let addr = listener.local_addr().expect("addr");
     let tls = Tls::new()
         .domains(["localhost"])
-        .self_signed(KeyAlgorithm::EcdsaP256)
+        .self_signed(KeyAlgorithm::EcdsaP384)
         .self_signed(KeyAlgorithm::MlDsa65)
         .self_signed(KeyAlgorithm::EcdsaP521);
     let (info, task) = start(Server::new(Router::new()).https(listener, tls)).await;
@@ -125,9 +125,9 @@ async fn each_client_gets_the_first_certificate_it_can_verify() {
             vec![
                 SignatureScheme::ECDSA_NISTP521_SHA512,
                 SignatureScheme::ML_DSA_65,
-                SignatureScheme::ECDSA_NISTP256_SHA256,
+                SignatureScheme::ECDSA_NISTP384_SHA384,
             ],
-            KeyAlgorithm::EcdsaP256,
+            KeyAlgorithm::EcdsaP384,
         ),
         (vec![SignatureScheme::ML_DSA_65], KeyAlgorithm::MlDsa65),
         (
@@ -211,7 +211,7 @@ async fn the_handshake_permit_is_released_once_a_handshake_completes() {
     let url = format!("https://{}/", listener.local_addr().unwrap());
     let tls = Tls::new()
         .domains(["127.0.0.1"])
-        .self_signed(KeyAlgorithm::EcdsaP256);
+        .self_signed(KeyAlgorithm::EcdsaP384);
     let server = Server::new(Router::new().route("/", get(|| async { "ok" })))
         .limits(Limits::default().max_tls_handshakes(1))
         .https(listener, tls);
@@ -238,7 +238,7 @@ async fn graceful_shutdown_stops_every_tls_transport() {
     let url = format!("https://{}/", https.local_addr().unwrap());
     let tls = Tls::new()
         .domains(["127.0.0.1"])
-        .self_signed(KeyAlgorithm::EcdsaP256);
+        .self_signed(KeyAlgorithm::EcdsaP384);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(
         Server::new(Router::new().route("/", get(|| async { "ok" })))
@@ -275,7 +275,7 @@ async fn a_failed_bind_fails_the_start_and_frees_the_other_ports() {
 
     let tls = Tls::new()
         .domains(["localhost"])
-        .self_signed(KeyAlgorithm::EcdsaP256);
+        .self_signed(KeyAlgorithm::EcdsaP384);
     let started = Server::new(Router::new())
         .redirect(free_addr)
         .https(taken.local_addr().unwrap(), tls)
@@ -295,7 +295,7 @@ async fn https_responses_advertise_http3() {
     let addr = listener.local_addr().unwrap();
     let tls = Tls::new()
         .domains(["127.0.0.1"])
-        .self_signed(KeyAlgorithm::EcdsaP256);
+        .self_signed(KeyAlgorithm::EcdsaP384);
     let (info, task) =
         start(Server::new(Router::new().route("/", get(|| async { "ok" }))).https(listener, tls))
             .await;
@@ -329,7 +329,7 @@ async fn requests_carry_their_connections_ja4() {
     );
     let tls = Tls::new()
         .domains(["127.0.0.1"])
-        .self_signed(KeyAlgorithm::EcdsaP256);
+        .self_signed(KeyAlgorithm::EcdsaP384);
     let (_, task) = start(Server::new(app).https(https, tls).http(http)).await;
 
     let client = tls_client();

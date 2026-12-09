@@ -1,4 +1,4 @@
-//! The ACME account key: ES256 JWS signing (RFC 7515, as RFC 8555 §6.2 profiles it) and its
+//! The ACME account key: ES384 JWS signing (RFC 7515, as RFC 8555 §6.2 profiles it) and its
 //! JWK thumbprint (RFC 7638), on the build's crypto library.
 
 use serde_json::{Value, json};
@@ -6,11 +6,11 @@ use serde_json::{Value, json};
 use super::{Failure, acme_error};
 use crate::tls::backend::lib::rand::SystemRandom;
 use crate::tls::backend::lib::signature::{
-    ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _,
+    ECDSA_P384_SHA384_FIXED_SIGNING as SIGNING, EcdsaKeyPair, KeyPair as _,
 };
 use crate::tls::der::base64url;
 
-/// A P-256 account key.
+/// A P-384 account key.
 pub(super) struct AccountKey {
     pair: EcdsaKeyPair,
     jwk: Value,
@@ -20,38 +20,33 @@ pub(super) struct AccountKey {
 impl AccountKey {
     /// A fresh key and its PKCS#8 encoding, for the account cache.
     pub(super) fn generate() -> Result<(Self, zeroize::Zeroizing<Vec<u8>>), Failure> {
-        let pkcs8 =
-            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
-                .map_err(|_| acme_error("account key generation failed"))?;
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&SIGNING, &SystemRandom::new())
+            .map_err(|_| acme_error("account key generation failed"))?;
         let pkcs8 = zeroize::Zeroizing::new(pkcs8.as_ref().to_vec());
         Ok((Self::from_pkcs8(&pkcs8)?, pkcs8))
     }
 
     pub(super) fn from_pkcs8(pkcs8: &[u8]) -> Result<Self, Failure> {
         #[cfg(feature = "aws-lc-rs")]
-        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8);
+        let pair = EcdsaKeyPair::from_pkcs8(&SIGNING, pkcs8);
         #[cfg(not(feature = "aws-lc-rs"))]
-        let pair = EcdsaKeyPair::from_pkcs8(
-            &ECDSA_P256_SHA256_FIXED_SIGNING,
-            pkcs8,
-            &SystemRandom::new(),
-        );
-        let pair = pair.map_err(|_| acme_error("the account key is not a P-256 PKCS#8 key"))?;
+        let pair = EcdsaKeyPair::from_pkcs8(&SIGNING, pkcs8, &SystemRandom::new());
+        let pair = pair.map_err(|_| acme_error("the account key is not a P-384 PKCS#8 key"))?;
 
         // SEC 1 uncompressed point: 0x04 ‖ x ‖ y.
         let point = pair.public_key().as_ref();
         let (x, y) = point
             .get(1..)
-            .filter(|xy| point.first() == Some(&0x04) && xy.len() == 64)
-            .map(|xy| xy.split_at(32))
-            .ok_or_else(|| acme_error("unexpected P-256 public key encoding"))?;
+            .filter(|xy| point.first() == Some(&0x04) && xy.len() == 96)
+            .map(|xy| xy.split_at(48))
+            .ok_or_else(|| acme_error("unexpected P-384 public key encoding"))?;
         let (x, y) = (base64url(x), base64url(y));
         // RFC 7638 §3.2: the required members, lexicographic, no whitespace.
-        let canonical = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
+        let canonical = format!(r#"{{"crv":"P-384","kty":"EC","x":"{x}","y":"{y}"}}"#);
         let thumbprint = base64url(&crate::tls::backend::sha256(canonical.as_bytes()));
         Ok(Self {
             pair,
-            jwk: json!({"crv": "P-256", "kty": "EC", "x": x, "y": y}),
+            jwk: json!({"crv": "P-384", "kty": "EC", "x": x, "y": y}),
             thumbprint,
         })
     }
@@ -71,8 +66,8 @@ impl AccountKey {
         payload: Option<&Value>,
     ) -> Result<Vec<u8>, Failure> {
         let protected = kid.map_or_else(
-            || json!({"alg": "ES256", "nonce": nonce, "url": url, "jwk": self.jwk}),
-            |kid| json!({"alg": "ES256", "nonce": nonce, "url": url, "kid": kid}),
+            || json!({"alg": "ES384", "nonce": nonce, "url": url, "jwk": self.jwk}),
+            |kid| json!({"alg": "ES384", "nonce": nonce, "url": url, "kid": kid}),
         );
         let protected = base64url(protected.to_string().as_bytes());
         let payload = payload.map_or_else(String::new, |p| base64url(p.to_string().as_bytes()));
@@ -95,7 +90,7 @@ impl AccountKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::backend::lib::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
+    use crate::tls::backend::lib::signature::{ECDSA_P384_SHA384_FIXED, UnparsedPublicKey};
     use crate::tls::der::base64url_decode;
 
     fn field(jws: &Value, name: &str) -> Vec<u8> {
@@ -120,11 +115,12 @@ mod tests {
             .unwrap();
             let text = |name| jws.get(name).and_then(Value::as_str).unwrap();
             let signed = format!("{}.{}", text("protected"), text("payload"));
-            UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, key.pair.public_key().as_ref())
+            UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, key.pair.public_key().as_ref())
                 .verify(signed.as_bytes(), &field(&jws, "signature"))
                 .unwrap();
 
             let header: Value = serde_json::from_slice(&field(&jws, "protected")).unwrap();
+            assert_eq!(header.get("alg"), Some(&json!("ES384")));
             assert_eq!(header.get("nonce"), Some(&json!(nonce)));
             assert_eq!(header.get("kid").and_then(Value::as_str), kid);
             assert_eq!(header.get("jwk").is_some(), kid.is_none());

@@ -11,80 +11,71 @@ use super::backend::{self, provider};
 /// A TLS key-exchange group.
 ///
 /// The variants a build has *are* its compliance profile: naming a group the build's provider
-/// lacks, or that `fips` does not approve, is a compile error. `ring` has the classical groups
-/// alone. `fips` drops standalone X25519 and ML-KEM; it keeps the ML-KEM-768 hybrids, whose
-/// ML-KEM secret comes first and so carries approval under SP 800-56C rev2.
+/// lacks, or that `fips` does not approve, is a compile error. Classical ECDHE starts at P-384;
+/// X25519 and P-256 appear only inside post-quantum hybrids. `fips` drops standalone ML-KEM; it
+/// keeps the ML-KEM-768 hybrids, whose ML-KEM secret comes first and so carries approval under
+/// SP 800-56C rev2.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum KeyExchange {
     /// X25519 + ML-KEM-768 hybrid: what browsers offer for post-quantum key exchange.
-    #[cfg(not(feature = "ring"))]
     X25519MlKem768,
     /// NIST P-256 + ML-KEM-768 hybrid.
-    #[cfg(not(feature = "ring"))]
     Secp256r1MlKem768,
     /// NIST P-384 + ML-KEM-1024 hybrid: NIST security category 5 on both halves.
     #[cfg(feature = "glomar")]
     Secp384r1MlKem1024,
     /// ML-KEM-768 alone (FIPS 203).
-    #[cfg(not(any(feature = "fips", feature = "ring")))]
+    #[cfg(not(feature = "fips"))]
     MlKem768,
     /// ML-KEM-1024 alone (FIPS 203).
-    #[cfg(not(any(feature = "fips", feature = "ring")))]
+    #[cfg(not(feature = "fips"))]
     MlKem1024,
     /// ECDHE over NIST P-384.
     Secp384r1,
-    /// ECDHE over X25519.
-    #[cfg(not(feature = "fips"))]
-    X25519,
-    /// ECDHE over NIST P-256.
-    Secp256r1,
+    /// ECDHE over NIST P-521.
+    #[cfg(feature = "glomar")]
+    Secp521r1,
 }
 
 impl KeyExchange {
     /// This build's default, most preferred first; every group the build permits.
     const DEFAULT: &[Self] = &[
-        #[cfg(not(feature = "ring"))]
         Self::X25519MlKem768,
-        #[cfg(not(feature = "ring"))]
         Self::Secp256r1MlKem768,
         #[cfg(feature = "glomar")]
         Self::Secp384r1MlKem1024,
-        #[cfg(not(any(feature = "fips", feature = "ring")))]
+        #[cfg(not(feature = "fips"))]
         Self::MlKem1024,
-        #[cfg(not(any(feature = "fips", feature = "ring")))]
+        #[cfg(not(feature = "fips"))]
         Self::MlKem768,
         Self::Secp384r1,
-        #[cfg(not(feature = "fips"))]
-        Self::X25519,
-        Self::Secp256r1,
+        #[cfg(feature = "glomar")]
+        Self::Secp521r1,
     ];
 
     fn group(self) -> &'static dyn SupportedKxGroup {
         use provider::kx_group as kx;
         match self {
-            #[cfg(not(feature = "ring"))]
             Self::X25519MlKem768 => kx::X25519MLKEM768,
-            #[cfg(not(feature = "ring"))]
             Self::Secp256r1MlKem768 => kx::SECP256R1MLKEM768,
             #[cfg(feature = "glomar")]
             Self::Secp384r1MlKem1024 => kx::SECP384R1MLKEM1024,
-            #[cfg(not(any(feature = "fips", feature = "ring")))]
+            #[cfg(not(feature = "fips"))]
             Self::MlKem768 => kx::MLKEM768,
-            #[cfg(not(any(feature = "fips", feature = "ring")))]
+            #[cfg(not(feature = "fips"))]
             Self::MlKem1024 => kx::MLKEM1024,
             Self::Secp384r1 => kx::SECP384R1,
-            #[cfg(not(feature = "fips"))]
-            Self::X25519 => kx::X25519,
-            Self::Secp256r1 => kx::SECP256R1,
+            #[cfg(feature = "glomar")]
+            Self::Secp521r1 => kx::SECP521R1,
         }
     }
 }
 
 /// A TLS AEAD cipher.
 ///
-/// As with [`KeyExchange`], only the ciphers the build's profile permits exist: `fips` drops
-/// ChaCha20-Poly1305, which is not FIPS-approved.
+/// As with [`KeyExchange`], only the ciphers the build's profile permits exist: 256-bit keys
+/// only, and `fips` drops ChaCha20-Poly1305, which is not FIPS-approved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum Cipher {
@@ -93,8 +84,6 @@ pub enum Cipher {
     /// ChaCha20-Poly1305: `TLS_CHACHA20_POLY1305_SHA256`.
     #[cfg(not(feature = "fips"))]
     ChaCha20Poly1305,
-    /// AES-128-GCM: `TLS_AES_128_GCM_SHA256`.
-    Aes128Gcm,
 }
 
 impl Cipher {
@@ -104,16 +93,13 @@ impl Cipher {
         Self::Aes256Gcm,
         #[cfg(not(feature = "fips"))]
         Self::ChaCha20Poly1305,
-        Self::Aes128Gcm,
     ];
 
-    /// This build's default, most preferred first. `fips` keeps its historical AES-256 only.
+    /// This build's default, most preferred first.
     const DEFAULT: &[Self] = &[
         Self::Aes256Gcm,
         #[cfg(not(feature = "fips"))]
         Self::ChaCha20Poly1305,
-        #[cfg(not(feature = "fips"))]
-        Self::Aes128Gcm,
     ];
 
     const fn tls13(self) -> rustls::SupportedCipherSuite {
@@ -122,7 +108,6 @@ impl Cipher {
             Self::Aes256Gcm => cs::TLS13_AES_256_GCM_SHA384,
             #[cfg(not(feature = "fips"))]
             Self::ChaCha20Poly1305 => cs::TLS13_CHACHA20_POLY1305_SHA256,
-            Self::Aes128Gcm => cs::TLS13_AES_128_GCM_SHA256,
         }
     }
 
@@ -139,10 +124,6 @@ impl Cipher {
                 cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
                 cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
             ],
-            Self::Aes128Gcm => [
-                cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-            ],
         }
     }
 }
@@ -154,9 +135,9 @@ impl Cipher {
 /// ```rust
 /// use tachyon_web::tls::{Cipher, KeyExchange, TlsPolicy};
 ///
-/// # #[cfg(not(any(feature = "fips", feature = "ring")))]
+/// # #[cfg(not(feature = "fips"))]
 /// let policy = TlsPolicy::new()
-///     .key_exchange([KeyExchange::X25519MlKem768, KeyExchange::X25519])
+///     .key_exchange([KeyExchange::X25519MlKem768, KeyExchange::Secp384r1])
 ///     .ciphers([Cipher::Aes256Gcm, Cipher::ChaCha20Poly1305]);
 /// ```
 ///
@@ -200,10 +181,9 @@ impl TlsPolicy {
     /// This build's default policy.
     ///
     /// Every group the build permits, post-quantum hybrids first (`X25519MLKEM768`,
-    /// `SECP256R1MLKEM768`, and under `glomar` `SECP384R1MLKEM1024`), then ML-KEM alone and the
-    /// classical ECDHE groups for interoperability; AES-256-GCM, then ChaCha20-Poly1305, then
-    /// AES-128-GCM. `fips` narrows that to the ML-KEM-768 hybrids, P-384, P-256 and AES-256-GCM;
-    /// `ring` has only the classical groups.
+    /// `SECP256R1MLKEM768`, and under `glomar` `SECP384R1MLKEM1024`), then ML-KEM alone and
+    /// classical P-384 (and P-521 under `glomar`) for interoperability; AES-256-GCM, then
+    /// ChaCha20-Poly1305. `fips` narrows that to the ML-KEM-768 hybrids, P-384 and AES-256-GCM.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -328,7 +308,51 @@ impl TlsPolicy {
         certs: Arc<dyn rustls::server::ResolvesServerCert>,
         alpn: Vec<Vec<u8>>,
     ) -> Result<Arc<rustls::ServerConfig>, crate::Error> {
-        let mut config = rustls::ServerConfig::builder_with_provider(self.provider())
+        let config = self.config(self.provider(), certs, alpn)?;
+        #[cfg(feature = "glomar")]
+        let config = {
+            let mut config = config;
+            if !self.disable_resumption {
+                let ticketer = self.tickets.build().map_err(|e| {
+                    crate::Error::config(format!("TLS session tickets failed: {e}"))
+                })?;
+                config.ticketer = Arc::new(ticketer);
+            }
+            config
+        };
+        Ok(Arc::new(config))
+    }
+
+    /// `tcp`'s HTTP/3 counterpart, sharing its certificates and session state, over `h3` alone
+    /// (RFC 9001 §8.1). rustls refuses QUIC without `TLS13_AES_128_GCM_SHA256`, which RFC 9001
+    /// §5.2 fixes for Initial packets: it is listed last, and a handshake that negotiates it is
+    /// refused by the QUIC session.
+    #[cfg(feature = "http3")]
+    pub(crate) fn quic_server_config(
+        &self,
+        tcp: &rustls::ServerConfig,
+    ) -> Result<Arc<rustls::ServerConfig>, crate::Error> {
+        let mut provider = self.build_provider();
+        provider
+            .cipher_suites
+            .push(provider::cipher_suite::TLS13_AES_128_GCM_SHA256);
+        let mut config = self.config(
+            Arc::new(provider),
+            Arc::clone(&tcp.cert_resolver),
+            vec![b"h3".to_vec()],
+        )?;
+        config.session_storage = Arc::clone(&tcp.session_storage);
+        config.ticketer = Arc::clone(&tcp.ticketer);
+        Ok(Arc::new(config))
+    }
+
+    fn config(
+        &self,
+        provider: Arc<CryptoProvider>,
+        certs: Arc<dyn rustls::server::ResolvesServerCert>,
+        alpn: Vec<Vec<u8>>,
+    ) -> Result<rustls::ServerConfig, crate::Error> {
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&self.versions)
             .map_err(|e| crate::Error::config(format!("TLS configuration failed: {e}")))?
             .with_no_client_auth()
@@ -340,16 +364,8 @@ impl TlsPolicy {
             config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
             config.send_tls13_tickets = 0;
             config.max_tls13_tickets = 0;
-        } else {
-            #[cfg(feature = "glomar")]
-            {
-                let ticketer = self.tickets.build().map_err(|e| {
-                    crate::Error::config(format!("TLS session tickets failed: {e}"))
-                })?;
-                config.ticketer = Arc::new(ticketer);
-            }
         }
-        Ok(Arc::new(config))
+        Ok(config)
     }
 }
 

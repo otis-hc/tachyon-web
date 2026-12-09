@@ -8,7 +8,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-09
+
+### Added
+
+- `KeyExchange::Secp521r1` under `glomar`.
+
+### Changed
+
+- **Breaking:** classical crypto starts at the P-384 level; X25519 and P-256 remain only inside
+  the ML-KEM-768 hybrids.
+- **Breaking:** ACME accounts sign with ES384. A cached P-256 account (ES256, as `instant-acme`
+  wrote it) is refused, and a new account is registered in its place.
+- **Breaking:** ACME certificates and TLS-ALPN-01 challenge certificates are ECDSA P-384.
+- **Breaking:** a provided certificate with a P-256 or Ed25519 key is refused at startup.
+
+### Removed
+
+- **Breaking:** the `ring` crypto provider feature.
+- **Breaking:** `KeyExchange::X25519` and `KeyExchange::Secp256r1`.
+- **Breaking:** `KeyAlgorithm::EcdsaP256`.
+- **Breaking:** `Cipher::Aes128Gcm`, with its TLS 1.2 suites.
+- **Breaking:** `AcmeKey` and `Acme::key`.
 
 ## [0.4.0] - 2026-12-09
 
@@ -422,6 +443,7 @@ against your own `axum` 0.8 dependency.
 - `tls12-legacy` feature to additionally offer TLS 1.2.
 - `cnsa` feature for the CNSA 2.0 profile; it excludes `acme`, `tls12-legacy`, `tor` and `i2p`.
 
+[0.5.0]: https://crates.io/crates/tachyon-web/0.5.0
 [0.4.0]: https://crates.io/crates/tachyon-web/0.4.0
 [0.3.1]: https://crates.io/crates/tachyon-web/0.3.1
 [0.3.0]: https://crates.io/crates/tachyon-web/0.3.0

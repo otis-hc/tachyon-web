@@ -331,8 +331,13 @@ impl Startup {
                         startup.names.extend(info.names.iter().cloned());
                     }
                     #[cfg(feature = "http3")]
-                    let quic = super::h3::build_quic_server(&built.config, addr, &shared.limits)
-                        .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+                    let quic = super::h3::build_quic_server(
+                        &built.config,
+                        &shared.tls_policy,
+                        addr,
+                        &shared.limits,
+                    )
+                    .map_err(|e| Error::Io(std::io::Error::other(e)))?;
                     startup.bound.push(Bound::Https(Box::new(Https {
                         listener,
                         built,

@@ -90,7 +90,7 @@ async fn main() -> Result<(), tachyon_web::Error> {
     let tls = Tls::new()
         .domains(["example.com"])
         .store("/var/lib/tachyon/tls") // keys persist, so pins stay valid
-        .acme(Acme::lets_encrypt().contact("admin@example.com")) // browsers: CA-trusted P-256
+        .acme(Acme::lets_encrypt().contact("admin@example.com")) // browsers: CA-trusted P-384
         .self_signed(KeyAlgorithm::MlDsa87) // clients that offer ML-DSA
         .self_signed(KeyAlgorithm::EcdsaP521); // pinning clients that offer only P-521
 
@@ -140,7 +140,7 @@ use tachyon_web::tls::{Acme, AcmeProfile, Tls};
 let tls = |ip: &str| {
     Tls::new()
         .store("/var/lib/tachyon/tls")
-        .acme(Acme::lets_encrypt().domains(["example.com"])) // 45 days, P-256
+        .acme(Acme::lets_encrypt().domains(["example.com"])) // 45 days, P-384
         .acme(Acme::lets_encrypt().profile(AcmeProfile::ShortLived).domains([ip])) // 6 days
 };
 let server = Server::new(axum::Router::new())
@@ -241,7 +241,6 @@ Axum's own features (`json`, `ws`, `macros`, …) belong on your `axum` dependen
 | `tls` | | TLS 1.3 via `rustls`, and self-signed certificates. Needs one crypto provider, below |
 | `aws-lc-rs` | | provider: AWS-LC — post-quantum key exchange, ECDSA and ML-DSA certificates |
 | `fips` | | provider: AWS-LC's FIPS 140-3 Level 1 module in approved mode, and the restricted TLS policy |
-| `ring` | | provider: *ring* — classical ECDHE, ECDSA P-256/P-384 certificates |
 | `glomar` | | provider: [glomar](https://crates.io/crates/glomar) — pure-Rust, constant-time, post-quantum included |
 | `tls12-legacy` | | additionally offer TLS 1.2, for clients without 1.3 |
 | `http3` | | HTTP/3 over QUIC beside every HTTPS endpoint, via [`quinn`](https://crates.io/crates/quinn) and [`h3`](https://crates.io/crates/h3) |
@@ -260,21 +259,27 @@ complete HTTPS + HTTP/3 build. `fips` is `aws-lc-rs` in FIPS mode and may be com
 
 One library does all of a build's crypto: TLS, QUIC packet protection, QUIC reset and token
 keys, certificate and CSR keys and signatures, and fingerprints. What it cannot do is not
-nameable — a `ring` build has no `KeyAlgorithm::MlDsa87`, a `fips` build no
-`KeyExchange::X25519` — so the provider is the build's compliance profile.
+nameable — a `fips` build has no `KeyExchange::MlKem768` — so the provider is the build's
+compliance profile.
 
-| | `aws-lc-rs` | `fips` | `ring` | `glomar` |
-|---|:---:|:---:|:---:|:---:|
-| ML-KEM-768 hybrids | ✓ | ✓ | | ✓ |
-| `SECP384R1MLKEM1024` | | | | ✓ |
-| ML-KEM alone, X25519 | ✓ | | X25519 | ✓ |
-| ChaCha20-Poly1305 | ✓ | | ✓ | ✓ |
-| ECDSA P-521, ML-DSA certificates | ✓ | ✓ | | ✓ |
-| Stateless session tickets, keys erased on schedule | | | | ✓ |
+Every build has the same floor: classical crypto at the P-384 level, or a post-quantum hybrid.
+Classical key exchange is P-384 (and P-521 under `glomar`); X25519 and P-256 appear only inside
+the ML-KEM-768 hybrids. Certificates are ECDSA P-384/P-521 or ML-DSA, ACME accounts sign with
+ES384, and ciphers have 256-bit keys. A provided certificate with a P-256 or Ed25519 key is
+refused; RSA is accepted. QUIC Initial and Retry packets stay AES-128-GCM under published keys,
+as RFC 9001 requires.
+
+| | `aws-lc-rs` | `fips` | `glomar` |
+|---|:---:|:---:|:---:|
+| ML-KEM-768 hybrids, ECDHE P-384 | ✓ | ✓ | ✓ |
+| `SECP384R1MLKEM1024`, ECDHE P-521 | | | ✓ |
+| ML-KEM alone | ✓ | | ✓ |
+| ChaCha20-Poly1305 | ✓ | | ✓ |
+| Stateless session tickets, keys erased on schedule | | | ✓ |
 
 A build links only its provider's library: `quinn` runs on the provider too, QUIC Retry's
 integrity tag included. The exceptions are `tor` and `i2p`, which run on AWS-LC under
-`aws-lc-rs`, `fips` and `ring` (*ring* lacks what they need), and on glomar under `glomar`.
+`aws-lc-rs` and `fips`, and on glomar under `glomar`.
 Under AWS-LC, pure-Rust crates cover what it lacks: `sha3`, `curve25519-dalek` and `rsa` for
 Tor (SHAKE-256, Ed25519 key blinding, raw-digest RSA), and `curve25519-dalek`, `crypto-bigint`,
 `chacha20`, `rsa` and `siphasher` for I2P (Elligator2, Red25519 blinding, raw ChaCha20, reseed

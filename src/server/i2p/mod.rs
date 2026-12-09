@@ -27,8 +27,7 @@
 //!
 //! # Crypto
 //!
-//! I2P runs on AWS-LC under `aws-lc-rs`, `fips` and `ring` (*ring* lacks what I2P needs), and on
-//! glomar under `glomar`. Under AWS-LC, pure-Rust crates cover what it lacks: Elligator2,
+//! I2P runs on AWS-LC under `aws-lc-rs` and `fips`, and on glomar under `glomar`. Under AWS-LC, pure-Rust crates cover what it lacks: Elligator2,
 //! `SipHash`, raw `ChaCha20`, Red25519 key blinding and reseed RSA verification. Under `fips`
 //! that covers TLS on the eepsite, **not** the I2P transport.
 //!

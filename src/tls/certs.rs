@@ -44,8 +44,8 @@ pub struct CertificateInfo {
     /// SHA-256 of the leaf's DER `SubjectPublicKeyInfo`: the RFC 7469 `pin-sha256` value,
     /// which survives re-issuance under the same key.
     pub spki_sha256: [u8; 32],
-    /// The key algorithm, or `None` for a provided certificate with a key this crate cannot
-    /// generate (RSA, Ed25519).
+    /// The key algorithm, or `None` for a provided certificate with an RSA key, which this
+    /// crate cannot generate.
     pub algorithm: Option<KeyAlgorithm>,
     /// Who issued it.
     pub issuer: Issuer,
@@ -76,12 +76,10 @@ impl CertificateInfo {
 }
 
 /// Every scheme a loaded key is probed for, so a handshake can test support without
-/// allocating a signer per candidate.
-const SCHEMES: [SignatureScheme; 13] = [
-    SignatureScheme::ECDSA_NISTP256_SHA256,
+/// allocating a signer per candidate. A key with none of them (P-256, Ed25519) is refused.
+const SCHEMES: [SignatureScheme; 11] = [
     SignatureScheme::ECDSA_NISTP384_SHA384,
     SignatureScheme::ECDSA_NISTP521_SHA512,
-    SignatureScheme::ED25519,
     SignatureScheme::RSA_PSS_SHA256,
     SignatureScheme::RSA_PSS_SHA384,
     SignatureScheme::RSA_PSS_SHA512,
@@ -358,10 +356,16 @@ pub(crate) fn certify(
     let names = names.unwrap_or_else(|| parsed.valid_dns_names().map(str::to_owned).collect());
     let (not_before, not_after) = der::parse_validity(leaf.as_ref())
         .map_err(|e| Error::certificate(format!("unparsable certificate validity: {e}")))?;
-    let algorithm = SCHEMES
+    let scheme = SCHEMES
         .into_iter()
         .find(|scheme| certified.key.choose_scheme(&[*scheme]).is_some())
-        .and_then(KeyAlgorithm::from_scheme);
+        .ok_or_else(|| {
+            Error::certificate(
+                "unsupported key algorithm: use ECDSA P-384/P-521, ML-DSA or RSA \
+                 (P-256 and Ed25519 are refused)",
+            )
+        })?;
+    let algorithm = KeyAlgorithm::from_scheme(scheme);
     let info = CertificateInfo {
         pem: chain
             .iter()
@@ -493,9 +497,9 @@ mod tests {
         KeyAlgorithm::ALL.get(index).copied().unwrap()
     }
 
-    /// A P-384 certificate and key from an independent implementation, as PEM.
-    fn rcgen_p384(names: Vec<String>) -> (String, String) {
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("key");
+    /// A certificate and key from an independent implementation, as PEM.
+    fn rcgen(alg: &'static rcgen::SignatureAlgorithm, names: Vec<String>) -> (String, String) {
+        let key = rcgen::KeyPair::generate_for(alg).expect("key");
         let cert = rcgen::CertificateParams::new(names)
             .and_then(|params| params.self_signed(&key))
             .expect("cert");
@@ -546,11 +550,24 @@ mod tests {
     #[test]
     fn a_mismatched_certificate_and_key_are_refused() {
         let policy = TlsPolicy::new();
-        let ((cert, _), (_, other_key)) = (rcgen_p384(random_names()), rcgen_p384(random_names()));
+        let p384 = || rcgen(&rcgen::PKCS_ECDSA_P384_SHA384, random_names());
+        let ((cert, _), (_, other_key)) = (p384(), p384());
         assert!(matches!(
             provided(cert.as_bytes(), other_key.as_bytes(), &policy, &endpoint()),
             Err(Error::Certificate(_))
         ));
+    }
+
+    #[test]
+    fn keys_below_p384_are_refused() {
+        let policy = TlsPolicy::new();
+        for alg in [&rcgen::PKCS_ECDSA_P256_SHA256, &rcgen::PKCS_ED25519] {
+            let (cert, key) = rcgen(alg, random_names());
+            assert!(matches!(
+                provided(cert.as_bytes(), key.as_bytes(), &policy, &endpoint()),
+                Err(Error::Certificate(_))
+            ));
+        }
     }
 
     /// A domain that could never match a request or name a certificate is refused.
@@ -574,7 +591,7 @@ mod tests {
     #[test]
     fn provided_certificates_report_their_own_names() {
         let names = random_names();
-        let (cert, key) = rcgen_p384(names.clone());
+        let (cert, key) = rcgen(&rcgen::PKCS_ECDSA_P384_SHA384, names.clone());
         let dir = tempfile::tempdir().expect("temp dir");
         let (cert_file, key_file) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
         std::fs::write(&cert_file, &cert).expect("write cert");

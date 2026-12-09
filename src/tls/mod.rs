@@ -12,18 +12,18 @@
 //!
 //! That is the only signal TLS gives a server, and it has one consequence worth planning
 //! around: a client cannot say *which trust anchor* it wants, only which algorithms it
-//! verifies. A browser that verifies both P-256 and P-521 gets whichever comes first. So put
+//! verifies. A browser that verifies both P-384 and P-521 gets whichever comes first. So put
 //! the CA-issued certificate browsers must see first, and let special clients reach the others
 //! by what they offer:
 //!
 //! ```rust,no_run
-//! # #[cfg(all(feature = "acme", not(feature = "ring")))] {
+//! # #[cfg(feature = "acme")] {
 //! use tachyon_web::tls::{Acme, KeyAlgorithm, Tls};
 //!
 //! let tls = Tls::new()
 //!     .domains(["example.com"])
 //!     .store("/var/lib/tachyon/tls")
-//!     // Browsers: CA-trusted ECDSA P-256.
+//!     // Browsers: CA-trusted ECDSA P-384.
 //!     .acme(Acme::lets_encrypt().contact("admin@example.com"))
 //!     // Post-quantum clients: they offer ML-DSA, which no browser does yet.
 //!     .self_signed(KeyAlgorithm::MlDsa87)
@@ -82,7 +82,7 @@ mod store;
 mod x509;
 
 #[cfg(feature = "acme")]
-pub use acme::{Acme, AcmeChallenge, AcmeKey, AcmeProfile, RenewalStatus};
+pub use acme::{Acme, AcmeChallenge, AcmeProfile, RenewalStatus};
 pub use certs::{CertificateInfo, Issuer};
 /// The AEADs [`TlsPolicy::ticket_aead`] takes, from the build's glomar.
 #[cfg(feature = "glomar")]
@@ -95,57 +95,39 @@ use std::path::PathBuf;
 
 /// The key and signature algorithm of a generated certificate.
 ///
-/// Browser support differs: every browser verifies P-256 and P-384; Chrome does not verify
-/// P-521 at all; no browser verifies ML-DSA yet (`draft-ietf-tls-mldsa`). The ML-DSA
-/// parameter sets are FIPS 204's.
-///
-/// A `ring` build has only the ECDSA P-256 and P-384 variants: *ring* can do no more.
+/// Browser support differs: every browser verifies P-384; Chrome does not verify P-521 at all;
+/// no browser verifies ML-DSA yet (`draft-ietf-tls-mldsa`). The ML-DSA parameter sets are
+/// FIPS 204's.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum KeyAlgorithm {
-    /// ECDSA over NIST P-256 with SHA-256.
-    EcdsaP256,
     /// ECDSA over NIST P-384 with SHA-384.
     EcdsaP384,
     /// ECDSA over NIST P-521 with SHA-512.
-    #[cfg(not(feature = "ring"))]
     EcdsaP521,
     /// ML-DSA-44 (NIST security category 2).
-    #[cfg(not(feature = "ring"))]
     MlDsa44,
     /// ML-DSA-65 (NIST security category 3).
-    #[cfg(not(feature = "ring"))]
     MlDsa65,
     /// ML-DSA-87 (NIST security category 5).
-    #[cfg(not(feature = "ring"))]
     MlDsa87,
 }
 
 impl KeyAlgorithm {
     pub(crate) const ALL: &[Self] = &[
-        Self::EcdsaP256,
         Self::EcdsaP384,
-        #[cfg(not(feature = "ring"))]
         Self::EcdsaP521,
-        #[cfg(not(feature = "ring"))]
         Self::MlDsa44,
-        #[cfg(not(feature = "ring"))]
         Self::MlDsa65,
-        #[cfg(not(feature = "ring"))]
         Self::MlDsa87,
     ];
 
     pub(crate) const fn scheme(self) -> rustls::SignatureScheme {
         match self {
-            Self::EcdsaP256 => rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
             Self::EcdsaP384 => rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            #[cfg(not(feature = "ring"))]
             Self::EcdsaP521 => rustls::SignatureScheme::ECDSA_NISTP521_SHA512,
-            #[cfg(not(feature = "ring"))]
             Self::MlDsa44 => rustls::SignatureScheme::ML_DSA_44,
-            #[cfg(not(feature = "ring"))]
             Self::MlDsa65 => rustls::SignatureScheme::ML_DSA_65,
-            #[cfg(not(feature = "ring"))]
             Self::MlDsa87 => rustls::SignatureScheme::ML_DSA_87,
         }
     }
@@ -158,15 +140,10 @@ impl KeyAlgorithm {
     /// A short stable name, used in certificate store file names.
     pub(crate) const fn tag(self) -> &'static str {
         match self {
-            Self::EcdsaP256 => "p256",
             Self::EcdsaP384 => "p384",
-            #[cfg(not(feature = "ring"))]
             Self::EcdsaP521 => "p521",
-            #[cfg(not(feature = "ring"))]
             Self::MlDsa44 => "mldsa44",
-            #[cfg(not(feature = "ring"))]
             Self::MlDsa65 => "mldsa65",
-            #[cfg(not(feature = "ring"))]
             Self::MlDsa87 => "mldsa87",
         }
     }

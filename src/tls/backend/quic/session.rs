@@ -137,6 +137,17 @@ impl crypto::Session for Session {
                 frame: None,
                 reason: format!("TLS error: {e}"),
             })?;
+        // Listed only because rustls requires it for Initial packets; never negotiated.
+        if tls
+            .negotiated_cipher_suite()
+            .is_some_and(|suite| suite.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
+        {
+            return Err(TransportError {
+                code: TransportErrorCode::crypto(rustls::AlertDescription::HandshakeFailure.into()),
+                frame: None,
+                reason: "TLS error: AES-128-GCM is below the cipher floor".into(),
+            });
+        }
         // rustls has no "ClientHello read" signal: SNI, ALPN or completion stand in for it.
         if !self.got_handshake_data
             && (matches!(tls, Connection::Server(server) if server.server_name().is_some())

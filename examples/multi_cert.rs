@@ -1,8 +1,8 @@
 //! One clearnet endpoint, three certificates — and a page that shows visitors exactly what
 //! they can pin.
 //!
-//! - **Let's Encrypt ECDSA P-256**: what every browser is served, because it is first.
-//! - **Self-signed ML-DSA-87**: served to clients that offer ML-DSA but not P-256; no browser
+//! - **Let's Encrypt ECDSA P-384**: what every browser is served, because it is first.
+//! - **Self-signed ML-DSA-87**: served to clients that offer ML-DSA but not P-384; no browser
 //!   offers ML-DSA yet.
 //! - **Self-signed ECDSA P-521**: a pinning client that offers *only*
 //!   `ecdsa_secp521r1_sha512` receives it and verifies it against its pin instead of a CA.
@@ -29,7 +29,7 @@
 use std::fmt::Write as _;
 
 use axum::{Router, routing::get};
-use tachyon_web::tls::{Acme, Tls};
+use tachyon_web::tls::{Acme, KeyAlgorithm, Tls};
 use tachyon_web::{Server, ServerInfo};
 
 const DOMAIN: &str = "example.com";
@@ -60,14 +60,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let tls = Tls::new()
         .domains([DOMAIN])
         .store("/var/lib/tachyon/tls")
-        .acme(Acme::lets_encrypt_staging().contact("admin@example.com"));
-    // *ring* can generate neither.
-    #[cfg(not(feature = "ring"))]
-    let tls = {
-        use tachyon_web::tls::KeyAlgorithm;
-        tls.self_signed(KeyAlgorithm::MlDsa87)
-            .self_signed(KeyAlgorithm::EcdsaP521)
-    };
+        .acme(Acme::lets_encrypt_staging().contact("admin@example.com"))
+        .self_signed(KeyAlgorithm::MlDsa87)
+        .self_signed(KeyAlgorithm::EcdsaP521);
 
     Server::new(Router::new().route("/.well-known/pins", get(pins)))
         .https("0.0.0.0:443", tls)

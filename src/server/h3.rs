@@ -36,14 +36,11 @@ const REBIND_BACKOFF: Duration = Duration::from_secs(5);
 /// bind address.
 pub(crate) fn build_quic_server(
     tcp: &rustls::ServerConfig,
+    policy: &crate::tls::TlsPolicy,
     addr: SocketAddr,
     limits: &crate::Limits,
 ) -> Result<quinn::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
-    // Same certificates, policy and session cache, but RFC 9001 §8.1: QUIC negotiates `h3` or
-    // nothing, never a TCP protocol.
-    let mut tls = tcp.clone();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    let crypto = quic::ServerCrypto::new(Arc::new(tls))?;
+    let crypto = quic::ServerCrypto::new(policy.quic_server_config(tcp)?)?;
 
     // 1 MB flow-control windows match H/2 settings and saturate LAN pipes.
     let window = VarInt::from_u32(1_048_576);
@@ -230,7 +227,7 @@ pub(crate) async fn serve_h3(
         drop(endpoint);
         endpoint = loop {
             tokio::time::sleep(REBIND_BACKOFF).await;
-            match build_quic_server(&tls, addr, &shared.limits) {
+            match build_quic_server(&tls, &shared.tls_policy, addr, &shared.limits) {
                 Ok(endpoint) => break endpoint,
                 Err(e) => crate::telemetry_warn!("[h3] binding {addr} failed: {e}; retrying"),
             }
@@ -494,7 +491,7 @@ mod tests {
     fn quic_endpoint(limits: Limits) -> (quinn::Endpoint, String, Arc<rustls::ServerConfig>) {
         let tls = crate::tls::Tls::new()
             .domains(["localhost"])
-            .self_signed(crate::tls::KeyAlgorithm::EcdsaP256);
+            .self_signed(crate::tls::KeyAlgorithm::EcdsaP384);
         let built = crate::tls::certs::build(
             &tls,
             &crate::tls::TlsPolicy::new(),
@@ -509,8 +506,9 @@ mod tests {
             .first()
             .map(|info| info.pem.clone())
             .expect("certificate");
+        let policy = crate::tls::TlsPolicy::new();
         let quic_server =
-            super::build_quic_server(&built.config, ([127, 0, 0, 1], 0).into(), &limits)
+            super::build_quic_server(&built.config, &policy, ([127, 0, 0, 1], 0).into(), &limits)
                 .expect("start quic server");
         (quic_server, cert_pem, built.config)
     }
@@ -554,13 +552,25 @@ mod tests {
             .expect("quic connect")
     }
 
+    /// A client offering the policy's ciphers, then the AES-128-GCM rustls requires for QUIC.
     fn quic_client_config(cert_pem: &str) -> quinn::ClientConfig {
-        let policy = crate::tls::TlsPolicy::new();
+        let mut provider = (*crate::tls::TlsPolicy::new().provider()).clone();
+        provider.cipher_suites.push(AES_128);
+        quic_client_config_with(cert_pem, provider)
+    }
+
+    const AES_128: rustls::SupportedCipherSuite =
+        crate::tls::backend::provider::cipher_suite::TLS13_AES_128_GCM_SHA256;
+
+    fn quic_client_config_with(
+        cert_pem: &str,
+        provider: rustls::crypto::CryptoProvider,
+    ) -> quinn::ClientConfig {
         let mut roots = rustls::RootCertStore::empty();
         for cert in crate::tls::pem::certs(cert_pem.as_bytes()).expect("certificate PEM") {
             roots.add(cert).expect("trust anchor");
         }
-        let mut tls = rustls::ClientConfig::builder_with_provider(policy.provider())
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("TLS 1.3")
             .with_root_certificates(roots)
@@ -779,6 +789,20 @@ mod tests {
         let server = start_h3_server(Router::new(), Limits::default(), None);
         let client = quic_connect(server.addr, &server.cert_pem).await;
         assert_eq!(client.max_datagram_size(), None);
+    }
+
+    /// AES-128-GCM protects Initial packets only: a client offering nothing stronger is refused.
+    #[tokio::test]
+    async fn a_client_offering_only_aes_128_is_refused() {
+        let server = start_h3_server(Router::new(), Limits::default(), None);
+        let provider = rustls::crypto::CryptoProvider {
+            cipher_suites: vec![AES_128],
+            ..(*crate::tls::TlsPolicy::new().provider()).clone()
+        };
+        let mut client = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("client");
+        client.set_default_client_config(quic_client_config_with(&server.cert_pem, provider));
+        let refused = client.connect(server.addr, "localhost").expect("connect");
+        assert!(refused.await.is_err());
     }
 
     /// A body that doesn't match its declared `Content-Length` is malformed (RFC 9114 §4.1.2)

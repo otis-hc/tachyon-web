@@ -555,9 +555,9 @@ mod tests {
     /// over a real `rcgen` certificate lands on a sane result.
     #[test]
     fn parses_notafter_from_a_real_certificate() {
-        use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
+        use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P384_SHA384};
 
-        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
         let params = CertificateParams::new(vec!["example.com".to_string()]).unwrap();
         let cert = params.self_signed(&key_pair).unwrap();
 
@@ -578,7 +578,7 @@ mod tests {
     fn pem_encoding_matches_rcgen() {
         for _ in 0..3 {
             let name = format!("{}.example", rand::random::<u32>());
-            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
             let cert = rcgen::CertificateParams::new(vec![name])
                 .unwrap()
                 .self_signed(&key)
@@ -603,9 +603,9 @@ mod tests {
     #[cfg(feature = "acme")]
     #[test]
     fn ari_cert_id_matches_rfc_9773() {
-        use rcgen::{CertificateParams, IsCa, KeyIdMethod, KeyPair, PKCS_ECDSA_P256_SHA256};
+        use rcgen::{CertificateParams, IsCa, KeyIdMethod, KeyPair, PKCS_ECDSA_P384_SHA384};
 
-        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
         let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         ca.key_identifier_method = KeyIdMethod::PreSpecified(vec![
@@ -614,7 +614,7 @@ mod tests {
         ]);
         let issuer = rcgen::Issuer::new(ca, ca_key);
 
-        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
         let mut leaf =
             CertificateParams::new(vec![format!("{}.example", rand::random::<u32>())]).unwrap();
         leaf.serial_number = Some(vec![0x00, 0x87, 0x65, 0x43, 0x21].into());

@@ -20,11 +20,7 @@ use tachyon_web::tls::{KeyAlgorithm, Tls};
 use tachyon_web::tor::OnionConfig;
 use tachyon_web::{Network, Server, ServerInfo};
 
-#[cfg(not(feature = "ring"))]
 const CERTIFICATE: KeyAlgorithm = KeyAlgorithm::MlDsa87;
-// *ring* has no ML-DSA.
-#[cfg(feature = "ring")]
-const CERTIFICATE: KeyAlgorithm = KeyAlgorithm::EcdsaP384;
 
 async fn mirrors(info: ServerInfo) -> String {
     let mut page = String::from("Hello from Tachyon-Web. Mirrors:\n");
