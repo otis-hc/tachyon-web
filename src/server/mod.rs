@@ -129,6 +129,37 @@ impl Transport {
             _ => false,
         }
     }
+
+    /// Without `http1`, plaintext is served as h2c alone, and a redirect to HTTPS, which is
+    /// HTTP/1.1, not at all.
+    #[cfg(not(feature = "http1"))]
+    fn validate_without_http1(&self, h2c: bool) -> Result<(), crate::Error> {
+        let redirects = match self {
+            Self::Http(_) => false,
+            #[cfg(feature = "tls")]
+            Self::Https(..) => return Ok(()),
+            #[cfg(feature = "tls")]
+            Self::Redirect(_) => true,
+            #[cfg(feature = "tor")]
+            Self::Onion(config) => config.redirects_http(),
+            #[cfg(feature = "i2p")]
+            Self::I2p(config) if !config.serves_plaintext() => return Ok(()),
+            #[cfg(feature = "i2p")]
+            Self::I2p(_) => false,
+        };
+        if redirects {
+            return Err(crate::Error::config(
+                "redirects to HTTPS speak HTTP/1.1, which needs the `http1` feature",
+            ));
+        }
+        if !h2c {
+            return Err(crate::Error::config(
+                "without the `http1` feature plaintext (HTTP, or Tor and I2P without TLS) is \
+                 served as h2c alone, which SecurityPolicy::allow_h2c refuses",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for Server {

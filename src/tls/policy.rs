@@ -13,8 +13,7 @@ use super::backend::{self, provider};
 /// The variants a build has *are* its compliance profile: naming a group the build's provider
 /// lacks, or that `fips` does not approve, is a compile error. Classical ECDHE starts at P-384;
 /// X25519 and P-256 appear only inside post-quantum hybrids. `fips` drops standalone ML-KEM; it
-/// keeps the ML-KEM-768 hybrids, whose ML-KEM secret comes first and so carries approval under
-/// SP 800-56C rev2.
+/// keeps the hybrids, each approved by the half whose secret comes first (SP 800-56C rev2).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum KeyExchange {
@@ -22,8 +21,7 @@ pub enum KeyExchange {
     X25519MlKem768,
     /// NIST P-256 + ML-KEM-768 hybrid.
     Secp256r1MlKem768,
-    /// NIST P-384 + ML-KEM-1024 hybrid: NIST security category 5 on both halves.
-    #[cfg(feature = "glomar")]
+    /// NIST P-384 + ML-KEM-1024 hybrid: NIST security category 5 on the ML-KEM half.
     Secp384r1MlKem1024,
     /// ML-KEM-768 alone (FIPS 203).
     #[cfg(not(feature = "fips"))]
@@ -43,7 +41,6 @@ impl KeyExchange {
     const DEFAULT: &[Self] = &[
         Self::X25519MlKem768,
         Self::Secp256r1MlKem768,
-        #[cfg(feature = "glomar")]
         Self::Secp384r1MlKem1024,
         #[cfg(not(feature = "fips"))]
         Self::MlKem1024,
@@ -59,7 +56,6 @@ impl KeyExchange {
         match self {
             Self::X25519MlKem768 => kx::X25519MLKEM768,
             Self::Secp256r1MlKem768 => kx::SECP256R1MLKEM768,
-            #[cfg(feature = "glomar")]
             Self::Secp384r1MlKem1024 => kx::SECP384R1MLKEM1024,
             #[cfg(not(feature = "fips"))]
             Self::MlKem768 => kx::MLKEM768,
@@ -181,9 +177,9 @@ impl TlsPolicy {
     /// This build's default policy.
     ///
     /// Every group the build permits, post-quantum hybrids first (`X25519MLKEM768`,
-    /// `SECP256R1MLKEM768`, and under `glomar` `SECP384R1MLKEM1024`), then ML-KEM alone and
-    /// classical P-384 (and P-521 under `glomar`) for interoperability; AES-256-GCM, then
-    /// ChaCha20-Poly1305. `fips` narrows that to the ML-KEM-768 hybrids, P-384 and AES-256-GCM.
+    /// `SECP256R1MLKEM768`, `SECP384R1MLKEM1024`), then ML-KEM alone and classical P-384 (and
+    /// P-521 under `glomar`) for interoperability; AES-256-GCM, then ChaCha20-Poly1305. `fips`
+    /// narrows that to the hybrids, P-384 and AES-256-GCM.
     #[must_use]
     pub fn new() -> Self {
         Self {

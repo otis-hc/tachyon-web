@@ -1,10 +1,10 @@
 //! The on-disk certificate store: an owner-only directory holding generated keys, issued
 //! certificates and ACME account credentials.
 
+use crate::tls::backend::Zeroizing;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use zeroize::Zeroizing;
 
 const MAX_FILE_SIZE: u64 = 1024 * 1024;
 

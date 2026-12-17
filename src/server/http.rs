@@ -4,7 +4,7 @@
 use crate::server::REQUEST_TIMEOUT;
 #[cfg(feature = "tls")]
 use crate::server::TLS_HANDSHAKE_TIMEOUT;
-use crate::server::conn::{Either, Shutdown, race, serve_connection};
+use crate::server::conn::{Either, Protocol, Shutdown, race, serve_connection};
 use crate::server::shared::{Origin, Shared};
 use crate::server::stall::WriteDeadline;
 use axum::body::Body;
@@ -217,7 +217,7 @@ pub(crate) fn admit(
 /// [`SecurityPolicy::allow_h2c`](crate::SecurityPolicy::allow_h2c) is set; otherwise the HTTP/2
 /// stack isn't reachable on this port at all. Accepts until shutdown.
 pub(crate) async fn serve_plain(shared: Arc<Shared>, listener: TcpListener) {
-    let http2 = shared.security.allows_h2c();
+    let protocol = Protocol::plain(shared.security.allows_h2c());
     let connections = shared.connections.clone();
     loop {
         let Some((stream, peer)) = accept_next(&listener, "http", &shared.shutdown).await else {
@@ -232,14 +232,14 @@ pub(crate) async fn serve_plain(shared: Arc<Shared>, listener: TcpListener) {
             let origin = Origin::plain(Some(peer));
             let handler = shared.clone();
             let svc = service_fn(move |req| hyper_handler(handler.clone(), req, origin));
-            if let Err(e) = serve_connection(io, svc, http2, &shared.shutdown).await {
+            if let Err(e) = serve_connection(io, svc, protocol, &shared.shutdown).await {
                 crate::telemetry_debug!("[http] connection error: {e}");
             }
         });
     }
 }
 
-/// Serves HTTPS (HTTP/1.1 and HTTP/2 by ALPN) on `listener`. `h3_port` advertises HTTP/3
+/// Serves HTTPS (HTTP/1.1 or HTTP/2, as ALPN picked) on `listener`. `h3_port` advertises HTTP/3
 /// served beside it. Accepts until shutdown.
 #[cfg(feature = "tls")]
 pub(crate) async fn serve_tls(
@@ -272,11 +272,7 @@ pub(crate) async fn serve_tls(
             let Some(tls) = handshake.await else {
                 return;
             };
-            // RFC 8737 §3: a TLS-ALPN-01 validation is over once the handshake is.
-            #[cfg(feature = "acme")]
-            if tls.get_ref().1.alpn_protocol() == Some(crate::tls::acme::ACME_TLS_ALPN) {
-                return;
-            }
+            let protocol = Protocol::negotiated(tls.get_ref().1.alpn_protocol());
             let origin = Origin {
                 peer: Some(peer),
                 secure: true,
@@ -286,7 +282,7 @@ pub(crate) async fn serve_tls(
             };
             let handler = shared.clone();
             let svc = service_fn(move |req| hyper_handler(handler.clone(), req, origin));
-            if let Err(e) = serve_connection(tls, svc, true, &shared.shutdown).await {
+            if let Err(e) = serve_connection(tls, svc, protocol, &shared.shutdown).await {
                 crate::telemetry_debug!("[https] connection error: {e}");
             }
         });

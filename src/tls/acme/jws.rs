@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 
 use super::{Failure, acme_error};
+use crate::tls::backend::Zeroizing;
 use crate::tls::backend::lib::rand::SystemRandom;
 use crate::tls::backend::lib::signature::{
     ECDSA_P384_SHA384_FIXED_SIGNING as SIGNING, EcdsaKeyPair, KeyPair as _,
@@ -19,10 +20,10 @@ pub(super) struct AccountKey {
 
 impl AccountKey {
     /// A fresh key and its PKCS#8 encoding, for the account cache.
-    pub(super) fn generate() -> Result<(Self, zeroize::Zeroizing<Vec<u8>>), Failure> {
+    pub(super) fn generate() -> Result<(Self, Zeroizing<Vec<u8>>), Failure> {
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&SIGNING, &SystemRandom::new())
             .map_err(|_| acme_error("account key generation failed"))?;
-        let pkcs8 = zeroize::Zeroizing::new(pkcs8.as_ref().to_vec());
+        let pkcs8 = Zeroizing::new(pkcs8.as_ref().to_vec());
         Ok((Self::from_pkcs8(&pkcs8)?, pkcs8))
     }
 
@@ -94,7 +95,9 @@ mod tests {
     use crate::tls::der::base64url_decode;
 
     fn field(jws: &Value, name: &str) -> Vec<u8> {
-        base64url_decode(jws.get(name).and_then(Value::as_str).unwrap()).unwrap()
+        base64url_decode(jws.get(name).and_then(Value::as_str).unwrap())
+            .unwrap()
+            .to_vec()
     }
 
     /// A JWS verifies under the account's public key and carries `kid` xor `jwk`, and the key

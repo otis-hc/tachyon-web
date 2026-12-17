@@ -15,8 +15,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
+use crate::tls::backend::Zeroizing;
 use rustls::sign::CertifiedKey;
-use zeroize::Zeroizing;
 
 mod challenge;
 mod client;

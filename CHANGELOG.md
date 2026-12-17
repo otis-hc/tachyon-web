@@ -8,6 +8,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## [0.6.0] - 2026-12-17
+
+### Added
+
+- `KeyExchange::Secp384r1MlKem1024` under `aws-lc-rs` and `fips`, not only `glomar`, and in
+  every build's default policy.
+
+### Changed
+
+- **Breaking:** `glomar` 0.6 and `glomar-rustls` 0.6; `tachyon-tor` 0.3; `h3` 0.0.9 and
+  `h3-quinn` 0.0.12; `aws-lc-rs` 1.20; `rustls` 0.23.49 at least.
+- Under `glomar`, copied key material is wiped by glomar's own zeroizer; the `zeroize` crate is
+  a dependency of `aws-lc-rs` builds only.
+- HTTP/3 buffers no extension (WebTransport) streams; h3's default limit is unbounded.
+- PEM and base64url (JOSE, ACME credentials) are encoded and decoded by `base64-turbo`, a new
+  dependency of `tls`, in place of this crate's own codec. A PEM key is encoded straight into
+  its final buffer, with no intermediate copy.
+- docs.rs builds with `glomar`.
+- The README is a short landing page; the reference (transports, ACME, feature flags, crypto
+  providers) moved to the crate docs.
+- A TLS connection is served in the protocol ALPN negotiated (RFC 7301 §3.2), not by sniffing
+  its first bytes; without ALPN, HTTP/1.1 (RFC 9113 §3.3).
+- Response body frames reach every transport at most 16 KiB each: larger ones are split,
+  without copying, so the pieces keep the whole frame's allocation alive until the last is
+  sent. Empty frames are dropped.
+- When the last transport still serving is an onion service or eepsite and it stops, the server
+  ends with its error instead of running on with nothing to serve.
+- HTTP/3 connections send a keep-alive every 10 seconds, so a request waiting quietly on its
+  handler no longer loses its connection to the QUIC idle timeout.
+- **Breaking:** an `http2`-only build refuses a plaintext listener, onion service or
+  plaintext eepsite unless `SecurityPolicy::allow_h2c` is set, and refuses a redirect listener
+  or `OnionConfig::tls_only`.
+
+### Fixed
+
+- `cargo doc` failed without the `acme` feature on a broken link.
+- A stored ACME account key that fails to decode is wiped rather than freed as is.
+- A slow but steady download whose body yields a large frame mid-stream was cut off as stalled
+  after 30 seconds.
+- HTTP/2 kept a whole oversized body frame in its send buffer, past `max_send_buf_size`.
+- An HTTP/3 connection could be held open forever by a peer that kept its control stream's
+  flow-control window shut: the `GOAWAY` write, at shutdown or when idle, had no deadline.
+- An HTTP/3 response abandoned partway (a stalled write, a failed body) is reset with
+  `H3_REQUEST_CANCELLED` instead of finished, which let a client read it as complete.
+- An `http2`-only build served h2c on plaintext listeners when `SecurityPolicy` refused it.
+- A connection arriving just as another closed could be refused at the connection limit.
+- A response body with endlessly many small or empty frames ready could hold an executor
+  thread.
+- Ready response frames merged into ones short of 16 KiB, counting the first frame twice.
+- An `http2`-only build started onion services and eepsites that closed every plaintext
+  connection, including the `tls_only` redirect, without serving it.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added
@@ -443,6 +495,7 @@ against your own `axum` 0.8 dependency.
 - `tls12-legacy` feature to additionally offer TLS 1.2.
 - `cnsa` feature for the CNSA 2.0 profile; it excludes `acme`, `tls12-legacy`, `tor` and `i2p`.
 
+[0.6.0]: https://crates.io/crates/tachyon-web/0.6.0
 [0.5.0]: https://crates.io/crates/tachyon-web/0.5.0
 [0.4.0]: https://crates.io/crates/tachyon-web/0.4.0
 [0.3.1]: https://crates.io/crates/tachyon-web/0.3.1

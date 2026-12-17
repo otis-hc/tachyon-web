@@ -30,6 +30,10 @@ pub(crate) fn is_connection_error(e: &std::io::Error) -> bool {
     )
 }
 
+/// Connection tasks the drain can wait for: far past any pool, and within a semaphore on 32-bit
+/// targets too.
+const TASKS: usize = 1 << 28;
+
 /// Bounds how many connections a transport serves concurrently.
 ///
 /// A limiter may carry a *share*: a sub-budget one transport alone draws from, on top of the
@@ -40,11 +44,12 @@ pub(crate) fn is_connection_error(e: &std::io::Error) -> bool {
 #[derive(Debug, Clone)]
 pub(crate) struct ConnectionLimit {
     pool: Arc<Semaphore>,
-    size: usize,
     share: Option<Arc<Semaphore>>,
     peers: Arc<PeerLimit>,
     /// One per connection task: what the shutdown drain waits for. Upgraded streams outlive
-    /// their task and are the app's to close, as with `axum::serve`.
+    /// their task and are the app's to close, as with `axum::serve`. Sized apart from `pool`:
+    /// a task ends just after its stream frees the pool permit, so at `pool`'s size a new
+    /// connection could find the old task's permit still held.
     tasks: Arc<Semaphore>,
 }
 
@@ -139,10 +144,9 @@ impl ConnectionLimit {
     pub(crate) fn new(max_conns: usize, max_per_peer: usize, exempt: Arc<[IpNetwork]>) -> Self {
         Self {
             pool: Arc::new(Semaphore::new(max_conns)),
-            size: max_conns,
             share: None,
             peers: PeerLimit::new(max_per_peer, exempt),
-            tasks: Arc::new(Semaphore::new(max_conns)),
+            tasks: Arc::new(Semaphore::new(TASKS)),
         }
     }
 
@@ -153,8 +157,10 @@ impl ConnectionLimit {
 
     /// Waits until every connection task has ended.
     pub(crate) async fn drain(&self) {
-        let permits = u32::try_from(self.size).unwrap_or(u32::MAX);
-        let _ = self.tasks.acquire_many(permits).await;
+        let _ = self
+            .tasks
+            .acquire_many(u32::try_from(TASKS).unwrap_or(u32::MAX))
+            .await;
     }
 
     /// The same pool, additionally capped at `permits` connections for the transports that

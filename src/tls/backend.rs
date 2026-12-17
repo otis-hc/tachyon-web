@@ -3,13 +3,14 @@
 //! AWS-LC and glomar share one API, and so do their rustls providers, so everything
 //! else is written once against `lib` and `provider`. What a provider lacks is `cfg`'d out at
 //! the variant that names it ([`KeyAlgorithm`], [`KeyExchange`](super::KeyExchange),
-//! [`Cipher`](super::Cipher)), never at runtime.
+//! [`Cipher`](super::Cipher)), never at runtime. Secrets are wiped by the provider's own
+//! zeroizer where it has one: glomar's, else the `zeroize` crate.
 
 // Ordered, so a build enabling two reports only the `compile_error!` in `lib.rs`.
 #[cfg(feature = "aws-lc-rs")]
-pub(crate) use {aws_lc_rs as lib, rustls::crypto::aws_lc_rs as provider};
+pub(crate) use {aws_lc_rs as lib, rustls::crypto::aws_lc_rs as provider, zeroize::Zeroizing};
 #[cfg(all(feature = "glomar", not(feature = "aws-lc-rs")))]
-pub(crate) use {glomar as lib, glomar_rustls as provider};
+pub(crate) use {glomar as lib, glomar::zeroize::Zeroizing, glomar_rustls as provider};
 
 use super::KeyAlgorithm;
 use rustls::crypto::CryptoProvider;

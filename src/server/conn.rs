@@ -51,6 +51,53 @@ pub(crate) async fn race<L: Future, R: Future>(left: L, right: R) -> Either<L::O
     .await
 }
 
+/// The HTTP version a connection is served with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Protocol {
+    #[cfg(feature = "http1")]
+    Http1,
+    /// By ALPN, or in a build without HTTP/1.1.
+    #[cfg(all(feature = "http2", any(feature = "tls", not(feature = "http1"))))]
+    Http2,
+    /// Either, told apart by the client's first bytes: plaintext with h2c allowed.
+    #[cfg(all(feature = "http1", feature = "http2"))]
+    Sniff,
+}
+
+impl Protocol {
+    /// A plaintext stream: HTTP/1.1, with h2c beside it only when `h2c` is allowed.
+    #[cfg(feature = "http1")]
+    pub(crate) const fn plain(h2c: bool) -> Self {
+        #[cfg(feature = "http2")]
+        if h2c {
+            return Self::Sniff;
+        }
+        #[cfg(not(feature = "http2"))]
+        let _ = h2c;
+        Self::Http1
+    }
+
+    /// A plaintext stream: h2c when allowed, and nothing otherwise.
+    #[cfg(not(feature = "http1"))]
+    pub(crate) const fn plain(h2c: bool) -> Option<Self> {
+        if h2c { Some(Self::Http2) } else { None }
+    }
+
+    /// The protocol TLS negotiated, which is definitive (RFC 7301 §3.2). With none, HTTP/1.1:
+    /// HTTP/2 over TLS requires ALPN (RFC 9113 §3.3). `None` for anything else, such as an ACME
+    /// TLS-ALPN-01 validation, which is over once the handshake is (RFC 8737 §3).
+    #[cfg(feature = "tls")]
+    pub(crate) const fn negotiated(alpn: Option<&[u8]>) -> Option<Self> {
+        match alpn {
+            #[cfg(feature = "http2")]
+            Some(b"h2") => Some(Self::Http2),
+            #[cfg(feature = "http1")]
+            Some(b"http/1.1") | None => Some(Self::Http1),
+            _ => None,
+        }
+    }
+}
+
 /// One connection's requests in flight, response bodies included, signalled at every start
 /// and end.
 #[derive(Debug, Default)]
@@ -216,19 +263,14 @@ macro_rules! serve_gracefully {
     }};
 }
 
-/// Serves one hyper connection over `io`, using whichever of `http1`/`http2` are enabled.
-///
-/// `http2` offers HTTP/2 beside HTTP/1.1 (by connection preface, which also covers TLS with
-/// ALPN `h2`). Pass `false` on a plaintext stream whose
-/// [`SecurityPolicy`](crate::SecurityPolicy) refuses h2c, so the HTTP/2 stack is not reachable
-/// there at all. An `http2`-only build has nothing else to speak and ignores it.
+/// Serves one hyper connection over `io` as `protocol`, or closes it at once for `None`.
 ///
 /// `io` should already be wrapped in [`WriteDeadline`](crate::server::stall::WriteDeadline) at
 /// its lowest layer — under TLS, not over it.
 pub(crate) async fn serve_connection<IO, Svc>(
     io: IO,
     svc: Svc,
-    http2: bool,
+    protocol: impl Into<Option<Protocol>>,
     shutdown: &Shutdown,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
@@ -241,6 +283,9 @@ where
         + 'static,
     Svc::Future: Send,
 {
+    let Some(protocol) = protocol.into() else {
+        return Ok(());
+    };
     let io = TokioIo::new(io);
     // Bounds what no protocol timer covers: HTTP/2 between requests, and the protocol sniff
     // before the first one, during which a silent peer held its permit forever.
@@ -258,51 +303,44 @@ where
         }
     });
 
-    // Exactly one of these three runs; `lib.rs` refuses a build with neither feature.
-    // `auto`'s own `http1_only` is ignored by `serve_connection_with_upgrades`, so HTTP/1.1
-    // alone goes through hyper's plain builder instead.
-    #[cfg(all(feature = "http1", feature = "http2"))]
-    if http2 {
-        let mut builder =
-            hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-        tune_http1!(builder.http1());
-        tune_http2!(builder.http2());
-        return serve_gracefully!(
-            stop,
-            &activity,
-            builder.serve_connection_with_upgrades(io, svc)
-        );
+    match protocol {
+        #[cfg(all(feature = "http1", feature = "http2"))]
+        Protocol::Sniff => {
+            let mut builder =
+                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+            tune_http1!(builder.http1());
+            tune_http2!(builder.http2());
+            serve_gracefully!(
+                stop,
+                &activity,
+                builder.serve_connection_with_upgrades(io, svc)
+            )
+        }
+        #[cfg(feature = "http1")]
+        Protocol::Http1 => {
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            tune_http1!(builder);
+            serve_gracefully!(
+                stop,
+                &activity,
+                builder.serve_connection(io, svc).with_upgrades()
+            )
+        }
+        #[cfg(all(feature = "http2", any(feature = "tls", not(feature = "http1"))))]
+        Protocol::Http2 => {
+            let mut builder =
+                hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
+            tune_http2!(builder);
+            serve_gracefully!(stop, &activity, builder.serve_connection(io, svc))
+        }
     }
-
-    #[cfg(feature = "http1")]
-    {
-        #[cfg(not(feature = "http2"))]
-        let _ = http2;
-        let mut builder = hyper::server::conn::http1::Builder::new();
-        tune_http1!(builder);
-        serve_gracefully!(
-            stop,
-            &activity,
-            builder.serve_connection(io, svc).with_upgrades()
-        )?;
-    }
-
-    #[cfg(all(feature = "http2", not(feature = "http1")))]
-    {
-        let _ = http2;
-        let mut builder =
-            hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
-        tune_http2!(builder);
-        serve_gracefully!(stop, &activity, builder.serve_connection(io, svc))?;
-    }
-
-    Ok(())
 }
 
 #[cfg(all(test, feature = "http1"))]
 mod tests {
     use super::*;
     use hyper::service::service_fn;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Drives `serve_connection` over an in-memory duplex pipe — the helper every transport
@@ -318,8 +356,9 @@ mod tests {
         });
 
         let (_trigger, shutdown) = Shutdown::new();
-        let server =
-            tokio::spawn(async move { serve_connection(server_io, svc, true, &shutdown).await });
+        let server = tokio::spawn(async move {
+            serve_connection(server_io, svc, Protocol::plain(true), &shutdown).await
+        });
 
         client_io
             .write_all(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
@@ -345,6 +384,82 @@ mod tests {
             .expect("serve_connection ok");
     }
 
+    /// A slow reader of a large body frame is still reading. hyper writes such a frame without
+    /// polling the body again, which the stall check took for a peer that had stopped.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_reader_of_a_large_frame_keeps_its_connection() {
+        let len = rand::random_range(1 << 20..4 << 20);
+        let large = bytes::Bytes::from(vec![rand::random::<u8>(); len]);
+        let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+            let frames = [large.clone(), bytes::Bytes::from_static(b"end")]
+                .map(|data| Ok::<_, std::io::Error>(hyper::body::Frame::data(data)));
+            let body = Body::new(http_body_util::StreamBody::new(tokio_stream::iter(frames)));
+            let body = crate::server::coalesce::Coalesced::wrap(body);
+            async move { Ok::<_, std::io::Error>(Response::new(body)) }
+        });
+        let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (_trigger, shutdown) = Shutdown::new();
+        let server = tokio::spawn(async move {
+            serve_connection(server_io, svc, Protocol::plain(false), &shutdown).await
+        });
+
+        client_io
+            .write_all(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write request");
+        let (mut received, mut buf) = (0, vec![0_u8; 64 * 1024]);
+        loop {
+            let read = client_io.read(&mut buf).await.expect("read response");
+            if read == 0 {
+                break;
+            }
+            received += read;
+            tokio::time::advance(RESPONSE_WRITE_TIMEOUT.saturating_sub(Duration::from_secs(1)))
+                .await;
+        }
+        assert!(received > len, "cut off after {received} of {len} bytes");
+        server
+            .await
+            .expect("server task join")
+            .expect("serve_connection ok");
+    }
+
+    /// The parser follows ALPN, not the bytes: an `http/1.1` connection opening with the HTTP/2
+    /// preface, or an `h2` one sending an HTTP/1.1 request, is not answered in the other.
+    #[cfg(all(feature = "tls", feature = "http2"))]
+    #[tokio::test]
+    async fn the_negotiated_protocol_decides_the_parser() {
+        let h2_preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+        let h1_request = b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
+        for (alpn, request) in [(&b"http/1.1"[..], &h2_preface[..]), (b"h2", h1_request)] {
+            let svc = service_fn(|_req: Request<hyper::body::Incoming>| async {
+                Ok::<_, std::io::Error>(Response::new(Body::from("served")))
+            });
+            let (mut client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let (_trigger, shutdown) = Shutdown::new();
+            let protocol = Protocol::negotiated(Some(alpn));
+            let server =
+                tokio::spawn(
+                    async move { serve_connection(server_io, svc, protocol, &shutdown).await },
+                );
+            client_io.write_all(request).await.expect("write request");
+            let mut response = Vec::new();
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), client_io.read_to_end(&mut response))
+                    .await;
+            // hyper's HTTP/1.1 parser closes on the preface; HTTP/2 opens with its SETTINGS.
+            let spoke_http1 = response.is_empty() || response.starts_with(b"HTTP/1.1 ");
+            assert_eq!(
+                spoke_http1,
+                alpn == b"http/1.1",
+                "{} was answered in the other protocol: {:?}",
+                String::from_utf8_lossy(alpn),
+                String::from_utf8_lossy(&response)
+            );
+            drop(server);
+        }
+    }
+
     /// Every transport must use `tune_http2!`. Its window/frame/stream values match hyper's
     /// defaults, so `enable_connect_protocol` (off in hyper) is what tells the two apart.
     #[cfg(all(feature = "http1", feature = "http2"))]
@@ -363,7 +478,7 @@ mod tests {
         });
         let (_trigger, shutdown) = Shutdown::new();
         drop(tokio::spawn(async move {
-            serve_connection(server_io, svc, true, &shutdown).await
+            serve_connection(server_io, svc, Protocol::plain(true), &shutdown).await
         }));
 
         // Client connection preface + an empty SETTINGS frame, so the server finishes its
@@ -445,8 +560,9 @@ mod tests {
             async move { Ok::<_, std::io::Error>(Response::new(body)) }
         });
         let (_trigger, shutdown) = Shutdown::new();
-        let server =
-            tokio::spawn(async move { serve_connection(server_io, svc, true, &shutdown).await });
+        let server = tokio::spawn(async move {
+            serve_connection(server_io, svc, Protocol::plain(true), &shutdown).await
+        });
 
         let (mut sender, connection) = hyper::client::conn::http2::handshake(
             hyper_util::rt::TokioExecutor::new(),
@@ -493,8 +609,9 @@ mod tests {
         });
         let (client_io, server_io) = tokio::io::duplex(16 * 1024);
         let (_trigger, shutdown) = Shutdown::new();
-        let server =
-            tokio::spawn(async move { serve_connection(server_io, svc, true, &shutdown).await });
+        let server = tokio::spawn(async move {
+            serve_connection(server_io, svc, Protocol::plain(true), &shutdown).await
+        });
 
         let (mut sender, connection) =
             hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())

@@ -1,9 +1,18 @@
-//! Merging the small response frames a body has ready at once.
+//! Response frames reach every transport at [`TARGET`] size: small ready ones merged, large
+//! ones split.
 //!
 //! HTTP/2 and HTTP/3 send each body frame as its own DATA frame, and on HTTP/2 the connection
 //! task usually flushes each as soon as it arrives: a body streamed in 1 KiB chunks cost one
 //! TLS record and one `writev` per KiB. Only frames already ready are merged, so a stream that
 //! pauses (SSE, long polls) still sends each event the moment it exists.
+//!
+//! A large frame is split because hyper hands one whole to the transport once it has any room:
+//! a 16 MiB frame sat in h2's send buffer past `max_send_buf_size`, and was written for minutes
+//! on a slow link without the body being polled once, so the stall check saw no progress.
+//!
+//! Split pieces share the original allocation, which lives until the last piece is sent: this
+//! bounds what the transport buffers, not the heap a large frame holds. Stream large responses
+//! in bounded chunks to bound that too.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -15,10 +24,13 @@ use hyper::body::{Body as HyperBody, Frame, SizeHint};
 /// Merged frames stop growing here: one full TLS record, and the DATA frame size every HTTP/2
 /// peer accepts (RFC 9113 §4.2).
 const TARGET: usize = 16 * 1024;
+/// Frames read in one poll at most, so a body with endless tiny or empty frames ready cannot
+/// hold the executor: empty ones are dropped, and a poll that read only those yields.
+const MAX_MERGED: usize = 64;
 
 type Polled = Option<Result<Frame<Bytes>, axum::Error>>;
 
-/// A response body whose ready data frames reach the transport merged, up to [`TARGET`].
+/// A response body whose data frames reach the transport merged or split to [`TARGET`].
 pub(crate) struct Coalesced {
     inner: Body,
     /// What the inner body yielded that did not fit the last merged frame.
@@ -40,6 +52,23 @@ impl Coalesced {
             held: None,
         })
     }
+
+    /// `polled`, with a data frame past [`TARGET`] cut to it and the rest held for the next poll.
+    /// The pieces share one allocation: nothing is copied.
+    fn capped(&mut self, polled: Polled) -> Polled {
+        match polled {
+            Some(Ok(frame)) => match frame.into_data() {
+                Ok(mut data) if data.len() > TARGET => {
+                    let head = data.split_to(TARGET);
+                    self.held = Some(Some(Ok(Frame::data(data))));
+                    Some(Ok(Frame::data(head)))
+                }
+                Ok(data) => Some(Ok(Frame::data(data))),
+                Err(frame) => Some(Ok(frame)),
+            },
+            other => other,
+        }
+    }
 }
 
 impl HyperBody for Coalesced {
@@ -49,11 +78,11 @@ impl HyperBody for Coalesced {
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Polled> {
         let this = self.get_mut();
         if let Some(held) = this.held.take() {
-            return Poll::Ready(held);
+            return Poll::Ready(this.capped(held));
         }
         let mut first: Option<Bytes> = None;
         let mut merged = BytesMut::new();
-        loop {
+        for _ in 0..MAX_MERGED {
             let polled = match Pin::new(&mut this.inner).poll_frame(cx) {
                 Poll::Pending if first.is_none() => return Poll::Pending,
                 Poll::Pending => break,
@@ -78,14 +107,21 @@ impl HyperBody for Coalesced {
                     break;
                 }
             };
+            if data.is_empty() {
+                continue;
+            }
             let Some(head) = &first else {
                 if data.len() >= TARGET {
-                    return Poll::Ready(Some(Ok(Frame::data(data))));
+                    return Poll::Ready(this.capped(Some(Ok(Frame::data(data)))));
                 }
                 first = Some(data);
                 continue;
             };
-            let len = head.len().saturating_add(merged.len());
+            let len = if merged.is_empty() {
+                head.len()
+            } else {
+                merged.len()
+            };
             if len.saturating_add(data.len()) > TARGET {
                 this.held = Some(Some(Ok(Frame::data(data))));
                 break;
@@ -96,8 +132,13 @@ impl HyperBody for Coalesced {
             }
             merged.extend_from_slice(&data);
         }
+        let Some(first) = first else {
+            // Hyper polls again at once after a ready frame, so only `Pending` yields.
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        };
         let data = if merged.is_empty() {
-            first.unwrap_or_default()
+            first
         } else {
             merged.freeze()
         };
@@ -133,11 +174,13 @@ mod tests {
     use axum::body::Body;
     use bytes::Bytes;
     use http_body_util::{BodyExt as _, StreamBody};
+    use hyper::body::Body as _;
     use hyper::body::Frame;
     use std::time::Duration;
     use tokio_stream::wrappers::UnboundedReceiverStream;
 
-    /// Ready frames merge without waiting for more; a large frame and trailers pass untouched.
+    /// Ready frames merge without waiting for more; a large frame arrives in `TARGET` pieces, and
+    /// trailers pass untouched.
     #[tokio::test]
     async fn merges_only_what_is_ready_and_keeps_every_byte() {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<_, std::io::Error>>();
@@ -179,11 +222,40 @@ mod tests {
         tx.send(Ok(Frame::data(large.clone()))).unwrap();
         tx.send(Ok(Frame::trailers(trailers.clone()))).unwrap();
         drop(tx);
-        assert_eq!(next().await.unwrap().unwrap().into_data().unwrap(), large);
+        for piece in large.chunks(TARGET) {
+            assert_eq!(next().await.unwrap().unwrap().into_data().unwrap(), piece);
+        }
         assert_eq!(
             next().await.unwrap().unwrap().into_trailers().unwrap(),
             trailers
         );
         assert!(next().await.is_none());
+    }
+
+    /// Ready frames fill `TARGET` exactly, and a body of endless empty frames yields rather
+    /// than spin.
+    #[test]
+    fn fills_target_and_yields_on_empty_frames() {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let parts = 1 << rand::random_range(1..=4);
+        let frames = (0..2 * parts).map(move |_| {
+            let data: Bytes = (0..TARGET / parts).map(|_| rand::random::<u8>()).collect();
+            Ok::<_, std::io::Error>(Frame::data(data))
+        });
+        let mut body = Coalesced::wrap(Body::new(StreamBody::new(futures::stream::iter(frames))));
+        let std::task::Poll::Ready(Some(Ok(frame))) =
+            std::pin::Pin::new(&mut body).poll_frame(&mut cx)
+        else {
+            panic!("ready frames were not merged");
+        };
+        assert_eq!(frame.into_data().unwrap().len(), TARGET);
+
+        let empty = std::iter::repeat_with(|| Ok::<_, std::io::Error>(Frame::data(Bytes::new())));
+        let mut body = Coalesced::wrap(Body::new(StreamBody::new(futures::stream::iter(empty))));
+        assert!(
+            std::pin::Pin::new(&mut body)
+                .poll_frame(&mut cx)
+                .is_pending()
+        );
     }
 }

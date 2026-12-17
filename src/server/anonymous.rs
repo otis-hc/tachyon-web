@@ -7,7 +7,7 @@ use hyper::service::service_fn;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::server::accept::{ConnectionLimit, ConnectionPermit};
-use crate::server::conn::{Either, race, serve_connection};
+use crate::server::conn::{Either, Protocol, race, serve_connection};
 use crate::server::http::hyper_handler;
 use crate::server::shared::{Origin, Shared};
 use crate::server::stall::WriteDeadline;
@@ -160,8 +160,8 @@ where
         None => {
             let svc =
                 service_fn(move |req| hyper_handler(handler.clone(), req, Origin::plain(None)));
-            let http2 = shared.security.allows_h2c();
-            serve_connection(stream, svc, http2, &shared.shutdown).await
+            let protocol = Protocol::plain(shared.security.allows_h2c());
+            serve_connection(stream, svc, protocol, &shared.shutdown).await
         }
         #[cfg(feature = "tls")]
         Some(acceptor) => {
@@ -184,8 +184,9 @@ where
                 #[cfg(feature = "ja4")]
                 ja4: tls.get_ref().0.ja4(),
             };
+            let protocol = Protocol::negotiated(tls.get_ref().1.alpn_protocol());
             let svc = service_fn(move |req| hyper_handler(handler.clone(), req, origin));
-            serve_connection(tls, svc, true, &shared.shutdown).await
+            serve_connection(tls, svc, protocol, &shared.shutdown).await
         }
         #[cfg(not(feature = "tls"))]
         Some(never) => match never {},

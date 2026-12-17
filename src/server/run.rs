@@ -4,6 +4,8 @@ use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(any(feature = "tor", feature = "i2p"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -106,6 +108,10 @@ impl Server {
                      IP literal, so it would match nothing"
                 )));
             }
+        }
+        #[cfg(not(feature = "http1"))]
+        for transport in &self.transports {
+            transport.validate_without_http1(self.security.allows_h2c())?;
         }
         #[cfg(feature = "tls")]
         self.validate_tls()?;
@@ -430,18 +436,23 @@ impl Startup {
         }
         #[cfg(any(feature = "tor", feature = "i2p"))]
         let budget = super::anonymous::Budget::new(shared, clearnet);
+        // Clearnet counts as one that never stops: its listeners end only with the server.
+        #[cfg(any(feature = "tor", feature = "i2p"))]
+        let serving = Arc::new(AtomicUsize::new(
+            self.anonymous.len().saturating_add(usize::from(clearnet)),
+        ));
         #[cfg(any(feature = "tor", feature = "i2p"))]
         for transport in self.anonymous {
             match transport {
                 #[cfg(feature = "tor")]
                 Transport::Onion(config) => {
                     let serve = super::tor::serve::serve(shared.clone(), config, budget.clone());
-                    tasks.spawn(non_critical("tor", serve));
+                    tasks.spawn(anonymous("tor", serve, serving.clone()));
                 }
                 #[cfg(feature = "i2p")]
                 Transport::I2p(config) => {
                     let serve = super::i2p::serve::serve(shared.clone(), config, budget.clone());
-                    tasks.spawn(non_critical("i2p", serve));
+                    tasks.spawn(anonymous("i2p", serve, serving.clone()));
                 }
                 _ => {}
             }
@@ -486,13 +497,19 @@ fn plain_endpoint(addr: SocketAddr) -> Endpoint {
     }
 }
 
-/// A Tor or I2P transport: losing one is logged, and the rest of the server keeps serving.
+/// A Tor or I2P transport. Losing one is logged while another of `serving` remains; losing the
+/// last ends the server with its error, rather than leave a process that serves nothing.
 #[cfg(any(feature = "tor", feature = "i2p"))]
-async fn non_critical(
+async fn anonymous(
     name: &'static str,
     transport: impl Future<Output = Result<(), Error>>,
+    serving: Arc<AtomicUsize>,
 ) -> Result<(), Error> {
-    if let Err(e) = transport.await {
+    let stopped = transport.await;
+    if serving.fetch_sub(1, Ordering::AcqRel) == 1 {
+        return stopped;
+    }
+    if let Err(e) = stopped {
         crate::telemetry_error!("[{name}] stopped: {e}");
     }
     std::future::pending().await
@@ -502,4 +519,64 @@ async fn non_critical(
 async fn forever(accept_loop: impl Future<Output = ()>) -> Result<(), Error> {
     accept_loop.await;
     Ok(())
+}
+
+#[cfg(all(test, any(feature = "tor", feature = "i2p")))]
+mod tests {
+    use super::anonymous;
+    use crate::Error;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Losing a transport while another serves is survived; losing the last ends the server
+    /// with its error, rather than leave it running with nothing to serve.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_last_transport_to_stop_ends_the_server() {
+        let others = rand::random_range(1..4);
+        let serving = Arc::new(AtomicUsize::new(others + 1));
+        let reason = format!("{:x}", rand::random::<u64>());
+        let failed = || async { Err(Error::config(reason.clone())) };
+
+        for _ in 0..others {
+            let survived = anonymous("tor", failed(), serving.clone());
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), survived)
+                    .await
+                    .is_err(),
+                "a transport stopped the server while another still served"
+            );
+        }
+        let ended = anonymous("i2p", failed(), serving).await;
+        assert!(matches!(ended, Err(e) if e.to_string().contains(&reason)));
+    }
+}
+
+#[cfg(all(test, not(feature = "http1"), feature = "tor", feature = "i2p"))]
+mod plaintext_tests {
+    use crate::i2p::I2pConfig;
+    use crate::tls::{KeyAlgorithm, Tls};
+    use crate::tor::OnionConfig;
+    use crate::{SecurityPolicy, Server};
+    use axum::Router;
+
+    /// Without `http1`, every transport serving plaintext needs h2c, and none can redirect.
+    #[test]
+    fn plaintext_without_http1_needs_h2c() {
+        let server =
+            |h2c| Server::new(Router::new()).security(SecurityPolicy::new().allow_h2c(h2c));
+        let nickname = format!("site-{:x}", rand::random::<u64>());
+        let plaintext: [&dyn Fn(Server) -> Server; 3] = [
+            &|s| s.http("127.0.0.1:0"),
+            &|s| s.onion(OnionConfig::new(&nickname)),
+            &|s| s.i2p(I2pConfig::new(&nickname)),
+        ];
+        for add in plaintext {
+            assert!(add(server(false)).validate().is_err());
+            assert!(add(server(true)).validate().is_ok());
+        }
+
+        let tls = Tls::new().self_signed(KeyAlgorithm::EcdsaP384);
+        let onion = OnionConfig::new(&nickname).tls_only(tls);
+        assert!(server(true).onion(onion).validate().is_err());
+    }
 }

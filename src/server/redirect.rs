@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 use crate::server::accept::ConnectionLimit;
-use crate::server::conn::serve_connection;
+use crate::server::conn::{Protocol, serve_connection};
 use crate::server::security::empty_response;
 use crate::server::shared::{Origin, Shared};
 use crate::server::stall::WriteDeadline;
@@ -52,8 +52,8 @@ pub(crate) async fn serve_redirect(
                 handler.finalize(&mut response, origin);
                 async move { Ok::<_, std::io::Error>(response) }
             });
-            // HTTP/1.1 only: all ACME validators and redirect-following clients speak here.
-            let _ = serve_connection(io, service, false, &shared.shutdown).await;
+            // HTTP/1.1 only: all ACME validators and redirect-following clients speak it.
+            let _ = serve_connection(io, service, Protocol::plain(false), &shared.shutdown).await;
         });
     }
 }

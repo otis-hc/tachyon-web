@@ -77,7 +77,7 @@ impl Endpoint {
 /// cheap handle onto shared state: endpoints appear as each transport comes up — a `.onion` or
 /// `.b32.i2p` address as soon as it is known, with its [`Reachability`] updated as the network
 /// publishes it — and certificates are replaced in place when ACME renews them, with each
-/// renewal's state in [`renewals`](Self::renewals).
+/// renewal's state in `renewals`.
 /// [`Server::info`](crate::Server::info) returns the same handle, for code outside a handler.
 ///
 /// ```rust,no_run

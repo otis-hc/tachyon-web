@@ -26,6 +26,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const H3_NO_ERROR: VarInt = VarInt::from_u32(0x100);
 /// RFC 9114 §8.1.
 const H3_EXCESSIVE_LOAD: VarInt = VarInt::from_u32(0x107);
+/// Well inside the 30 seconds most clients time a QUIC connection out after, so a request
+/// waiting quietly on its handler keeps the connection: neither side sends anything meanwhile.
+const KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// Packets buffered per connection attempt beyond its first: a fragmented post-quantum
 /// `ClientHello` fits several times over. 0-RTT is never accepted, so nothing else needs room.
 const INCOMING_BUFFER: u64 = 64 * 1024;
@@ -49,6 +52,10 @@ pub(crate) fn build_quic_server(
         .receive_window(window)
         .stream_receive_window(window)
         .initial_rtt(Duration::from_millis(100))
+        // quinn's default, pinned: a peer gone silent is dropped this long after its last packet.
+        // `IDLE_TIMEOUT` is a different bound, on a connection that answers but sends no request.
+        .max_idle_timeout(Some(quinn::IdleTimeout::try_from(REQUEST_TIMEOUT)?))
+        .keep_alive_interval(Some(KEEP_ALIVE))
         // quinn accepts ~1.25 MB of DATAGRAM frames per connection by default, outside flow
         // control, and h3 never reads them: unread, they were memory any peer could pin.
         .datagram_receive_buffer_size(None)
@@ -310,6 +317,9 @@ impl Shared {
         // h3 defaults to no header limit at all; past this it answers `431`.
         let mut builder = h3::server::builder();
         let _ = builder.max_field_section_size(u64::from(MAX_HEADER_LIST_SIZE));
+        // No extension (WebTransport) is served, so none of its streams may queue; h3's default
+        // is unbounded.
+        let _ = builder.max_buffered_extension_streams(0);
         // Bounded because this holds a connection permit: a peer could otherwise complete the
         // QUIC handshake, keep it alive with PINGs, and never open its HTTP/3 control stream.
         let setup = tokio::time::timeout(
@@ -353,7 +363,9 @@ impl Shared {
                         // GOAWAY carries the first stream ID *not* processed (RFC 9114 §5.2), so
                         // it must count the last accepted request in: with `0`, the client reads
                         // that in-flight request as unprocessed and abandons or retries it.
-                        if h3_server.shutdown(1).await.is_err() {
+                        // A write like any other: a peer holding the control stream's window
+                        // shut would otherwise hold this connection open forever.
+                        if write_within(h3_server.shutdown(1)).await.is_err() {
                             break;
                         }
                         continue;
@@ -425,38 +437,44 @@ impl Shared {
             .flatten();
         let req = req.map(|()| H3Body::new(recv, content_length));
         let Ok(response) = crate::server::http::hyper_handler(self, req, origin).await else {
+            stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
             return;
         };
-        let (parts, mut body) = response.into_parts();
-
-        // Each write is bounded, but `body.frame()` deliberately is not: that await is the
-        // handler producing data, which an SSE or long-poll route is entitled to sit on
-        // indefinitely. Only the *write* is something a peer can stall, by holding its
-        // flow-control window shut, and only that needs a deadline.
-        if send_head(&mut stream, Response::from_parts(parts, ()))
-            .await
-            .is_err()
-        {
-            return;
+        // quinn finishes a dropped stream, so a response cut short must be reset: a client would
+        // otherwise read the truncated body as complete.
+        if let Err(code) = send_response(&mut stream, response).await {
+            stream.stop_stream(code);
         }
-        while let Some(frame) = body.frame().await {
-            let Ok(frame) = frame else {
-                stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
-                return;
-            };
-            let sent = match frame.into_data() {
-                Ok(data) => write_within(stream.send_data(data)).await,
-                Err(frame) => match frame.into_trailers() {
-                    Ok(trailers) => write_within(stream.send_trailers(trailers)).await,
-                    Err(_) => Ok(()),
-                },
-            };
-            if sent.is_err() {
-                return;
-            }
-        }
-        let _ = write_within(stream.finish()).await;
     }
+}
+
+/// Writes `response` to `stream`, or the code to reset it with if it can't be.
+///
+/// Each write is bounded, but `body.frame()` deliberately is not: that await is the handler
+/// producing data, which an SSE or long-poll route is entitled to sit on indefinitely. Only the
+/// *write* is something a peer can stall, by holding its flow-control window shut, and
+/// `coalesce` keeps each one to 16 KiB, so one deadline covers one record's progress.
+async fn send_response(
+    stream: &mut SendStream,
+    response: Response<axum::body::Body>,
+) -> Result<(), h3::error::Code> {
+    let (parts, mut body) = response.into_parts();
+    let cancelled = |()| h3::error::Code::H3_REQUEST_CANCELLED;
+    send_head(stream, Response::from_parts(parts, ()))
+        .await
+        .map_err(cancelled)?;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| h3::error::Code::H3_INTERNAL_ERROR)?;
+        match frame.into_data() {
+            Ok(data) => write_within(stream.send_data(data)).await,
+            Err(frame) => match frame.into_trailers() {
+                Ok(trailers) => write_within(stream.send_trailers(trailers)).await,
+                Err(_) => Ok(()),
+            },
+        }
+        .map_err(cancelled)?;
+    }
+    write_within(stream.finish()).await.map_err(cancelled)
 }
 
 #[cfg(test)]

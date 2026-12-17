@@ -9,6 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::tls::backend::Zeroizing;
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::header::{CONTENT_TYPE, HOST, HeaderMap, HeaderName, LOCATION, RETRY_AFTER, USER_AGENT};
@@ -20,7 +21,6 @@ use serde_json::{Map, Value, json};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
-use zeroize::{Zeroize as _, Zeroizing};
 
 use super::jws::AccountKey;
 use super::{AcmeChallenge, Failure, acme_error};
@@ -389,9 +389,9 @@ impl Credentials {
     pub(super) fn parse(json: &[u8]) -> Result<Self, Failure> {
         let mut value: Value =
             serde_json::from_slice(json).map_err(|e| acme_error(format!("credentials: {e}")))?;
-        let pkcs8 = base64url_decode(text(&value, "key_pkcs8")?).map(Zeroizing::new);
+        let pkcs8 = base64url_decode(text(&value, "key_pkcs8")?);
         if let Some(Value::String(key)) = value.get_mut("key_pkcs8") {
-            key.zeroize();
+            drop(Zeroizing::new(std::mem::take(key)));
         }
         let pkcs8 = pkcs8.ok_or_else(|| acme_error("credentials: key_pkcs8 is not base64url"))?;
         Ok(Self {

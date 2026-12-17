@@ -5,11 +5,11 @@ use std::net::IpAddr;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 use std::time::SystemTime;
 
+use crate::tls::backend::Zeroizing;
 use rustls::SignatureScheme;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use zeroize::Zeroizing;
 
 use super::store::Store;
 use super::{KeyAlgorithm, Source, Tls, TlsPolicy, backend, der, pem, x509};

@@ -80,6 +80,15 @@ impl I2pConfig {
         self
     }
 
+    /// Whether this eepsite is served without TLS.
+    #[cfg(not(feature = "http1"))]
+    pub(crate) const fn serves_plaintext(&self) -> bool {
+        #[cfg(feature = "tls")]
+        return self.tls.is_none();
+        #[cfg(not(feature = "tls"))]
+        true
+    }
+
     /// Whether serving this eepsite starts a router of its own.
     pub(crate) const fn starts_router(&self) -> bool {
         matches!(self.router, RouterSource::Own(_))

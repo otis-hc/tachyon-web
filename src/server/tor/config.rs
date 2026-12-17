@@ -128,6 +128,15 @@ impl OnionConfig {
         self
     }
 
+    /// Whether virtual port 80 redirects to HTTPS instead of serving the app.
+    #[cfg(not(feature = "http1"))]
+    pub(crate) const fn redirects_http(&self) -> bool {
+        #[cfg(feature = "tls")]
+        return self.redirect_http;
+        #[cfg(not(feature = "tls"))]
+        false
+    }
+
     /// Whether serving this service starts a Tor client of its own.
     pub(crate) const fn starts_tor(&self) -> bool {
         self.tor.is_none()

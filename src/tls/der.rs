@@ -406,70 +406,44 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     (era * Wrapping(146_097) + doe - Wrapping(719_468)).0
 }
 
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-#[cfg(feature = "acme")]
-const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-/// RFC 4648 base64 over `alphabet`, padded with `=` when `pad`.
-fn base64(data: &[u8], alphabet: &[u8; 64], pad: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len().div_ceil(3).saturating_mul(4));
-    for chunk in data.chunks(3) {
-        let byte = |i| chunk.get(i).copied().unwrap_or(0);
-        let group = u32::from_be_bytes([0, byte(0), byte(1), byte(2)]);
-        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
-            let sextet = usize::try_from((group >> shift) & 0x3f).unwrap_or(0);
-            if i <= chunk.len() {
-                out.push(alphabet.get(sextet).copied().unwrap_or(b'='));
-            } else if pad {
-                out.push(b'=');
-            }
-        }
-    }
-    out
-}
-
 /// Unpadded base64url (RFC 4648 §5), as JOSE (RFC 7515 §2) writes it.
 #[cfg(feature = "acme")]
 pub(crate) fn base64url(data: &[u8]) -> String {
-    String::from_utf8(base64(data, BASE64URL, false)).unwrap_or_default()
+    base64_turbo::URL_SAFE_NO_PAD.encode(data)
 }
 
 /// Decodes unpadded base64url, rejecting padding, foreign characters and non-zero trailing bits.
+/// Wiped on drop, rejected input included: it may hold a key.
 #[cfg(feature = "acme")]
-pub(crate) fn base64url_decode(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len().saturating_mul(3) / 4);
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for c in text.bytes() {
-        let sextet = BASE64URL.iter().position(|&a| a == c)?;
-        acc = ((acc << 6) | u32::try_from(sextet).ok()?) & 0xfff;
-        bits = bits.checked_add(6)?;
-        if bits >= 8 {
-            bits = bits.checked_sub(8)?;
-            out.push(u8::try_from((acc >> bits) & 0xff).ok()?);
-        }
-    }
-    (bits < 6 && acc.trailing_zeros() >= bits).then_some(out)
+pub(crate) fn base64url_decode(text: &str) -> Option<super::backend::Zeroizing<Vec<u8>>> {
+    let engine = base64_turbo::URL_SAFE_NO_PAD;
+    let mut out = super::backend::Zeroizing::new(vec![0; engine.decoded_len_estimate(text.len())]);
+    let len = engine.decode_slice(text, &mut out).ok()?;
+    out.truncate(len);
+    Some(out)
 }
 
 /// Encodes DER as one PEM block (RFC 7468 §2: 64-column base64 lines).
 ///
-/// Built in one exactly-sized buffer, and the intermediate base64 is wiped, so a private key
-/// leaves no copy behind once the caller wipes the result.
+/// Encoded straight into one exactly-sized buffer, so a private key leaves no copy behind once
+/// the caller wipes the result.
 pub(crate) fn pem_encode(label: &str, der: &[u8]) -> String {
-    let base64 = zeroize::Zeroizing::new(base64(der, BASE64, true));
+    const LINE: usize = 48;
+    let engine = base64_turbo::STANDARD;
     // "-----BEGIN " "-----\n" "-----END " "-----\n" around the label twice, and a newline per line.
     let size = label
         .len()
         .saturating_mul(2)
         .saturating_add(32)
-        .saturating_add(base64.len())
-        .saturating_add(base64.len().div_ceil(64));
+        .saturating_add(engine.encoded_len(der.len()))
+        .saturating_add(der.len().div_ceil(LINE));
     let mut pem = String::with_capacity(size);
     for part in ["-----BEGIN ", label, "-----\n"] {
         pem.push_str(part);
     }
-    for line in base64.chunks(64) {
-        pem.push_str(std::str::from_utf8(line).unwrap_or_default());
+    // 48 bytes are 64 characters with no padding, so only the last line can pad.
+    for line in der.chunks(LINE) {
+        engine.encode_string(line, &mut pem);
         pem.push('\n');
     }
     for part in ["-----END ", label, "-----\n"] {
@@ -584,8 +558,8 @@ mod tests {
                 .self_signed(&key)
                 .unwrap();
             assert_eq!(
-                pem_encode("CERTIFICATE", cert.der()).replace('\n', ""),
-                cert.pem().replace(['\r', '\n'], "")
+                pem_encode("CERTIFICATE", cert.der()),
+                cert.pem().replace('\r', "")
             );
         }
         assert_eq!(
@@ -679,12 +653,15 @@ mod tests {
     fn base64url_round_trips_and_is_strict() {
         for (plain, encoded) in [("", ""), ("f", "Zg"), ("fo", "Zm8"), ("foo", "Zm9v")] {
             assert_eq!(base64url(plain.as_bytes()), encoded);
-            assert_eq!(base64url_decode(encoded).unwrap(), plain.as_bytes());
+            assert_eq!(
+                base64url_decode(encoded).unwrap().as_slice(),
+                plain.as_bytes()
+            );
         }
         assert_eq!(base64url(&[0xfb, 0xff]), "-_8");
         for len in 0..40 {
             let data: Vec<u8> = (0..len).map(|_| rand::random()).collect();
-            assert_eq!(base64url_decode(&base64url(&data)).unwrap(), data);
+            assert_eq!(*base64url_decode(&base64url(&data)).unwrap(), data);
         }
         for bad in ["Zg==", "Z", "Zh", "Zm9v+", "Zm 9v"] {
             assert!(base64url_decode(bad).is_none(), "{bad}");

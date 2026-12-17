@@ -168,7 +168,7 @@ pub(crate) enum Source {
     SelfSigned(KeyAlgorithm),
     Pem {
         cert: Vec<u8>,
-        key: zeroize::Zeroizing<Vec<u8>>,
+        key: backend::Zeroizing<Vec<u8>>,
     },
     PemFiles {
         cert: PathBuf,
@@ -241,7 +241,7 @@ impl Tls {
     pub fn pem(mut self, cert_chain: impl Into<Vec<u8>>, key: impl Into<Vec<u8>>) -> Self {
         self.sources.push(Source::Pem {
             cert: cert_chain.into(),
-            key: zeroize::Zeroizing::new(key.into()),
+            key: backend::Zeroizing::new(key.into()),
         });
         self
     }

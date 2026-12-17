@@ -167,7 +167,8 @@ async fn handle_stream(
                 handler.finalize(&mut response, Origin::plain(None));
                 async move { Ok::<_, std::io::Error>(response) }
             });
-            crate::server::conn::serve_connection(stream, svc, false, &shared.shutdown).await
+            let protocol = crate::server::conn::Protocol::plain(false);
+            crate::server::conn::serve_connection(stream, svc, protocol, &shared.shutdown).await
         }
     }
 }
