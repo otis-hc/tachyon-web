@@ -592,6 +592,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dnscrypt"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09261d0532e1296b4d963997dc53fe1d23d96f6f1c8e6af1997a3f0d594a9f3e"
+dependencies = [
+ "glomar 0.6.0",
+ "tokio",
+]
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2275,12 +2285,13 @@ dependencies = [
 
 [[package]]
 name = "tachyon-web"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "aws-lc-rs",
  "axum",
  "base64-turbo",
  "bytes",
+ "dnscrypt",
  "futures",
  "glomar 0.6.0",
  "glomar-rustls",

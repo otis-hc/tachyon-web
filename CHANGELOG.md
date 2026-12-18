@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## [0.6.1] - 2026-12-18
+
+### Added
+
+- `dnscrypt` feature (implies `acme`): the ACME client resolves the CA over DNSCrypt v2 via
+  the `dnscrypt` crate's public resolvers instead of the system resolver. Its sessions and
+  answer cache are kept for the life of the certificate's renewal loop.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added
@@ -495,6 +503,7 @@ against your own `axum` 0.8 dependency.
 - `tls12-legacy` feature to additionally offer TLS 1.2.
 - `cnsa` feature for the CNSA 2.0 profile; it excludes `acme`, `tls12-legacy`, `tor` and `i2p`.
 
+[0.6.1]: https://crates.io/crates/tachyon-web/0.6.1
 [0.6.0]: https://crates.io/crates/tachyon-web/0.6.0
 [0.5.0]: https://crates.io/crates/tachyon-web/0.5.0
 [0.4.0]: https://crates.io/crates/tachyon-web/0.4.0

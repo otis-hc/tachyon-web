@@ -121,6 +121,7 @@ Order matters: put the certificate browsers must see first. See
 | `tls12-legacy` | | TLS 1.2 as well |
 | `http3` | | HTTP/3 beside every HTTPS endpoint |
 | `acme` | | in-process ACME issuance and renewal |
+| `dnscrypt` | | `acme`, resolving the CA over DNSCrypt v2 |
 | `tor` | | Tor v3 onion services; needs a provider |
 | `i2p` | | I2P eepsites; needs a provider |
 | `ja4` | | JA4 fingerprint of each TLS client |

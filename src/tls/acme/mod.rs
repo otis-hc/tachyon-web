@@ -27,7 +27,7 @@ pub(crate) use challenge::{ACME_TLS_ALPN, http01 as http01_challenge, tls_alpn01
 pub use renewal::RenewalStatus;
 
 use challenge::{Claim, Served};
-use client::{Account, Challenge, Client, Credentials, Order, ari_recheck};
+use client::{Account, Challenge, Client, Credentials, Dns, Order, ari_recheck};
 
 use super::certs::{Built, Issuer, Slot, certify, generate, names_id};
 use super::store::Store;
@@ -352,6 +352,7 @@ pub(crate) struct Manager {
     slots: Vec<Arc<Slot>>,
     endpoints: Vec<String>,
     roots: Arc<rustls::RootCertStore>,
+    dns: Dns,
     status: Arc<RwLock<RenewalStatus>>,
 }
 
@@ -380,6 +381,7 @@ impl Manager {
             roots: Arc::new(rustls::RootCertStore {
                 roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
             }),
+            dns: Dns::default(),
             status: Arc::new(RwLock::new(status)),
         }
     }
@@ -589,7 +591,7 @@ impl Manager {
         else {
             return Ok(None);
         };
-        Client::connect(&self.acme.directory, self.client_tls()?)
+        Client::connect(&self.acme.directory, self.client_tls()?, self.dns.clone())
             .await?
             .renewal_info(&cert_id)
             .await
@@ -703,7 +705,8 @@ impl Manager {
         // Connecting only fetches the CA directory, so a failure here is the network, not the
         // account: registering anew would overwrite good credentials and burn the CA's
         // new-account rate limit on every outage.
-        let client = Client::connect(&self.acme.directory, self.client_tls()?).await?;
+        let client =
+            Client::connect(&self.acme.directory, self.client_tls()?, self.dns.clone()).await?;
         let mut unsaved = UNSAVED_ACCOUNTS.lock().await;
         let cached = unsaved.get(&path).map_or_else(
             || self.store.read(&file),

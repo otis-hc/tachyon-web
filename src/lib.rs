@@ -113,6 +113,10 @@
 //!   profile. A certificate two endpoints order is ordered and renewed once.
 //! - **Status:** `ServerInfo::renewals` reports each certificate's expiry, next renewal and
 //!   last error.
+//! - **DNS:** the CA's name is looked up through the system resolver, or with the `dnscrypt`
+//!   feature over `DNSCrypt` v2, so no plaintext DNS leaves the host. TLS already
+//!   authenticates the CA, so this guards against a broken or tampered local resolver; it hides
+//!   nothing the TLS handshake does not already name.
 //!
 //! | `AcmeProfile` | Let's Encrypt profile | Lifetime | Names |
 //! |---|---|---|---|
@@ -175,6 +179,7 @@
 //! | `tls12-legacy` | | TLS 1.2 as well, for clients without 1.3 |
 //! | `http3` | | HTTP/3 over QUIC beside every HTTPS endpoint, via `quinn` and `h3` |
 //! | `acme` | | in-process ACME issuance and renewal (see [ACME](#acme)) |
+//! | `dnscrypt` | | `acme`, resolving the CA over `DNSCrypt` v2 via public resolvers. Its crypto is glomar's, outside any `fips` boundary |
 //! | `tor` | | Tor v3 onion services. Needs a provider |
 //! | `i2p` | | I2P eepsites. Needs a provider |
 //! | `ja4` | | the JA4 fingerprint of each TLS connection's `ClientHello`, on each of its requests |

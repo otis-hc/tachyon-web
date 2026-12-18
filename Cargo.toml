@@ -1,6 +1,6 @@
 [package]
 name = "tachyon-web"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.95"
 readme = "README.md"
@@ -60,6 +60,9 @@ tachyon-i2p = { version = "0.3", optional = true, default-features = false }
 # JA4 fingerprints, hashed by the build's provider (see the `ja4` feature).
 ja4 = { version = "0.3", default-features = false, optional = true }
 
+# ACME's DNS lookups over DNSCrypt v2, with its own glomar crypto (see the `dnscrypt` feature).
+dnscrypt = { version = "0.4.1", optional = true }
+
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["tokio", "json", "query", "ws"] }
 rand = "0.10"
@@ -93,6 +96,8 @@ fips = ["aws-lc-rs", "aws-lc-rs?/fips", "rustls?/fips", "tachyon-i2p?/fips", "ta
 glomar = ["tls", "dep:glomar", "dep:glomar-rustls", "tachyon-i2p?/glomar", "tachyon-tor?/glomar", "ja4?/glomar"]
 tls12-legacy = ["tls", "rustls?/tls12", "tokio-rustls?/tls12"]
 acme = ["tls", "dep:serde_json", "dep:webpki-roots", "hyper/client", "hyper/http1"]
+# ACME resolves the CA over DNSCrypt instead of the system resolver.
+dnscrypt = ["acme", "dep:dnscrypt"]
 tor = ["dep:tachyon-tor"]
 i2p = ["dep:tachyon-i2p"]
 # JA4 TLS client fingerprints on every request.
@@ -155,5 +160,5 @@ required-features = ["tor", "i2p", "tls"]
 
 [package.metadata.docs.rs]
 # The providers are mutually exclusive, so `--all-features` cannot build.
-features = ["http1", "http2", "tracing", "glomar", "tls12-legacy", "http3", "acme", "tor", "i2p", "ja4"]
+features = ["http1", "http2", "tracing", "glomar", "tls12-legacy", "http3", "acme", "dnscrypt", "tor", "i2p", "ja4"]
 rustdoc-args = ["--cfg", "docsrs"]

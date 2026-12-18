@@ -121,9 +121,34 @@ fn optional<'a>(value: &'a Value, pointer: &str) -> &'a str {
         .unwrap_or_default()
 }
 
+/// Looks up the CA's addresses: through the system resolver, or over `DNSCrypt` with the
+/// `dnscrypt` feature. Clones share one `DNSCrypt` session set and answer cache.
+#[derive(Clone, Default)]
+pub(super) struct Dns(#[cfg(feature = "dnscrypt")] dnscrypt::Client);
+
+impl Dns {
+    #[cfg(not(feature = "dnscrypt"))]
+    async fn lookup(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        Ok(tokio::net::lookup_host((host, port)).await?.collect())
+    }
+
+    #[cfg(feature = "dnscrypt")]
+    async fn lookup(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        let ips = match host.parse::<IpAddr>() {
+            Ok(ip) => vec![ip],
+            Err(_) => self.0.lookup(host).await.map_err(std::io::Error::other)?,
+        };
+        Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect())
+    }
+}
+
 /// A CA's directory (RFC 8555 §7.1.1) and the next unused nonce.
 pub(super) struct Client {
     tls: TlsConnector,
+    dns: Dns,
     new_nonce: String,
     new_account: String,
     new_order: String,
@@ -146,9 +171,14 @@ pub(super) struct RenewalInfo {
 
 impl Client {
     /// Fetches the directory at `url`, trusting what `tls` trusts.
-    pub(super) async fn connect(url: &str, tls: rustls::ClientConfig) -> Result<Self, Failure> {
+    pub(super) async fn connect(
+        url: &str,
+        tls: rustls::ClientConfig,
+        dns: Dns,
+    ) -> Result<Self, Failure> {
         let mut client = Self {
             tls: TlsConnector::from(Arc::new(tls)),
+            dns,
             new_nonce: String::new(),
             new_account: String::new(),
             new_order: String::new(),
@@ -241,7 +271,7 @@ impl Client {
             .map_err(acme_error)?;
         let failed = |e: &dyn std::fmt::Display| acme_error(format!("{url}: {e}"));
         let exchange = async {
-            let tcp = connect_tcp(host, authority.port_u16().unwrap_or(443))
+            let tcp = connect_tcp(&self.dns, host, authority.port_u16().unwrap_or(443))
                 .await
                 .map_err(|e| failed(&e))?;
             let tls = self
@@ -327,8 +357,8 @@ impl Client {
 
 /// Connects to `host` by racing its addresses (RFC 8305), so a blackholed IPv6 route cannot
 /// hold a working IPv4 one past the request timeout, as trying them one by one would.
-async fn connect_tcp(host: &str, port: u16) -> std::io::Result<TcpStream> {
-    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+async fn connect_tcp(dns: &Dns, host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let resolved = dns.lookup(host, port).await?;
     // §4: alternate the families, the resolver's preferred one first.
     let lead_v6 = resolved.first().is_some_and(SocketAddr::is_ipv6);
     let (lead, other): (Vec<_>, Vec<_>) = resolved
@@ -728,11 +758,12 @@ mod tests {
             return; // This host's `localhost` lacks that family.
         };
         let port = listener.local_addr().unwrap().port();
-        let stream = connect_tcp("localhost", port).await.unwrap();
+        let dns = Dns::default();
+        let stream = connect_tcp(&dns, "localhost", port).await.unwrap();
         assert_eq!(stream.peer_addr().unwrap().ip(), ip);
 
         drop(listener);
-        let closed = tokio::time::timeout(REQUEST_TIMEOUT, connect_tcp("localhost", port));
+        let closed = tokio::time::timeout(REQUEST_TIMEOUT, connect_tcp(&dns, "localhost", port));
         assert!(closed.await.unwrap().is_err());
     }
 }
