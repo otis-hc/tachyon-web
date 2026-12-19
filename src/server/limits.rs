@@ -184,18 +184,25 @@ impl Limits {
 }
 
 /// `percent` of `total`: rounded down, floored at one.
-#[cfg(any(feature = "tls", feature = "tor", feature = "i2p"))]
+#[cfg(any(test, feature = "tls", feature = "tor", feature = "i2p"))]
 fn percent_of(total: usize, percent: u8) -> usize {
-    total
-        .saturating_mul(usize::from(percent))
-        .checked_div(100)
-        .unwrap_or(0)
-        .max(1)
+    // Multiplying first can saturate even a sanitized pool on 32-bit targets.
+    let percent = usize::from(percent);
+    let whole = (total / 100).saturating_mul(percent);
+    let fraction = (total % 100).saturating_mul(percent) / 100;
+    whole.saturating_add(fraction).max(1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::Limits;
+
+    #[test]
+    fn large_shares_preserve_the_remainder() {
+        let total = rand::random_range(usize::MAX / 2..=usize::MAX);
+        assert_eq!(super::percent_of(total, 50), total / 2);
+        assert_eq!(super::percent_of(total, 100), total);
+    }
 
     #[test]
     fn counts_are_clamped_and_shares_keep_one_connection() {

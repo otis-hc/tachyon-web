@@ -17,6 +17,7 @@ pub(super) struct Session {
     /// the handshake then fails on the first flight instead of panicking.
     tls: Option<Connection>,
     initial: Suite,
+    aes_128_allowed: bool,
     next_secrets: Option<Secrets>,
     /// Handshake keys are installed: quinn then reads CRYPTO data from the Handshake space only.
     handshake_keys: bool,
@@ -35,6 +36,7 @@ impl Session {
     pub(super) fn new(
         config: Arc<rustls::ServerConfig>,
         initial: Suite,
+        aes_128_allowed: bool,
         params: &TransportParameters,
     ) -> Self {
         let mut encoded = Vec::new();
@@ -44,6 +46,7 @@ impl Session {
                 .ok()
                 .map(Connection::Server),
             initial,
+            aes_128_allowed,
             next_secrets: None,
             handshake_keys: false,
             got_handshake_data: false,
@@ -137,10 +140,12 @@ impl crypto::Session for Session {
                 frame: None,
                 reason: format!("TLS error: {e}"),
             })?;
-        // Listed only because rustls requires it for Initial packets; never negotiated.
-        if tls
-            .negotiated_cipher_suite()
-            .is_some_and(|suite| suite.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
+        // Listed for Initial packets because rustls requires it; negotiated only if the policy
+        // names it.
+        if !self.aes_128_allowed
+            && tls
+                .negotiated_cipher_suite()
+                .is_some_and(|suite| suite.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256)
         {
             return Err(TransportError {
                 code: TransportErrorCode::crypto(rustls::AlertDescription::HandshakeFailure.into()),

@@ -207,14 +207,14 @@
 //! | ChaCha20-Poly1305 | ✓ | | ✓ |
 //! | Stateless session tickets, keys erased on schedule | | | ✓ |
 //!
-//! Every build has the same floor:
+//! Every build has the same default floor; a policy may name groups and ciphers below it:
 //!
 //! - **Key exchange:** P-384 (and P-521 under `glomar`), or a post-quantum hybrid. X25519 and
-//!   P-256 appear only inside the ML-KEM-768 hybrids.
+//!   P-256 appear only inside the ML-KEM-768 hybrids, unless a policy opts into them alone.
 //! - **Certificates:** ECDSA P-384/P-521 or ML-DSA. A provided P-256 or Ed25519 certificate is
 //!   refused; RSA is accepted. ACME accounts sign with ES384.
-//! - **Ciphers:** 256-bit keys. QUIC Initial and Retry packets stay AES-128-GCM under
-//!   published keys, as RFC 9001 requires.
+//! - **Ciphers:** 256-bit keys, unless a policy opts into AES-128-GCM. QUIC Initial and
+//!   Retry packets stay AES-128-GCM under published keys, as RFC 9001 requires.
 //! - **Key material** this crate copies is wiped on drop by the provider's own zeroizer:
 //!   glomar's under `glomar`, the `zeroize` crate under AWS-LC.
 //!

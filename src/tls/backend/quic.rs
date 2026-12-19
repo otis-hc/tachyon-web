@@ -48,10 +48,14 @@ pub(crate) struct ServerCrypto {
     tls: Arc<rustls::ServerConfig>,
     initial: Suite,
     retry: RetryIntegrity,
+    aes_128_allowed: bool,
 }
 
 impl ServerCrypto {
-    pub(crate) fn new(tls: Arc<rustls::ServerConfig>) -> Result<Self, crate::Error> {
+    pub(crate) fn new(
+        tls: Arc<rustls::ServerConfig>,
+        aes_128_allowed: bool,
+    ) -> Result<Self, crate::Error> {
         let initial = initial_suite()
             .ok_or_else(|| crate::Error::config("the provider has no QUIC Initial suite"))?;
         // Every reason rustls refuses a QUIC session is in the config: refuse it here, once,
@@ -62,6 +66,7 @@ impl ServerCrypto {
             tls,
             initial,
             retry: RetryIntegrity::new()?,
+            aes_128_allowed,
         })
     }
 }
@@ -124,6 +129,7 @@ impl crypto::ServerConfig for ServerCrypto {
         Box::new(session::Session::new(
             Arc::clone(&self.tls),
             self.initial,
+            self.aes_128_allowed,
             params,
         ))
     }

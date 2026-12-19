@@ -11,9 +11,10 @@ use super::backend::{self, provider};
 /// A TLS key-exchange group.
 ///
 /// The variants a build has *are* its compliance profile: naming a group the build's provider
-/// lacks, or that `fips` does not approve, is a compile error. Classical ECDHE starts at P-384;
-/// X25519 and P-256 appear only inside post-quantum hybrids. `fips` drops standalone ML-KEM; it
-/// keeps the hybrids, each approved by the half whose secret comes first (SP 800-56C rev2).
+/// lacks, or that `fips` does not approve, is a compile error. Classical ECDHE starts at P-384 by
+/// default; the 128-bit-security curves X25519 and P-256 stand alone only when a policy names
+/// them. `fips` drops standalone ML-KEM and X25519; it keeps the hybrids, each approved by the
+/// half whose secret comes first (SP 800-56C rev2).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum KeyExchange {
@@ -34,10 +35,34 @@ pub enum KeyExchange {
     /// ECDHE over NIST P-521.
     #[cfg(feature = "glomar")]
     Secp521r1,
+    /// ECDHE over X25519 (RFC 7748). 128-bit security, never in the default policy; not
+    /// FIPS-approved.
+    #[cfg(not(feature = "fips"))]
+    X25519,
+    /// ECDHE over NIST P-256. 128-bit security, never in the default policy.
+    Secp256r1,
 }
 
 impl KeyExchange {
-    /// This build's default, most preferred first; every group the build permits.
+    /// Every group this build permits.
+    #[cfg(test)]
+    const ALL: &[Self] = &[
+        Self::X25519MlKem768,
+        Self::Secp256r1MlKem768,
+        Self::Secp384r1MlKem1024,
+        #[cfg(not(feature = "fips"))]
+        Self::MlKem1024,
+        #[cfg(not(feature = "fips"))]
+        Self::MlKem768,
+        Self::Secp384r1,
+        #[cfg(feature = "glomar")]
+        Self::Secp521r1,
+        #[cfg(not(feature = "fips"))]
+        Self::X25519,
+        Self::Secp256r1,
+    ];
+
+    /// This build's default, most preferred first: every group but the 128-bit classical ones.
     const DEFAULT: &[Self] = &[
         Self::X25519MlKem768,
         Self::Secp256r1MlKem768,
@@ -64,14 +89,18 @@ impl KeyExchange {
             Self::Secp384r1 => kx::SECP384R1,
             #[cfg(feature = "glomar")]
             Self::Secp521r1 => kx::SECP521R1,
+            #[cfg(not(feature = "fips"))]
+            Self::X25519 => kx::X25519,
+            Self::Secp256r1 => kx::SECP256R1,
         }
     }
 }
 
 /// A TLS AEAD cipher.
 ///
-/// As with [`KeyExchange`], only the ciphers the build's profile permits exist: 256-bit keys
-/// only, and `fips` drops ChaCha20-Poly1305, which is not FIPS-approved.
+/// As with [`KeyExchange`], only the ciphers the build's profile permits exist: `fips` drops
+/// ChaCha20-Poly1305, which is not FIPS-approved. The default offers 256-bit keys only.
+/// AES-128-GCM must be named to be offered.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum Cipher {
@@ -80,6 +109,8 @@ pub enum Cipher {
     /// ChaCha20-Poly1305: `TLS_CHACHA20_POLY1305_SHA256`.
     #[cfg(not(feature = "fips"))]
     ChaCha20Poly1305,
+    /// AES-128-GCM: `TLS_AES_128_GCM_SHA256`. 128-bit key, never in the default policy.
+    Aes128Gcm,
 }
 
 impl Cipher {
@@ -89,6 +120,7 @@ impl Cipher {
         Self::Aes256Gcm,
         #[cfg(not(feature = "fips"))]
         Self::ChaCha20Poly1305,
+        Self::Aes128Gcm,
     ];
 
     /// This build's default, most preferred first.
@@ -104,6 +136,7 @@ impl Cipher {
             Self::Aes256Gcm => cs::TLS13_AES_256_GCM_SHA384,
             #[cfg(not(feature = "fips"))]
             Self::ChaCha20Poly1305 => cs::TLS13_CHACHA20_POLY1305_SHA256,
+            Self::Aes128Gcm => cs::TLS13_AES_128_GCM_SHA256,
         }
     }
 
@@ -119,6 +152,10 @@ impl Cipher {
             Self::ChaCha20Poly1305 => [
                 cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
                 cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            ],
+            Self::Aes128Gcm => [
+                cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
             ],
         }
     }
@@ -176,10 +213,10 @@ pub struct TlsPolicy {
 impl TlsPolicy {
     /// This build's default policy.
     ///
-    /// Every group the build permits, post-quantum hybrids first (`X25519MLKEM768`,
-    /// `SECP256R1MLKEM768`, `SECP384R1MLKEM1024`), then ML-KEM alone and classical P-384 (and
-    /// P-521 under `glomar`) for interoperability; AES-256-GCM, then ChaCha20-Poly1305. `fips`
-    /// narrows that to the hybrids, P-384 and AES-256-GCM.
+    /// Every group the build permits but standalone X25519 and P-256: post-quantum hybrids
+    /// first (`X25519MLKEM768`, `SECP256R1MLKEM768`, `SECP384R1MLKEM1024`), then ML-KEM alone
+    /// and classical P-384 (and P-521 under `glomar`) for interoperability; AES-256-GCM, then
+    /// ChaCha20-Poly1305. `fips` narrows that to the hybrids, P-384 and AES-256-GCM.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -321,17 +358,19 @@ impl TlsPolicy {
 
     /// `tcp`'s HTTP/3 counterpart, sharing its certificates and session state, over `h3` alone
     /// (RFC 9001 §8.1). rustls refuses QUIC without `TLS13_AES_128_GCM_SHA256`, which RFC 9001
-    /// §5.2 fixes for Initial packets: it is listed last, and a handshake that negotiates it is
-    /// refused by the QUIC session.
+    /// §5.2 fixes for Initial packets: unless the policy names it, it is listed last, and a
+    /// handshake that negotiates it is refused by the QUIC session.
     #[cfg(feature = "http3")]
     pub(crate) fn quic_server_config(
         &self,
         tcp: &rustls::ServerConfig,
     ) -> Result<Arc<rustls::ServerConfig>, crate::Error> {
         let mut provider = self.build_provider();
-        provider
-            .cipher_suites
-            .push(provider::cipher_suite::TLS13_AES_128_GCM_SHA256);
+        if !self.offers_aes_128() {
+            provider
+                .cipher_suites
+                .push(provider::cipher_suite::TLS13_AES_128_GCM_SHA256);
+        }
         let mut config = self.config(
             Arc::new(provider),
             Arc::clone(&tcp.cert_resolver),
@@ -340,6 +379,11 @@ impl TlsPolicy {
         config.session_storage = Arc::clone(&tcp.session_storage);
         config.ticketer = Arc::clone(&tcp.ticketer);
         Ok(Arc::new(config))
+    }
+
+    #[cfg(feature = "http3")]
+    pub(crate) fn offers_aes_128(&self) -> bool {
+        self.ciphers.contains(&Cipher::Aes128Gcm)
     }
 
     fn config(
@@ -407,7 +451,7 @@ mod tests {
     /// ciphers are picked in the server's order.
     #[test]
     fn a_policy_keeps_its_order_and_drops_repeats() {
-        let groups = shuffled(KeyExchange::DEFAULT);
+        let groups = shuffled(KeyExchange::ALL);
         let ciphers = shuffled(Cipher::ALL);
         let policy = TlsPolicy {
             key_exchange: super::unique(&[groups.as_slice(), &groups].concat()),
@@ -462,10 +506,10 @@ mod tests {
     fn every_expressible_policy_is_fips_approved() {
         let mut policy = TlsPolicy::new();
         assert!(config(&policy).fips());
-        policy.key_exchange = shuffled(KeyExchange::DEFAULT);
+        policy.key_exchange = shuffled(KeyExchange::ALL);
         policy.ciphers = shuffled(Cipher::ALL);
         assert!(config(&policy).fips());
-        for &group in KeyExchange::DEFAULT {
+        for &group in KeyExchange::ALL {
             for &cipher in Cipher::ALL {
                 assert!(config(&TlsPolicy::new().key_exchange([group]).ciphers([cipher])).fips());
             }

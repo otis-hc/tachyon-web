@@ -1,6 +1,6 @@
 [package]
 name = "tachyon-web"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 rust-version = "1.95"
 readme = "README.md"
@@ -61,7 +61,7 @@ tachyon-i2p = { version = "0.3", optional = true, default-features = false }
 ja4 = { version = "0.3", default-features = false, optional = true }
 
 # ACME's DNS lookups over DNSCrypt v2, with its own glomar crypto (see the `dnscrypt` feature).
-dnscrypt = { version = "0.4.1", optional = true }
+dnscrypt = { version = "0.4", optional = true }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["tokio", "json", "query", "ws"] }

@@ -43,7 +43,7 @@ pub(crate) fn build_quic_server(
     addr: SocketAddr,
     limits: &crate::Limits,
 ) -> Result<quinn::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
-    let crypto = quic::ServerCrypto::new(policy.quic_server_config(tcp)?)?;
+    let crypto = quic::ServerCrypto::new(policy.quic_server_config(tcp)?, policy.offers_aes_128())?;
 
     // 1 MB flow-control windows match H/2 settings and saturate LAN pipes.
     let window = VarInt::from_u32(1_048_576);
@@ -506,13 +506,16 @@ mod tests {
 
     /// A QUIC endpoint on loopback (OS-assigned port) with a fresh self-signed certificate,
     /// that certificate's PEM, and the TLS config it was built from.
-    fn quic_endpoint(limits: Limits) -> (quinn::Endpoint, String, Arc<rustls::ServerConfig>) {
+    fn quic_endpoint(
+        limits: Limits,
+        policy: &crate::tls::TlsPolicy,
+    ) -> (quinn::Endpoint, String, Arc<rustls::ServerConfig>) {
         let tls = crate::tls::Tls::new()
             .domains(["localhost"])
             .self_signed(crate::tls::KeyAlgorithm::EcdsaP384);
         let built = crate::tls::certs::build(
             &tls,
-            &crate::tls::TlsPolicy::new(),
+            policy,
             &["localhost".to_string()],
             "https://localhost",
             crate::server::alpn(),
@@ -524,16 +527,15 @@ mod tests {
             .first()
             .map(|info| info.pem.clone())
             .expect("certificate");
-        let policy = crate::tls::TlsPolicy::new();
         let quic_server =
-            super::build_quic_server(&built.config, &policy, ([127, 0, 0, 1], 0).into(), &limits)
+            super::build_quic_server(&built.config, policy, ([127, 0, 0, 1], 0).into(), &limits)
                 .expect("start quic server");
         (quic_server, cert_pem, built.config)
     }
 
     /// Serves `app` over HTTP/3 on [`quic_endpoint`].
     fn start_h3_server(app: Router<()>, limits: Limits, hosts: Option<Vec<String>>) -> H3Server {
-        let (quic_server, cert_pem, tls) = quic_endpoint(limits);
+        let (quic_server, cert_pem, tls) = quic_endpoint(limits, &crate::tls::TlsPolicy::new());
         let addr = quic_server.local_addr().expect("local addr");
 
         let (trigger, shutdown) = crate::server::conn::Shutdown::new();
@@ -741,7 +743,7 @@ mod tests {
     /// exactly when the server is busiest.
     #[tokio::test]
     async fn a_retried_client_proves_its_address_and_connects() {
-        let (server, cert_pem, _) = quic_endpoint(Limits::default());
+        let (server, cert_pem, _) = quic_endpoint(Limits::default(), &crate::tls::TlsPolicy::new());
         let addr = server.local_addr().expect("local addr");
         let accepting = async {
             let first = server.accept().await.expect("first Initial");
@@ -809,7 +811,8 @@ mod tests {
         assert_eq!(client.max_datagram_size(), None);
     }
 
-    /// AES-128-GCM protects Initial packets only: a client offering nothing stronger is refused.
+    /// AES-128-GCM protects Initial packets only unless the policy names it: by default, a
+    /// client offering nothing stronger is refused.
     #[tokio::test]
     async fn a_client_offering_only_aes_128_is_refused() {
         let server = start_h3_server(Router::new(), Limits::default(), None);
@@ -821,6 +824,29 @@ mod tests {
         client.set_default_client_config(quic_client_config_with(&server.cert_pem, provider));
         let refused = client.connect(server.addr, "localhost").expect("connect");
         assert!(refused.await.is_err());
+    }
+
+    /// A policy that names AES-128-GCM negotiates it over QUIC too.
+    #[tokio::test]
+    async fn a_policy_naming_aes_128_accepts_it() {
+        let policy = crate::tls::TlsPolicy::new().ciphers([crate::tls::Cipher::Aes128Gcm]);
+        let (server, cert_pem, _) = quic_endpoint(Limits::default(), &policy);
+        let addr = server.local_addr().expect("local addr");
+        let provider = rustls::crypto::CryptoProvider {
+            cipher_suites: vec![AES_128],
+            ..(*policy.provider()).clone()
+        };
+        let mut client = quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("client");
+        client.set_default_client_config(quic_client_config_with(&cert_pem, provider));
+        let accepting = async {
+            let incoming = server.accept().await.expect("Initial");
+            incoming.accept().expect("accept").await.expect("handshake")
+        };
+        let connecting = async {
+            let connecting = client.connect(addr, "localhost").expect("connect");
+            connecting.await.expect("client handshake")
+        };
+        let (_client, _server_side) = tokio::join!(connecting, accepting);
     }
 
     /// A body that doesn't match its declared `Content-Length` is malformed (RFC 9114 §4.1.2)
