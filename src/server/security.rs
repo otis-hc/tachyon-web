@@ -208,7 +208,8 @@ impl SecurityPolicy {
     }
 
     /// Allows or rejects the HTTP `CONNECT` method. It is rejected by default. RFC 8441
-    /// extended CONNECT (a WebSocket over HTTP/2) is not a tunnel and is never rejected here.
+    /// extended CONNECT (a WebSocket over HTTP/2, a WebTransport session) is not a tunnel and is
+    /// never rejected here.
     #[must_use]
     pub const fn allow_connect(mut self, allow: bool) -> Self {
         if allow {
@@ -293,6 +294,9 @@ impl SecurityPolicy {
         let extended_connect = req.extensions().get::<hyper::ext::Protocol>().is_some();
         #[cfg(not(feature = "http2"))]
         let extended_connect = false;
+        #[cfg(feature = "webtransport")]
+        let extended_connect =
+            extended_connect || super::h3::webtransport::is_offered(req.extensions());
         if self.flags & REJECT_CONNECT != 0
             && req.method() == hyper::Method::CONNECT
             && !extended_connect
@@ -400,7 +404,7 @@ fn authority_allowed(req: &Request<Body>, allowed: &[String]) -> bool {
 /// scheme's default port is equivalent to spelling it explicitly; any other port mismatch is
 /// rejected so handlers cannot see a trusted request-target host beside an attacker-chosen
 /// `Host` port.
-fn authorities_match(target: &str, header: &str, scheme: Option<&str>) -> bool {
+pub(crate) fn authorities_match(target: &str, header: &str, scheme: Option<&str>) -> bool {
     let hosts_match = bare_host(target).is_some_and(|target| {
         bare_host(header).is_some_and(|header| target.eq_ignore_ascii_case(header))
     });

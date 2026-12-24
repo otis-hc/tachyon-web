@@ -7,7 +7,7 @@ mod bind;
 mod coalesce;
 pub(crate) mod conn;
 #[cfg(feature = "http3")]
-mod h3;
+pub(crate) mod h3;
 mod http;
 #[cfg(feature = "i2p")]
 pub mod i2p;

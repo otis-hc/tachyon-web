@@ -49,7 +49,7 @@ const MAX_PENDING: usize = 2 * MAX_HELLO;
 ///
 /// Taking `Ja4` rather than `Option<Ja4>` answers `400` to requests without one.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Ja4(ja4::Ja4Result);
+pub struct Ja4(ja4::Fingerprint);
 
 impl Ja4 {
     /// The fingerprint, as its 36 ASCII characters.
@@ -142,19 +142,21 @@ impl Capture {
             return;
         };
         pending.read.extend_from_slice(data);
-        let ja4 = match self.transport {
-            Transport::Tcp => {
-                reassemble(&pending.read, &mut pending.unwrapped, &mut pending.messages)
-                    .map(|record| record.map(|r| ja4::parse_ja4(&r, false)))
-            }
+        let (hello, transport) = match self.transport {
+            Transport::Tcp => (
+                reassemble(&pending.read, &mut pending.unwrapped, &mut pending.messages),
+                ja4::Transport::Tcp,
+            ),
             #[cfg(feature = "http3")]
-            Transport::Quic => {
-                client_hello(&pending.read).map(|hello| hello.map(|h| ja4::parse_ja4(h, true)))
-            }
+            Transport::Quic => (client_hello(&pending.read), ja4::Transport::Quic),
         };
-        match ja4 {
+        match hello {
             Ok(None) if pending.read.len() <= MAX_PENDING => return,
-            Ok(Some(ja4)) => self.ja4 = ja4.map(Ja4),
+            Ok(Some(hello)) => {
+                self.ja4 = ja4::ClientHello::parse_handshake(hello, transport)
+                    .ok()
+                    .map(|hello| Ja4(hello.ja4()));
+            }
             Ok(None) | Err(Unfit) => {}
         }
         self.pending = None;
@@ -251,14 +253,14 @@ fn client_hello(messages: &[u8]) -> Result<Option<&[u8]>, Unfit> {
     Ok(messages.get(..HANDSHAKE_HEADER.checked_add(len).ok_or(Unfit)?))
 }
 
-/// The `ClientHello` as the one record [`ja4::parse_ja4`] takes, once the TLS records in
-/// `records` (RFC 8446 §5.1) hold all of it. Only records completed since the last call are
-/// unwrapped into `messages`, so a peer sending many tiny records costs linear time.
-fn reassemble(
+/// The `ClientHello` message, once the TLS records in `records` (RFC 8446 §5.1) hold all of it.
+/// Only records completed since the last call are unwrapped into `messages`, so a peer sending
+/// many tiny records costs linear time.
+fn reassemble<'a>(
     records: &[u8],
     unwrapped: &mut usize,
-    messages: &mut Vec<u8>,
-) -> Result<Option<Vec<u8>>, Unfit> {
+    messages: &'a mut Vec<u8>,
+) -> Result<Option<&'a [u8]>, Unfit> {
     let mut rest = records.get(*unwrapped..).unwrap_or_default();
     while let Some((&[kind, _, _, high, low], body)) = rest.split_first_chunk::<5>() {
         if kind != HANDSHAKE_RECORD {
@@ -270,16 +272,14 @@ fn reassemble(
             break;
         };
         messages.extend_from_slice(fragment);
-        if let Some(hello) = client_hello(messages)? {
-            let len = u16::try_from(hello.len()).map_err(|_| Unfit)?;
-            return Ok(Some(
-                [&[HANDSHAKE_RECORD, 3, 1][..], &len.to_be_bytes(), hello].concat(),
-            ));
+        // Whatever follows a complete hello, a ChangeCipherSpec say, must not spoil it.
+        if client_hello(messages)?.is_some() {
+            break;
         }
         *unwrapped = records.len().saturating_sub(after.len());
         rest = after;
     }
-    Ok(None)
+    client_hello(messages)
 }
 
 #[cfg(test)]

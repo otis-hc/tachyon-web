@@ -53,6 +53,8 @@
 //! - Onion and I2P certificates load once their address is published: it is one of their names.
 //! - A TLS connection is served in the protocol ALPN negotiated (RFC 7301); without ALPN,
 //!   HTTP/1.1.
+//! - With the `webtransport` feature, every HTTP/3 endpoint also takes WebTransport sessions,
+//!   routed like any request: see [`webtransport`].
 //!
 //! # Certificates
 //!
@@ -178,6 +180,7 @@
 //! | `glomar` | | provider: [glomar](https://docs.rs/glomar), pure-Rust and constant-time |
 //! | `tls12-legacy` | | TLS 1.2 as well, for clients without 1.3 |
 //! | `http3` | | HTTP/3 over QUIC beside every HTTPS endpoint, via `quinn` and `h3` |
+//! | `webtransport` | | `http3`, and WebTransport sessions over it (see [`webtransport`]) |
 //! | `acme` | | in-process ACME issuance and renewal (see [ACME](#acme)) |
 //! | `dnscrypt` | | `acme`, resolving the CA over `DNSCrypt` v2 via public resolvers. Its crypto is glomar's, outside any `fips` boundary |
 //! | `tor` | | Tor v3 onion services. Needs a provider |
@@ -237,6 +240,14 @@
 #![cfg_attr(
     not(feature = "i2p"),
     doc = "[`i2p`]: https://docs.rs/tachyon-web/latest/tachyon_web/i2p/"
+)]
+#![cfg_attr(
+    feature = "webtransport",
+    doc = "[`webtransport`]: crate::webtransport"
+)]
+#![cfg_attr(
+    not(feature = "webtransport"),
+    doc = "[`webtransport`]: https://docs.rs/tachyon-web/latest/tachyon_web/webtransport/"
 )]
 #![forbid(unsafe_code, elided_lifetimes_in_paths)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -312,6 +323,8 @@ pub mod tls;
 
 pub use error::Error;
 pub use info::{Endpoint, Network, Reachability, ServerInfo};
+#[cfg(feature = "webtransport")]
+pub use server::h3::webtransport;
 #[cfg(feature = "i2p")]
 pub use server::i2p;
 #[cfg(feature = "tor")]

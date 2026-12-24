@@ -18,6 +18,8 @@ one security policy and one graceful shutdown.
 
 - **One app, every transport:** plain HTTP, HTTPS, HTTP/3, a Tor v3 `.onion` service and an
   I2P eepsite, from one `Server`.
+- **WebTransport:** streams and datagrams to browsers over HTTP/3, accepted in an ordinary
+  Axum handler.
 - **Hardening on by default:** read, handshake and write-stall timeouts, body and
   concurrency limits, Slowloris and HTTP/2 flow-control mitigations, host allow-listing,
   forwarding-header hygiene. The same on every transport.
@@ -120,6 +122,7 @@ Order matters: put the certificate browsers must see first. See
 | `glomar` | | provider: pure-Rust glomar |
 | `tls12-legacy` | | TLS 1.2 as well |
 | `http3` | | HTTP/3 beside every HTTPS endpoint |
+| `webtransport` | | `http3`, and WebTransport sessions over it |
 | `acme` | | in-process ACME issuance and renewal |
 | `dnscrypt` | | `acme`, resolving the CA over DNSCrypt v2 |
 | `tor` | | Tor v3 onion services; needs a provider |
@@ -139,6 +142,8 @@ Axum's own features (`json`, `ws`, `macros`, …) go on your `axum` dependency.
   [crypto providers](https://docs.rs/tachyon-web/latest/tachyon_web/#crypto-providers).
 - [`tls`](https://docs.rs/tachyon-web/latest/tachyon_web/tls/): certificate selection,
   certificates for IP addresses, `TlsPolicy`.
+- [`webtransport`](https://docs.rs/tachyon-web/latest/tachyon_web/webtransport/):
+  sessions, origins, browser support.
 - [`tor`](https://docs.rs/tachyon-web/latest/tachyon_web/tor/) and
   [`i2p`](https://docs.rs/tachyon-web/latest/tachyon_web/i2p/): addresses, crypto, threat
   models.
@@ -150,12 +155,13 @@ and the commands to try it.
 
 | Example | Shows |
 |---|---|
-| [`hello_world`](examples/hello_world.rs) | extractors, graceful shutdown |
-| [`hardened_server`](examples/hardened_server.rs) | host allow-list, proxy trust, limits |
-| [`self_signed_https`](examples/self_signed_https.rs) | HTTPS, HTTP/3 and a redirect |
-| [`lets_encrypt`](examples/lets_encrypt.rs) | production certificates, renewed in-process |
-| [`multi_cert`](examples/multi_cert.rs) | Let's Encrypt, ML-DSA and pinned P-521 |
-| [`onion_i2p_server`](examples/onion_i2p_server.rs) | clearnet, Tor and I2P with mirror links |
+| [`hello_world`](https://tee-git.com/hacer-bark/tachyon-web/blob/main/examples/hello_world.rs) | extractors, graceful shutdown |
+| [`hardened_server`](https://tee-git.com/hacer-bark/tachyon-web/blob/main/examples/hardened_server.rs) | host allow-list, proxy trust, limits |
+| [`self_signed_https`](https://tee-git.com/hacer-bark/tachyon-web/blob/main/examples/self_signed_https.rs) | HTTPS, HTTP/3 and a redirect |
+| [`lets_encrypt`](https://tee-git.com/hacer-bark/tachyon-web/blob/main/examples/lets_encrypt.rs) | production certificates, renewed in-process |
+| [`multi_cert`](https://tee-git.com/hacer-bark/tachyon-web/blob/main/examples/multi_cert.rs) | Let's Encrypt, ML-DSA and pinned P-521 |
+| [`webtransport`](https://tee-git.com/hacer-bark/tachyon-web/blob/main/examples/webtransport.rs) | a stream and datagram echo, with its web page |
+| [`onion_i2p_server`](https://tee-git.com/hacer-bark/tachyon-web/blob/main/examples/onion_i2p_server.rs) | clearnet, Tor and I2P with mirror links |
 
 ## Minimum supported Rust version
 

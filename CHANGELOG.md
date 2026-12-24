@@ -8,6 +8,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## [Unreleased]
+
+### Added
+
+- `webtransport` feature (implies `http3`): WebTransport sessions on every HTTPS endpoint,
+  accepted with the `webtransport::WebTransportUpgrade` extractor. A `Session` opens and
+  accepts bidirectional and unidirectional streams (`AsyncRead` and `AsyncWrite`), sends and
+  receives datagrams, and closes with a code and reason. Sessions from other origins are
+  refused unless allowed. It speaks draft-ietf-webtrans-http3-02, as Chrome, Edge and Firefox
+  do.
+- `webtransport` example.
+
+### Changed
+
+- HTTP/3 drives `quinn` directly: `h3-quinn` is no longer a dependency. Small responses take
+  about 8% less server CPU (Core i7-8750H).
+
+### Fixed
+
+- HTTP/3: a request the client cancels is dropped at once, as on HTTP/1.1 and HTTP/2. Its
+  handler ran on and held one of the connection's `Limits::max_h3_streams`.
+- HTTP/3: a response cut short by a panicking body is reset. It was finished, so the client
+  took it for complete.
+- HTTP/3: an empty `DATA` frame no longer ends the request body early (RFC 9114 §7.2.1).
+- README links to repository files now work on crates.io.
+
+### Security
+
+- HTTP/3: at most 64 KiB of a request's header or trailer section is buffered while it
+  arrives. Each stream could make the server hold 1 MiB, outside `Limits::max_body_size`.
+
 ## [0.6.2] - 2026-12-19
 
 ### Added
@@ -107,7 +138,7 @@ compatible.
 - **Breaking:** `Cipher::Aes128Gcm`, with its TLS 1.2 suites.
 - **Breaking:** `AcmeKey` and `Acme::key`.
 
-## [0.4.0] - 2026-12-09
+## [0.4.0] - 2026-12-09 [YANKED]
 
 ### Added
 

@@ -41,7 +41,8 @@ impl<IO> WriteDeadline<IO> {
     }
 }
 
-fn bounded<T>(
+/// Fails `poll` once it has been pending for [`RESPONSE_WRITE_TIMEOUT`] without progress.
+pub(super) fn bounded<T>(
     stall: &mut Option<Pin<Box<Sleep>>>,
     cx: &mut Context<'_>,
     poll: Poll<std::io::Result<T>>,
